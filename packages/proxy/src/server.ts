@@ -329,9 +329,8 @@ async function forwardHttpRequest(
           port: targetPort,
           path: parsed.pathname + parsed.search,
           method,
-          // CRITICAL: agent:false prevents Node 19+/24 keepAlive globalAgent from ignoring
-          // createConnection and reusing a stale/half-closed CONNECT socket!
-          agent: false,
+          // Omit `agent` so Node uses this tunnel. `agent: false` creates a
+          // one-shot Agent that bypasses the request's createConnection.
           createConnection: () => tlsSocket,
           headers: {
             ...headers,
