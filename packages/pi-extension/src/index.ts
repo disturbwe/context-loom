@@ -145,19 +145,46 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
 
       const outMessages = [...mat.messages];
 
-      // Tail-only advisory when crossing hard watermark (zero prefix cache invalidation!)
+      // Tail-only advisory when crossing hard watermark (zero prefix cache invalidation!).
+      // In Pi tool loops, the tail message is usually `role: 'tool'` (`toolResult`), so support
+      // attaching to both user turns AND toolResult turns, and only burn cooldown when delivered.
       if (mat.advisory) {
         const lastAdvCount = lastAdvisoryTurnBySession.get(sid) ?? -999;
         if (canonical.length - lastAdvCount >= 6) {
-          lastAdvisoryTurnBySession.set(sid, canonical.length);
           const tailIdx = outMessages.length - 1;
           const tail = outMessages[tailIdx];
+          const noteText = `\n\n[ContextLoom Note: ${mat.advisory}]`;
+          let delivered = false;
+
           if (tail && tail.role === 'user') {
             outMessages[tailIdx] = {
               ...tail,
-              parts: [...tail.parts, { type: 'text', text: `\n\n[ContextLoom Note: ${mat.advisory}]` }],
+              parts: [...tail.parts, { type: 'text', text: noteText }],
               rawVendor: undefined, // force re-encode of tail message only
             };
+            delivered = true;
+          } else if (tail && tail.role === 'tool') {
+            const nextParts = [...tail.parts];
+            for (let pIdx = nextParts.length - 1; pIdx >= 0; pIdx--) {
+              const part = nextParts[pIdx]!;
+              if (part.type === 'tool_result') {
+                nextParts[pIdx] = {
+                  ...part,
+                  content: `${part.content}${noteText}`,
+                  rawVendor: undefined,
+                };
+                outMessages[tailIdx] = {
+                  ...tail,
+                  parts: nextParts,
+                };
+                delivered = true;
+                break;
+              }
+            }
+          }
+
+          if (delivered) {
+            lastAdvisoryTurnBySession.set(sid, canonical.length);
           }
         }
       }

@@ -108,22 +108,14 @@ export function applyEpochObservationMasking(
       ? userIndices[userIndices.length - config.keepRecentTurns]!
       : 0;
 
-  // Hot window for tool outputs: ALWAYS protect the last `keepRecentToolResults` tool outputs
-  // (works cleanly for both multi-turn chats AND single-turn 50-tool-call deep coding runs!)
-  const protectedToolSet = new Set<string>();
-  const keepRecentCount = Math.max(0, config.keepRecentToolResults);
-  for (let k = Math.max(0, toolResultCoords.length - keepRecentCount); k < toolResultCoords.length; k++) {
-    const c = toolResultCoords[k]!;
-    protectedToolSet.add(`${c.msgIdx}:${c.partIdx}`);
-  }
-
   // 2. Load lightweight observation metadata (excludes content_text for fast hot path)
   const existingByObsId = new Map<string, ObservationMeta>();
   for (const obs of store.listObservationMetas(sessionId)) {
     existingByObsId.set(obs.obsId, obs);
   }
 
-  // 3. Scan stale candidates outside the tool hot window
+  // 3. Pass A: Identify previously archived observations first so their already-saved raw tokens
+  // NEVER inflate effectiveCurrentTokens or the 12% dynamic cache-breakeven threshold!
   interface Candidate {
     msgIdx: number;
     partIdx: number;
@@ -136,7 +128,8 @@ export function applyEpochObservationMasking(
   }
 
   const candidates: Candidate[] = [];
-  let newPotentialSavings = 0;
+  const alreadyArchivedCoords = new Set<string>();
+  let alreadyArchivedSavings = 0;
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
@@ -144,36 +137,75 @@ export function applyEpochObservationMasking(
 
     for (let j = 0; j < msg.parts.length; j++) {
       const part = msg.parts[j]!;
-      if (part.type !== 'tool_result') continue;
-      if (part.maskedObsId) continue;
+      if (part.type !== 'tool_result' || part.maskedObsId) continue;
 
       const obsId = deterministicObsId(sessionId, part.callId || '', part.name, part.content);
-      const alreadyArchived = existingByObsId.has(obsId);
-
-      // Previously archived observations must always stay masked for prefix stability
-      if (alreadyArchived) {
-        const archived = existingByObsId.get(obsId)!;
+      const archived = existingByObsId.get(obsId);
+      if (archived) {
+        const estSavings = Math.max(0, archived.originalTokens - archived.stubTokens);
+        alreadyArchivedSavings += estSavings;
+        alreadyArchivedCoords.add(`${i}:${j}`);
         candidates.push({
           msgIdx: i,
           partIdx: j,
           obsId,
           originalTokens: archived.originalTokens,
-          estimatedSavings: Math.max(0, archived.originalTokens - archived.stubTokens),
+          estimatedSavings: estSavings,
           part,
           msgSeq: msg.seq,
           alreadyArchived: true,
         });
-        continue;
       }
+    }
+  }
+
+  const rawCurrentTokens =
+    options.currentTotalTokens ?? messages.reduce((acc, m) => acc + (m.tokenEstimate ?? estimateMessageTokens(m)), 0);
+  const currentTokens = Math.max(0, rawCurrentTokens - alreadyArchivedSavings);
+  const softThreshold = Math.floor(config.contextWindowTokens * config.softWatermarkRatio);
+  const hardThreshold = Math.floor(config.contextWindowTokens * config.hardWatermarkRatio);
+  const underHardPressure = currentTokens >= hardThreshold || Boolean(options.force);
+
+  // Under hard watermark (>=75%): lower min-size threshold to 500 tokens and tighten tool hot window to 8
+  // so accumulated medium tool outputs (500-1200 tok) are swept before host truncation.
+  const effectiveMinObsTokens = underHardPressure
+    ? Math.min(config.minMaskObservationTokens, 500)
+    : config.minMaskObservationTokens;
+  const keepRecentCount = underHardPressure
+    ? Math.max(0, Math.min(config.keepRecentToolResults, 8))
+    : Math.max(0, config.keepRecentToolResults);
+
+  // Hot window for tool outputs: ALWAYS protect the last `keepRecentCount` tool outputs
+  // (works cleanly for both multi-turn chats AND single-turn 50-tool-call deep coding runs!)
+  const protectedToolSet = new Set<string>();
+  for (let k = Math.max(0, toolResultCoords.length - keepRecentCount); k < toolResultCoords.length; k++) {
+    const c = toolResultCoords[k]!;
+    protectedToolSet.add(`${c.msgIdx}:${c.partIdx}`);
+  }
+
+  // Pass B: Scan new stale candidates outside the tool hot window
+  let newPotentialSavings = 0;
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (msg.protected) continue;
+
+    for (let j = 0; j < msg.parts.length; j++) {
+      const coord = `${i}:${j}`;
+      if (alreadyArchivedCoords.has(coord)) continue;
+
+      const part = msg.parts[j]!;
+      if (part.type !== 'tool_result' || part.maskedObsId) continue;
 
       // Skip protected hot-window tool results and exempt tools (write/edit/ctx_*)
-      if (protectedToolSet.has(`${i}:${j}`)) continue;
+      if (protectedToolSet.has(coord)) continue;
       const lowerName = part.name.toLowerCase();
       if (exemptTools.has(lowerName) || lowerName.startsWith('ctx_') || lowerName.includes('__ctx_')) continue;
 
       const origTokens = estimateTextTokens(part.content);
-      if (origTokens < config.minMaskObservationTokens) continue;
+      if (origTokens < effectiveMinObsTokens) continue;
 
+      const obsId = deterministicObsId(sessionId, part.callId || '', part.name, part.content);
       const summaryLine = summarizeObservationLine(part.name, part.content, part.isError);
       const stub = buildMaskStub(obsId, summaryLine, origTokens);
       const stubTokens = estimateTextTokens(stub);
@@ -194,11 +226,7 @@ export function applyEpochObservationMasking(
     }
   }
 
-  // 4. Cache-aware dynamic breakeven gate: decide whether to open a NEW masking epoch
-  const currentTokens =
-    options.currentTotalTokens ?? messages.reduce((acc, m) => acc + (m.tokenEstimate ?? estimateMessageTokens(m)), 0);
-  const softThreshold = Math.floor(config.contextWindowTokens * config.softWatermarkRatio);
-  const hardThreshold = Math.floor(config.contextWindowTokens * config.hardWatermarkRatio);
+  // 4. Cache-aware dynamic breakeven gate (using effective post-existing-mask currentTokens)
   const dynamicBreakeven = Math.max(
     config.epochMinSavingsTokens,
     Math.floor(currentTokens * (config.softEpochMinSavingsRatio ?? 0.12)),

@@ -106,6 +106,24 @@ describe('Native Pi Extension (In-Process, Zero HTTP Proxy)', () => {
     expect(cacheSum.totalCachedTokens).toBe(18000);
     expect(cacheSum.hitRate).toBeCloseTo(0.9, 2);
 
+    // Regression: when hard watermark (>=75%) is crossed inside a tool loop where tail is `toolResult`
+    // (NOT `user`), advisory MUST be injected into the tail toolResult content!
+    const hugeUserContext = 'context_padding_block '.repeat(7_500); // ~41K tok on 50K window (>80%)
+    const highWatermarkOut = contextHandler(
+      {
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: hugeUserContext }], timestamp: 10 },
+          { role: 'assistant', content: [{ type: 'toolCall', id: 'tc_adv', name: 'read', arguments: {} }], timestamp: 11 },
+          { role: 'toolResult', toolCallId: 'tc_adv', toolName: 'read', content: [{ type: 'text', text: 'file contents' }], isError: false, timestamp: 12 },
+        ],
+      },
+      mockCtx,
+    );
+    expect(highWatermarkOut.messages[2].role).toBe('toolResult');
+    expect(highWatermarkOut.messages[2].content[0].text).toContain('file contents');
+    expect(highWatermarkOut.messages[2].content[0].text).toContain('[ContextLoom Note:');
+    expect(highWatermarkOut.messages[2].content[0].text).toContain('ctx_fold');
+
     engine.store.close();
   });
 });

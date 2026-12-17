@@ -361,4 +361,55 @@ describe('Tier-2 Partial-Commit Folding + Oversized Spill + Bounded Ledger', () 
     expect(strictSchemaFold.isError).toBeFalsy();
     expect(strictSchemaFold.text).toContain('1 committed');
   });
+
+  it('subtracts already-archived tokens from dynamic breakeven and sweeps 500-1200 tok outputs above hard watermark', async () => {
+    const { engine } = await makeTempEngine({
+      contextWindowTokens: 40_000,
+      softWatermarkRatio: 0.50,
+      hardWatermarkRatio: 0.75, // 30_000
+      keepRecentTurns: 4,
+      keepRecentToolResults: 2,
+      minMaskObservationTokens: 1_200,
+      epochMinSavingsTokens: 2_000,
+      softEpochMinSavingsRatio: 0.12,
+    });
+
+    // 1. Archive 10 huge outputs (~50K raw tokens total!) in turn 1
+    const hugeOut = 'archived_huge_line_content_padding '.repeat(550); // ~5.2K tok each
+    const base: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Run big scan' }] },
+    ];
+    let seq = 2;
+    for (let i = 0; i < 10; i++) {
+      base.push({ id: `ah${i}`, seq: seq++, role: 'assistant', parts: [{ type: 'tool_call', callId: `ch${i}`, name: 'bash', argsJson: '{}' }] });
+      base.push({ id: `th${i}`, seq: seq++, role: 'tool', parts: [{ type: 'tool_result', callId: `ch${i}`, name: 'bash', content: `${i}:${hugeOut}` }] });
+    }
+    base.push({ id: 'ah_hot1', seq: seq++, role: 'assistant', parts: [{ type: 'tool_call', callId: 'ch_h1', name: 'read', argsJson: '{}' }] });
+    base.push({ id: 'th_hot1', seq: seq++, role: 'tool', parts: [{ type: 'tool_result', callId: 'ch_h1', name: 'read', content: 'hot1' }] });
+    base.push({ id: 'ah_hot2', seq: seq++, role: 'assistant', parts: [{ type: 'tool_call', callId: 'ch_h2', name: 'read', argsJson: '{}' }] });
+    base.push({ id: 'th_hot2', seq: seq++, role: 'tool', parts: [{ type: 'tool_result', callId: 'ch_h2', name: 'read', content: 'hot2' }] });
+
+    const first = engine.materialize('s_adaptive', base);
+    expect(first.masking.maskedCount).toBe(10);
+
+    // 2. Add 8 medium (750 tok) tool outputs + big assistant prose pushing effective tokens > 75% (30K).
+    // Even though 10 previously-archived outputs total ~52K raw tokens, effective tokens stay accurate
+    // AND under hard pressure (>=75%) the 750-tok outputs (<1200 normal threshold) MUST be swept!
+    const medOut = 'medium_tool_output_entry_status_ok '.repeat(80); // ~750 tok
+    const next: CanonicalMessage[] = [...base];
+    next.push({ id: 'u2', seq: seq++, role: 'user', parts: [{ type: 'text', text: 'x'.repeat(110_000) }] }); // ~29K tok
+    for (let i = 0; i < 8; i++) {
+      next.push({ id: `am${i}`, seq: seq++, role: 'assistant', parts: [{ type: 'tool_call', callId: `cm${i}`, name: 'bash', argsJson: '{}' }] });
+      next.push({ id: `tm${i}`, seq: seq++, role: 'tool', parts: [{ type: 'tool_result', callId: `cm${i}`, name: 'bash', content: `med_${i}:${medOut}` }] });
+    }
+    next.push({ id: 'am_hot1', seq: seq++, role: 'assistant', parts: [{ type: 'tool_call', callId: 'cm_h1', name: 'read', argsJson: '{}' }] });
+    next.push({ id: 'tm_hot1', seq: seq++, role: 'tool', parts: [{ type: 'tool_result', callId: 'cm_h1', name: 'read', content: 'latest1' }] });
+    next.push({ id: 'am_hot2', seq: seq++, role: 'assistant', parts: [{ type: 'tool_call', callId: 'cm_h2', name: 'read', argsJson: '{}' }] });
+    next.push({ id: 'tm_hot2', seq: seq++, role: 'tool', parts: [{ type: 'tool_result', callId: 'cm_h2', name: 'read', content: 'latest2' }] });
+
+    const second = engine.materialize('s_adaptive', next);
+    expect(second.masking.triggered).toBe(true);
+    // 10 previously archived + 8 newly swept medium (750 tok) outputs = 18 masked total!
+    expect(second.masking.maskedCount).toBe(18);
+  });
 });
