@@ -412,4 +412,49 @@ describe('Tier-2 Partial-Commit Folding + Oversized Spill + Bounded Ledger', () 
     // 10 previously archived + 8 newly swept medium (750 tok) outputs = 18 masked total!
     expect(second.masking.maskedCount).toBe(18);
   });
+
+  it('never swallows post-compaction messages with stale pre-compaction folded blocks', async () => {
+    const { engine } = await makeTempEngine();
+    const preCompaction: CanonicalMessage[] = [
+      { id: 'old1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Old task phase 1' }] },
+      { id: 'old2', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Finished old phase 1' }] },
+      { id: 'old3', seq: 3, role: 'user', parts: [{ type: 'text', text: 'Old task phase 2' }] },
+      { id: 'old4', seq: 4, role: 'assistant', parts: [{ type: 'text', text: 'Finished old phase 2' }] },
+      { id: 'old5', seq: 5, role: 'user', parts: [{ type: 'text', text: 'Current active prompt' }] },
+    ];
+
+    const foldRes = engine.fold('s_compact_reset', preCompaction, [
+      { startSeq: 1, endSeq: 4, topic: 'Old pre-compaction work', summary: 'Summary of old work' },
+    ]);
+    expect(foldRes.committed.length).toBe(1);
+
+    // Confirm block applies on the original matching timeline
+    const beforeReset = engine.materialize('s_compact_reset', preCompaction);
+    expect(beforeReset.messages[0]!.kind).toBe('folded_block');
+
+    // Simulate host compaction resetting seq back to 1..4 with brand-new messages!
+    const postCompaction: CanonicalMessage[] = [
+      { id: 'new1', seq: 1, role: 'user', parts: [{ type: 'text', text: '[Compaction summary]' }] },
+      { id: 'new2', seq: 2, role: 'user', parts: [{ type: 'text', text: 'Stop old work, fix the diff report now!' }] },
+      { id: 'new3', seq: 3, role: 'assistant', parts: [{ type: 'text', text: 'Checking diff report...' }] },
+      { id: 'new4', seq: 4, role: 'user', parts: [{ type: 'text', text: 'Can you hear me?!' }] },
+    ];
+
+    const afterReset = engine.materialize('s_compact_reset', postCompaction);
+    // ZERO new messages may be swallowed by the stale pre-compaction seq 1-4 block!
+    expect(afterReset.messages.some((m) => m.kind === 'folded_block')).toBe(false);
+    expect(afterReset.messages.length).toBe(4);
+    const texts = afterReset.messages.map((m) => (m.parts[0]?.type === 'text' ? m.parts[0].text : ''));
+    expect(texts).toContain('Stop old work, fix the diff report now!');
+    expect(texts).toContain('Can you hear me?!');
+
+    // Also verify new folds on the post-compaction timeline are NOT blocked by stale overlap!
+    const newFold = engine.fold('s_compact_reset', postCompaction, [
+      { startSeq: 1, endSeq: 3, topic: 'Post-compaction span', summary: 'Fresh post-compaction summary' },
+    ]);
+    expect(newFold.committed.length).toBe(1);
+    const afterNewFold = engine.materialize('s_compact_reset', postCompaction);
+    expect(afterNewFold.messages[0]!.kind).toBe('folded_block');
+    expect(afterNewFold.messages[1]!.parts[0]!.type === 'text' ? afterNewFold.messages[1]!.parts[0]!.text : '').toBe('Can you hear me?!');
+  });
 });

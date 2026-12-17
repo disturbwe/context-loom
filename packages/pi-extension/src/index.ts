@@ -215,6 +215,14 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
           event?.preparation?.tokensBefore ??
           canonical.reduce((acc, m) => acc + (m.tokenEstimate ?? 0), 0);
 
+        // Pi is about to rewrite the session prefix and renumber post-compaction messages from seq 1.
+        // Clear pre-compaction folded blocks (their summaries are already embedded in `summary`)
+        // so old seq ranges can never collide with post-compaction turns.
+        for (const blk of store.listBlocks(sid)) {
+          store.deleteBlock(sid, blk.blockId);
+        }
+        lastAdvisoryTurnBySession.delete(sid);
+
         return {
           compaction: {
             summary,

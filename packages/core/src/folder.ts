@@ -86,6 +86,92 @@ export function parseFoldInput(input: string | FoldRangeInput[]): FoldRangeInput
  *    and a bounded summary + file pointer is committed instead of rejecting the fold.
  * 4. Atomic boundary snapping: ranges automatically expand to keep tool_call ↔ tool_result pairs intact.
  */
+function fingerprintMessage(msg: CanonicalMessage): string {
+  const partsSig = msg.parts
+    .map((p) => {
+      switch (p.type) {
+        case 'text':
+          return `t:${p.text.slice(0, 120)}`;
+        case 'tool_call':
+          return `tc:${p.callId}:${p.name}`;
+        case 'tool_result':
+          return `tr:${p.callId}:${p.name}:${p.content.slice(0, 80)}`;
+        case 'reasoning':
+          return `r:${p.text.slice(0, 60)}`;
+        case 'image':
+          return `img:${p.mimeType}:${p.blobRef ?? p.uri ?? ''}`;
+      }
+    })
+    .join('|');
+  return `${msg.role}#${partsSig}`;
+}
+
+interface BlockAnchorSignature {
+  length: number;
+  first: string;
+  middle: string;
+  last: string;
+}
+
+const blockAnchorCache = new Map<string, BlockAnchorSignature | null>();
+
+function getBlockAnchorSignature(block: FoldedBlock): BlockAnchorSignature | null {
+  const cacheKey = `${block.sessionId}:${block.blockId}:${block.createdAt}`;
+  if (blockAnchorCache.has(cacheKey)) {
+    return blockAnchorCache.get(cacheKey)!;
+  }
+  try {
+    const parsed = JSON.parse(block.originalMessagesJson) as CanonicalMessage[];
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      blockAnchorCache.set(cacheKey, null);
+      return null;
+    }
+    const sig: BlockAnchorSignature = {
+      length: parsed.length,
+      first: fingerprintMessage(parsed[0]!),
+      middle: fingerprintMessage(parsed[Math.floor(parsed.length / 2)]!),
+      last: fingerprintMessage(parsed[parsed.length - 1]!),
+    };
+    blockAnchorCache.set(cacheKey, sig);
+    return sig;
+  } catch {
+    blockAnchorCache.set(cacheKey, null);
+    return null;
+  }
+}
+
+/**
+ * Verifies that a persisted FoldedBlock still corresponds to the EXACT messages at
+ * `startSeq..endSeq` in the current timeline. Prevents pre-compaction or pre-branch
+ * blocks from ever swallowing unrelated new messages after host compaction resets seq!
+ */
+export function doesBlockMatchTimeline(
+  messages: readonly CanonicalMessage[],
+  block: FoldedBlock,
+): boolean {
+  const slice = messages.filter((m) => m.seq >= block.startSeq && m.seq <= block.endSeq);
+  if (slice.length === 0) return false;
+
+  // Never apply a block partially (must cover full range) or over a protected active user turn
+  if (slice[0]!.seq !== block.startSeq || slice[slice.length - 1]!.seq !== block.endSeq) {
+    return false;
+  }
+  if (slice.some((m) => m.protected)) {
+    return false;
+  }
+
+  const sig = getBlockAnchorSignature(block);
+  if (!sig) return false;
+  if (slice.length !== sig.length) return false;
+
+  const midIdx = Math.floor(slice.length / 2);
+  return (
+    fingerprintMessage(slice[0]!) === sig.first &&
+    fingerprintMessage(slice[midIdx]!) === sig.middle &&
+    fingerprintMessage(slice[slice.length - 1]!) === sig.last
+  );
+}
+
 export function commitFoldBatch(
   sessionId: string,
   messages: readonly CanonicalMessage[],
@@ -98,8 +184,10 @@ export function commitFoldBatch(
   const skipped: FoldRangeOutcome[] = [];
   let totalTokensSaved = 0;
 
-  const existingBlocks = store.listBlocks(sessionId);
-  let blockCounter = existingBlocks.length;
+  // Only treat blocks still matching the current timeline as overlapping (ignore stale pre-compaction blocks)
+  const allStoredBlocks = store.listBlocks(sessionId);
+  const existingBlocks = allStoredBlocks.filter((b) => doesBlockMatchTimeline(messages, b));
+  let blockCounter = allStoredBlocks.length;
 
   for (const range of ranges) {
     if (!Number.isInteger(range.startSeq) || !Number.isInteger(range.endSeq) || range.startSeq > range.endSeq) {
@@ -192,7 +280,10 @@ export function commitFoldBatch(
 
     const originalTokens = estimateConversationTokens(slice);
     const summaryTokens = estimateTextTokens(summaryMarkdown) + 24;
-    const blockId = nextBlockId(sessionId, snapped.startSeq, snapped.endSeq, blockCounter++);
+    let blockId = nextBlockId(sessionId, snapped.startSeq, snapped.endSeq, blockCounter++);
+    while (store.getBlock(sessionId, blockId)) {
+      blockId = nextBlockId(sessionId, snapped.startSeq, snapped.endSeq, blockCounter++);
+    }
 
     const block: FoldedBlock = {
       blockId,
@@ -229,7 +320,8 @@ export function commitFoldBatch(
 
 /**
  * Materialize the conversation view by substituting committed FoldedBlocks in place of their source spans.
- * Produces deterministic text without injecting any XML tags into message content.
+ * Verifies exact timeline identity (bounds + non-protected + content anchors) so stale pre-compaction
+ * blocks can NEVER swallow new user messages or tool results after host compaction/rewind.
  */
 export function applyFoldedBlocks(
   messages: readonly CanonicalMessage[],
@@ -237,12 +329,16 @@ export function applyFoldedBlocks(
 ): CanonicalMessage[] {
   if (blocks.length === 0) return [...messages];
 
-  const sorted = [...blocks].sort((a, b) => a.startSeq - b.startSeq);
+  const validBlocks = blocks
+    .filter((b) => doesBlockMatchTimeline(messages, b))
+    .sort((a, b) => a.startSeq - b.startSeq);
+  if (validBlocks.length === 0) return [...messages];
+
   const out: CanonicalMessage[] = [];
   const emittedBlockIds = new Set<string>();
 
   for (const msg of messages) {
-    const covering = sorted.find((b) => msg.seq >= b.startSeq && msg.seq <= b.endSeq);
+    const covering = validBlocks.find((b) => msg.seq >= b.startSeq && msg.seq <= b.endSeq);
     if (!covering) {
       out.push(msg);
       continue;

@@ -124,6 +124,16 @@ describe('Native Pi Extension (In-Process, Zero HTTP Proxy)', () => {
     expect(highWatermarkOut.messages[2].content[0].text).toContain('[ContextLoom Note:');
     expect(highWatermarkOut.messages[2].content[0].text).toContain('ctx_fold');
 
+    // Regression: session_before_compact clears pre-compaction blocks so post-compaction seq 1..N never collide
+    engine.fold('pi_sess_001', [
+      { id: 'm1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'old turn 1' }] },
+      { id: 'm2', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'old reply 1' }] },
+      { id: 'm3', seq: 3, role: 'user', parts: [{ type: 'text', text: 'old turn 2' }] },
+    ], [{ startSeq: 1, endSeq: 2, topic: 'Pre-compact span', summary: 'Old summary' }]);
+    expect(engine.store.listBlocks('pi_sess_001').length).toBe(1);
+    handlers.get('session_before_compact')!({ preparation: { firstKeptEntryId: 'e_post' } }, mockCtx);
+    expect(engine.store.listBlocks('pi_sess_001').length).toBe(0);
+
     engine.store.close();
   });
 });
