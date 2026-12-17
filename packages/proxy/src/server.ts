@@ -338,7 +338,6 @@ async function forwardHttpRequest(
             connection: 'close',
             'content-length': String(body.length),
           },
-          timeout: PRE_HEADER_TIMEOUT_MS,
         },
         (res) => {
           signal?.removeEventListener('abort', onAbort);
@@ -349,7 +348,8 @@ async function forwardHttpRequest(
       );
       const onAbort = () => req.destroy(new Error('Client aborted'));
       signal?.addEventListener('abort', onAbort, { once: true });
-      req.on('timeout', () => req.destroy(new Error('Upstream request timeout')));
+      // A preconnected socket has no Agent to apply the request timeout option.
+      req.setTimeout(PRE_HEADER_TIMEOUT_MS, () => req.destroy(new Error('Upstream request timeout')));
       req.on('error', (err) => fail(err));
       tlsSocket.on('error', (err) => fail(err));
       tunnelSocket.on('error', (err) => fail(err));

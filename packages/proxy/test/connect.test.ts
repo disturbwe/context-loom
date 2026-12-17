@@ -45,7 +45,12 @@ async function setup(handler: http.RequestListener, timeout = false) {
   vi.spyOn(tls, 'connect').mockImplementation(((options: tls.ConnectionOptions) => {
     const socket = connect({ ...options, ca });
     socket.once('close', () => seen.closed++);
-    if (timeout) socket.once('secureConnect', () => socket.setTimeout(50));
+    if (timeout) {
+      // Accelerate the configured pre-header timer only if the proxy actually arms it.
+      const setTimeout = socket.setTimeout.bind(socket);
+      vi.spyOn(socket, 'setTimeout').mockImplementation((ms, callback) =>
+        setTimeout(ms === 65_000 ? 50 : ms, callback));
+    }
     return socket;
   }) as typeof tls.connect);
   const upstream = https.createServer({ cert: ca, key: fs.readFileSync(key) }, (req, res) => {
