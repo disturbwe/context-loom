@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/codecs" },
+    { "path": "./packages/pi-extension" },
+    { "path": "./packages/proxy" },
+    { "path": "./packages/cli" }
+  ]
+}

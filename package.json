@@ -1,0 +1,27 @@
+{
+  "name": "context-loom",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-agent context management engine (Pi, Antigravity, Claude Code, Codex, OpenCode) with cache-aware epoch observation masking, anchored ledgers, partial-commit folding, and SQLite FTS5 cold archive.",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "cli": "node packages/cli/dist/cli.js",
+    "replay": "node packages/cli/dist/cli.js replay"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

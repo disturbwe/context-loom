@@ -1,0 +1,14 @@
+{
+  "name": "@context-loom/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "context-loom": "./dist/cli.js"
+  },
+  "dependencies": {
+    "@context-loom/core": "0.1.0",
+    "@context-loom/codecs": "0.1.0",
+    "@context-loom/pi-extension": "0.1.0",
+    "@context-loom/proxy": "0.1.0"
+  }
+}

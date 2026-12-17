@@ -1,0 +1,784 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  ArchivedObservation,
+  CacheEvent,
+  CacheSummary,
+  FoldedBlock,
+  LedgerEntry,
+  LedgerKind,
+  LedgerStatus,
+  SearchHit,
+} from './types.js';
+
+interface SqliteStatement {
+  run(...params: unknown[]): { changes: number; lastInsertRowid: number | bigint };
+  get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Record<string, unknown>[];
+}
+
+interface SqliteDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+}
+
+let cachedNodeSqlite: { DatabaseSync: new (path: string) => SqliteDatabase } | null | undefined;
+
+async function loadNodeSqlite(): Promise<{ DatabaseSync: new (path: string) => SqliteDatabase } | null> {
+  if (cachedNodeSqlite !== undefined) return cachedNodeSqlite;
+  try {
+    // Dynamic specifier avoids static bundler issues while using Node 22.5+ built-in sqlite
+    const modName = 'node:sqlite';
+    const mod = (await import(modName)) as { DatabaseSync?: new (path: string) => SqliteDatabase };
+    cachedNodeSqlite = mod.DatabaseSync ? { DatabaseSync: mod.DatabaseSync } : null;
+  } catch {
+    cachedNodeSqlite = null;
+  }
+  return cachedNodeSqlite;
+}
+
+export interface ObservationMeta {
+  obsId: string;
+  sessionId: string;
+  msgSeq: number;
+  toolName: string;
+  callId: string;
+  summaryLine: string;
+  originalTokens: number;
+  stubTokens: number;
+  blobPath?: string;
+  createdAt: number;
+}
+
+export interface LoomStore {
+  readonly backend: 'sqlite' | 'memory';
+  readonly dataDir: string;
+  ensureSession(sessionId: string, meta?: { agent?: string; model?: string; workspace?: string }): void;
+  getLatestSessionId(): string | undefined;
+  saveObservation(obs: ArchivedObservation): void;
+  getObservation(sessionId: string, obsId: string): ArchivedObservation | undefined;
+  listObservations(sessionId: string): ArchivedObservation[];
+  listObservationMetas(sessionId: string): ObservationMeta[];
+  saveBlock(block: FoldedBlock): void;
+  getBlock(sessionId: string, blockId: string): FoldedBlock | undefined;
+  listBlocks(sessionId: string): FoldedBlock[];
+  deleteBlock(sessionId: string, blockId: string): boolean;
+  upsertLedger(entry: LedgerEntry): void;
+  listLedger(sessionId: string, filter?: { status?: LedgerStatus; kind?: LedgerKind }): LedgerEntry[];
+  recordCacheEvent(ev: CacheEvent): void;
+  getCacheSummary(sessionId: string): CacheSummary;
+  search(sessionId: string, query: string, limit?: number): SearchHit[];
+  writeBlob(content: string | Buffer, ext: string): string;
+  readBlob(blobPath: string): Buffer | undefined;
+  close(): void;
+}
+
+export function resolveDefaultDataDir(): string {
+  return process.env.CONTEXT_LOOM_DIR || path.join(os.homedir(), '.context-loom');
+}
+
+export async function createLoomStore(dataDir?: string): Promise<LoomStore> {
+  const dir = dataDir || resolveDefaultDataDir();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(path.join(dir, 'blobs'), { recursive: true });
+
+  const sqlite = await loadNodeSqlite();
+  if (sqlite) {
+    return new SqliteLoomStore(dir, sqlite.DatabaseSync);
+  }
+  return new MemoryLoomStore(dir);
+}
+
+/**
+ * Synchronous factory for contexts where node:sqlite is already known to be available or in-memory is desired.
+ */
+export function createMemoryStore(dataDir?: string): LoomStore {
+  const dir = dataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'context-loom-'));
+  fs.mkdirSync(path.join(dir, 'blobs'), { recursive: true });
+  return new MemoryLoomStore(dir);
+}
+
+class SqliteLoomStore implements LoomStore {
+  readonly backend = 'sqlite' as const;
+  readonly dataDir: string;
+  private db: SqliteDatabase;
+  private ftsAvailable = true;
+
+  constructor(dataDir: string, DatabaseSyncCtor: new (p: string) => SqliteDatabase) {
+    this.dataDir = dataDir;
+    const dbPath = path.join(dataDir, 'loom.sqlite');
+    this.db = new DatabaseSyncCtor(dbPath);
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        agent TEXT,
+        model TEXT,
+        workspace TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS observations (
+        obs_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        msg_seq INTEGER NOT NULL,
+        tool_name TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        summary_line TEXT NOT NULL,
+        content_text TEXT NOT NULL,
+        original_tokens INTEGER NOT NULL,
+        stub_tokens INTEGER NOT NULL,
+        blob_path TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, obs_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_obs_session_seq ON observations(session_id, msg_seq);
+
+      CREATE TABLE IF NOT EXISTS blocks (
+        block_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        start_seq INTEGER NOT NULL,
+        end_seq INTEGER NOT NULL,
+        topic TEXT NOT NULL,
+        summary_markdown TEXT NOT NULL,
+        original_messages_json TEXT NOT NULL,
+        original_tokens INTEGER NOT NULL,
+        summary_tokens INTEGER NOT NULL,
+        spill_file_path TEXT,
+        tier INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, block_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_blocks_session_range ON blocks(session_id, start_seq, end_seq);
+
+      CREATE TABLE IF NOT EXISTS ledger (
+        item_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        text TEXT NOT NULL,
+        source_ref TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, item_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_ledger_session_status ON ledger(session_id, status);
+
+      CREATE TABLE IF NOT EXISTS cache_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        request_seq INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        cached_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        prefix_hash TEXT NOT NULL,
+        miss_reason TEXT NOT NULL,
+        repay_tokens INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_cache_session ON cache_events(session_id, id);
+    `);
+
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(
+          session_id UNINDEXED,
+          ref_id UNINDEXED,
+          ref_type UNINDEXED,
+          title,
+          body
+        );
+      `);
+    } catch {
+      this.ftsAvailable = false;
+    }
+  }
+
+  ensureSession(sessionId: string, meta?: { agent?: string; model?: string; workspace?: string }): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (session_id, agent, model, workspace, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           agent = COALESCE(excluded.agent, sessions.agent),
+           model = COALESCE(excluded.model, sessions.model),
+           workspace = COALESCE(excluded.workspace, sessions.workspace),
+           updated_at = excluded.updated_at`,
+      )
+      .run(sessionId, meta?.agent ?? null, meta?.model ?? null, meta?.workspace ?? null, now, now);
+  }
+
+  private upsertFts(sessionId: string, refId: string, refType: string, title: string, body: string): void {
+    if (!this.ftsAvailable) return;
+    try {
+      this.db
+        .prepare(`DELETE FROM archive_fts WHERE session_id = ? AND ref_id = ? AND ref_type = ?`)
+        .run(sessionId, refId, refType);
+      this.db
+        .prepare(`INSERT INTO archive_fts (session_id, ref_id, ref_type, title, body) VALUES (?, ?, ?, ?, ?)`)
+        .run(sessionId, refId, refType, title, body.slice(0, 120_000));
+    } catch {
+      // Non-fatal: fallback LIKE search still works
+    }
+  }
+
+  getLatestSessionId(): string | undefined {
+    const row = this.db
+      .prepare(`SELECT session_id FROM sessions ORDER BY updated_at DESC LIMIT 1`)
+      .get();
+    return row?.session_id ? String(row.session_id) : undefined;
+  }
+
+  saveObservation(obs: ArchivedObservation): void {
+    this.ensureSession(obs.sessionId);
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO observations
+         (obs_id, session_id, msg_seq, tool_name, call_id, summary_line, content_text, original_tokens, stub_tokens, blob_path, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        obs.obsId,
+        obs.sessionId,
+        obs.msgSeq,
+        obs.toolName,
+        obs.callId,
+        obs.summaryLine,
+        obs.contentText,
+        obs.originalTokens,
+        obs.stubTokens,
+        obs.blobPath ?? null,
+        obs.createdAt,
+      );
+    this.upsertFts(obs.sessionId, obs.obsId, 'observation', `${obs.toolName} ${obs.summaryLine}`, obs.contentText);
+  }
+
+  getObservation(sessionId: string, obsId: string): ArchivedObservation | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM observations WHERE session_id = ? AND obs_id = ?`)
+      .get(sessionId, obsId);
+    if (!row) return undefined;
+    return mapObservationRow(row);
+  }
+
+  listObservations(sessionId: string): ArchivedObservation[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM observations WHERE session_id = ? ORDER BY msg_seq ASC`)
+      .all(sessionId);
+    return rows.map(mapObservationRow);
+  }
+
+  listObservationMetas(sessionId: string): ObservationMeta[] {
+    const rows = this.db
+      .prepare(
+        `SELECT obs_id, session_id, msg_seq, tool_name, call_id, summary_line, original_tokens, stub_tokens, blob_path, created_at
+         FROM observations WHERE session_id = ? ORDER BY msg_seq ASC`,
+      )
+      .all(sessionId);
+    return rows.map((r) => ({
+      obsId: String(r.obs_id),
+      sessionId: String(r.session_id),
+      msgSeq: Number(r.msg_seq),
+      toolName: String(r.tool_name),
+      callId: String(r.call_id),
+      summaryLine: String(r.summary_line),
+      originalTokens: Number(r.original_tokens),
+      stubTokens: Number(r.stub_tokens),
+      blobPath: r.blob_path ? String(r.blob_path) : undefined,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  saveBlock(block: FoldedBlock): void {
+    this.ensureSession(block.sessionId);
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO blocks
+         (block_id, session_id, start_seq, end_seq, topic, summary_markdown, original_messages_json, original_tokens, summary_tokens, spill_file_path, tier, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        block.blockId,
+        block.sessionId,
+        block.startSeq,
+        block.endSeq,
+        block.topic,
+        block.summaryMarkdown,
+        block.originalMessagesJson,
+        block.originalTokens,
+        block.summaryTokens,
+        block.spillFilePath ?? null,
+        block.tier,
+        block.createdAt,
+      );
+    this.upsertFts(
+      block.sessionId,
+      block.blockId,
+      'block',
+      block.topic,
+      `${block.summaryMarkdown}\n${block.originalMessagesJson.slice(0, 60_000)}`,
+    );
+  }
+
+  getBlock(sessionId: string, blockId: string): FoldedBlock | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM blocks WHERE session_id = ? AND block_id = ?`)
+      .get(sessionId, blockId);
+    if (!row) return undefined;
+    return mapBlockRow(row);
+  }
+
+  listBlocks(sessionId: string): FoldedBlock[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM blocks WHERE session_id = ? ORDER BY start_seq ASC`)
+      .all(sessionId);
+    return rows.map(mapBlockRow);
+  }
+
+  deleteBlock(sessionId: string, blockId: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM blocks WHERE session_id = ? AND block_id = ?`)
+      .run(sessionId, blockId);
+    if (this.ftsAvailable) {
+      try {
+        this.db
+          .prepare(`DELETE FROM archive_fts WHERE session_id = ? AND ref_id = ? AND ref_type = 'block'`)
+          .run(sessionId, blockId);
+      } catch {
+        // ignore
+      }
+    }
+    return res.changes > 0;
+  }
+
+  upsertLedger(entry: LedgerEntry): void {
+    this.ensureSession(entry.sessionId);
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO ledger (item_id, session_id, kind, status, text, source_ref, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.id,
+        entry.sessionId,
+        entry.kind,
+        entry.status,
+        entry.text,
+        entry.sourceRef ?? null,
+        entry.updatedAt,
+      );
+    this.upsertFts(entry.sessionId, entry.id, 'ledger', `${entry.kind}:${entry.status}`, entry.text);
+  }
+
+  listLedger(sessionId: string, filter?: { status?: LedgerStatus; kind?: LedgerKind }): LedgerEntry[] {
+    const clauses = ['session_id = ?'];
+    const params: unknown[] = [sessionId];
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.kind) {
+      clauses.push('kind = ?');
+      params.push(filter.kind);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM ledger WHERE ${clauses.join(' AND ')} ORDER BY updated_at ASC`)
+      .all(...params);
+    return rows.map((r) => ({
+      id: String(r.item_id),
+      sessionId: String(r.session_id),
+      kind: r.kind as LedgerKind,
+      status: r.status as LedgerStatus,
+      text: String(r.text),
+      sourceRef: r.source_ref ? String(r.source_ref) : undefined,
+      updatedAt: Number(r.updated_at),
+    }));
+  }
+
+  recordCacheEvent(ev: CacheEvent): void {
+    this.ensureSession(ev.sessionId);
+    this.db
+      .prepare(
+        `INSERT INTO cache_events (session_id, request_seq, input_tokens, cached_tokens, output_tokens, prefix_hash, miss_reason, repay_tokens, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ev.sessionId,
+        ev.requestSeq,
+        ev.inputTokens,
+        ev.cachedTokens,
+        ev.outputTokens,
+        ev.prefixHash,
+        ev.missReason,
+        ev.repayTokens,
+        ev.createdAt,
+      );
+  }
+
+  getCacheSummary(sessionId: string): CacheSummary {
+    const rows = this.db
+      .prepare(`SELECT * FROM cache_events WHERE session_id = ?`)
+      .all(sessionId);
+    return summarizeCacheRows(rows);
+  }
+
+  search(sessionId: string, query: string, limit = 8): SearchHit[] {
+    const q = query.trim();
+    if (!q) return [];
+    const hits: SearchHit[] = [];
+
+    if (this.ftsAvailable) {
+      try {
+        // Quote each token so special punctuation (/, :, -) never causes FTS5 syntax errors
+        const safeQuery = q
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((tok) => `"${tok.replace(/"/g, '""')}"`)
+          .join(' OR ');
+        const rows = this.db
+          .prepare(
+            `SELECT ref_id, ref_type, title, snippet(archive_fts, 4, '[', ']', '…', 20) AS snip
+             FROM archive_fts
+             WHERE session_id = ? AND archive_fts MATCH ?
+             ORDER BY rank
+             LIMIT ?`,
+          )
+          .all(sessionId, safeQuery, limit);
+        for (const r of rows) {
+          hits.push({
+            refId: String(r.ref_id),
+            refType: r.ref_type as SearchHit['refType'],
+            title: String(r.title),
+            snippet: String(r.snip ?? ''),
+          });
+        }
+        if (hits.length > 0) return hits;
+      } catch {
+        // Fall through to substring search
+      }
+    }
+
+    // Reliable substring fallback (especially helpful for CJK phrases without spaces)
+    const pattern = `%${q}%`;
+    const blockRows = this.db
+      .prepare(
+        `SELECT block_id, topic, summary_markdown, original_tokens FROM blocks
+         WHERE session_id = ? AND (topic LIKE ? OR summary_markdown LIKE ? OR original_messages_json LIKE ?)
+         LIMIT ?`,
+      )
+      .all(sessionId, pattern, pattern, pattern, limit);
+    for (const r of blockRows) {
+      hits.push({
+        refId: String(r.block_id),
+        refType: 'block',
+        title: String(r.topic),
+        snippet: extractSnippet(String(r.summary_markdown), q),
+        tokens: Number(r.original_tokens),
+      });
+    }
+
+    const obsRows = this.db
+      .prepare(
+        `SELECT obs_id, tool_name, summary_line, content_text, original_tokens FROM observations
+         WHERE session_id = ? AND (summary_line LIKE ? OR content_text LIKE ?)
+         LIMIT ?`,
+      )
+      .all(sessionId, pattern, pattern, Math.max(1, limit - hits.length));
+    for (const r of obsRows) {
+      hits.push({
+        refId: String(r.obs_id),
+        refType: 'observation',
+        title: `${r.tool_name}: ${r.summary_line}`,
+        snippet: extractSnippet(String(r.content_text), q),
+        tokens: Number(r.original_tokens),
+      });
+    }
+
+    return hits.slice(0, limit);
+  }
+
+  writeBlob(content: string | Buffer, ext: string): string {
+    const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+    const hash = createHash('sha256').update(buf).digest('hex').slice(0, 20);
+    const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '') || 'txt';
+    const filePath = path.join(this.dataDir, 'blobs', `${hash}.${safeExt}`);
+    if (!fs.existsSync(filePath)) {
+      fs.writeFileSync(filePath, buf);
+    }
+    return filePath;
+  }
+
+  readBlob(blobPath: string): Buffer | undefined {
+    try {
+      return fs.readFileSync(blobPath);
+    } catch {
+      return undefined;
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
+class MemoryLoomStore implements LoomStore {
+  readonly backend = 'memory' as const;
+  readonly dataDir: string;
+  private sessions = new Map<string, number>();
+  private observations = new Map<string, Map<string, ArchivedObservation>>();
+  private blocks = new Map<string, Map<string, FoldedBlock>>();
+  private ledger = new Map<string, Map<string, LedgerEntry>>();
+  private cacheEvents = new Map<string, CacheEvent[]>();
+
+  constructor(dataDir: string) {
+    this.dataDir = dataDir;
+  }
+
+  ensureSession(sessionId: string): void {
+    this.sessions.set(sessionId, Date.now());
+  }
+
+  getLatestSessionId(): string | undefined {
+    let latestId: string | undefined;
+    let latestTs = -1;
+    for (const [sid, ts] of this.sessions.entries()) {
+      if (ts >= latestTs) {
+        latestTs = ts;
+        latestId = sid;
+      }
+    }
+    return latestId;
+  }
+
+  saveObservation(obs: ArchivedObservation): void {
+    this.ensureSession(obs.sessionId);
+    let m = this.observations.get(obs.sessionId);
+    if (!m) {
+      m = new Map();
+      this.observations.set(obs.sessionId, m);
+    }
+    m.set(obs.obsId, obs);
+  }
+
+  getObservation(sessionId: string, obsId: string): ArchivedObservation | undefined {
+    return this.observations.get(sessionId)?.get(obsId);
+  }
+
+  listObservations(sessionId: string): ArchivedObservation[] {
+    return [...(this.observations.get(sessionId)?.values() ?? [])].sort((a, b) => a.msgSeq - b.msgSeq);
+  }
+
+  listObservationMetas(sessionId: string): ObservationMeta[] {
+    return this.listObservations(sessionId).map(({ contentText: _ignored, ...meta }) => meta);
+  }
+
+  saveBlock(block: FoldedBlock): void {
+    this.ensureSession(block.sessionId);
+    let m = this.blocks.get(block.sessionId);
+    if (!m) {
+      m = new Map();
+      this.blocks.set(block.sessionId, m);
+    }
+    m.set(block.blockId, block);
+  }
+
+  getBlock(sessionId: string, blockId: string): FoldedBlock | undefined {
+    return this.blocks.get(sessionId)?.get(blockId);
+  }
+
+  listBlocks(sessionId: string): FoldedBlock[] {
+    return [...(this.blocks.get(sessionId)?.values() ?? [])].sort((a, b) => a.startSeq - b.startSeq);
+  }
+
+  deleteBlock(sessionId: string, blockId: string): boolean {
+    return this.blocks.get(sessionId)?.delete(blockId) ?? false;
+  }
+
+  upsertLedger(entry: LedgerEntry): void {
+    this.ensureSession(entry.sessionId);
+    let m = this.ledger.get(entry.sessionId);
+    if (!m) {
+      m = new Map();
+      this.ledger.set(entry.sessionId, m);
+    }
+    m.set(entry.id, entry);
+  }
+
+  listLedger(sessionId: string, filter?: { status?: LedgerStatus; kind?: LedgerKind }): LedgerEntry[] {
+    return [...(this.ledger.get(sessionId)?.values() ?? [])]
+      .filter((e) => (!filter?.status || e.status === filter.status) && (!filter?.kind || e.kind === filter.kind))
+      .sort((a, b) => a.updatedAt - b.updatedAt);
+  }
+
+  recordCacheEvent(ev: CacheEvent): void {
+    this.ensureSession(ev.sessionId);
+    const arr = this.cacheEvents.get(ev.sessionId) ?? [];
+    arr.push(ev);
+    this.cacheEvents.set(ev.sessionId, arr);
+  }
+
+  getCacheSummary(sessionId: string): CacheSummary {
+    const arr = this.cacheEvents.get(sessionId) ?? [];
+    return summarizeCacheRows(
+      arr.map((e) => ({
+        input_tokens: e.inputTokens,
+        cached_tokens: e.cachedTokens,
+        output_tokens: e.outputTokens,
+        miss_reason: e.missReason,
+        repay_tokens: e.repayTokens,
+      })),
+    );
+  }
+
+  search(sessionId: string, query: string, limit = 8): SearchHit[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const hits: SearchHit[] = [];
+
+    for (const b of this.listBlocks(sessionId)) {
+      if (
+        b.topic.toLowerCase().includes(q) ||
+        b.summaryMarkdown.toLowerCase().includes(q) ||
+        b.originalMessagesJson.toLowerCase().includes(q)
+      ) {
+        hits.push({
+          refId: b.blockId,
+          refType: 'block',
+          title: b.topic,
+          snippet: extractSnippet(b.summaryMarkdown, query),
+          tokens: b.originalTokens,
+        });
+      }
+    }
+    for (const o of this.listObservations(sessionId)) {
+      if (o.summaryLine.toLowerCase().includes(q) || o.contentText.toLowerCase().includes(q)) {
+        hits.push({
+          refId: o.obsId,
+          refType: 'observation',
+          title: `${o.toolName}: ${o.summaryLine}`,
+          snippet: extractSnippet(o.contentText, query),
+          tokens: o.originalTokens,
+        });
+      }
+    }
+    for (const l of this.listLedger(sessionId)) {
+      if (l.text.toLowerCase().includes(q)) {
+        hits.push({
+          refId: l.id,
+          refType: 'ledger',
+          title: `${l.kind}:${l.status}`,
+          snippet: l.text.slice(0, 180),
+        });
+      }
+    }
+    return hits.slice(0, limit);
+  }
+
+  writeBlob(content: string | Buffer, ext: string): string {
+    const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+    const hash = createHash('sha256').update(buf).digest('hex').slice(0, 20);
+    const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '') || 'txt';
+    const filePath = path.join(this.dataDir, 'blobs', `${hash}.${safeExt}`);
+    if (!fs.existsSync(filePath)) {
+      fs.writeFileSync(filePath, buf);
+    }
+    return filePath;
+  }
+
+  readBlob(blobPath: string): Buffer | undefined {
+    try {
+      return fs.readFileSync(blobPath);
+    } catch {
+      return undefined;
+    }
+  }
+
+  close(): void {
+    // no-op
+  }
+}
+
+function mapObservationRow(r: Record<string, unknown>): ArchivedObservation {
+  return {
+    obsId: String(r.obs_id),
+    sessionId: String(r.session_id),
+    msgSeq: Number(r.msg_seq),
+    toolName: String(r.tool_name),
+    callId: String(r.call_id),
+    summaryLine: String(r.summary_line),
+    contentText: String(r.content_text),
+    originalTokens: Number(r.original_tokens),
+    stubTokens: Number(r.stub_tokens),
+    blobPath: r.blob_path ? String(r.blob_path) : undefined,
+    createdAt: Number(r.created_at),
+  };
+}
+
+function mapBlockRow(r: Record<string, unknown>): FoldedBlock {
+  return {
+    blockId: String(r.block_id),
+    sessionId: String(r.session_id),
+    startSeq: Number(r.start_seq),
+    endSeq: Number(r.end_seq),
+    topic: String(r.topic),
+    summaryMarkdown: String(r.summary_markdown),
+    originalMessagesJson: String(r.original_messages_json),
+    originalTokens: Number(r.original_tokens),
+    summaryTokens: Number(r.summary_tokens),
+    spillFilePath: r.spill_file_path ? String(r.spill_file_path) : undefined,
+    tier: Number(r.tier),
+    createdAt: Number(r.created_at),
+  };
+}
+
+function summarizeCacheRows(rows: Record<string, unknown>[]): CacheSummary {
+  let totalInput = 0;
+  let totalCached = 0;
+  let totalOutput = 0;
+  let epochMaskRepay = 0;
+  let foldRepay = 0;
+  let upstreamMiss = 0;
+
+  for (const r of rows) {
+    totalInput += Number(r.input_tokens ?? 0);
+    totalCached += Number(r.cached_tokens ?? 0);
+    totalOutput += Number(r.output_tokens ?? 0);
+    const reason = String(r.miss_reason ?? '');
+    const repay = Number(r.repay_tokens ?? 0);
+    if (reason === 'epoch_mask_repay') epochMaskRepay += repay;
+    else if (reason === 'fold_repay') foldRepay += repay;
+    else if (reason === 'upstream_ttl_or_rewrite') upstreamMiss++;
+  }
+
+  const denom = totalInput + totalCached;
+  return {
+    totalRequests: rows.length,
+    totalInputTokens: totalInput,
+    totalCachedTokens: totalCached,
+    totalOutputTokens: totalOutput,
+    hitRate: denom > 0 ? totalCached / denom : 0,
+    epochMaskRepayTokens: epochMaskRepay,
+    foldRepayTokens: foldRepay,
+    upstreamMissCount: upstreamMiss,
+  };
+}
+
+function extractSnippet(text: string, query: string): string {
+  const lower = text.toLowerCase();
+  const idx = lower.indexOf(query.trim().toLowerCase());
+  if (idx === -1) return text.slice(0, 180).replace(/\s+/g, ' ');
+  const start = Math.max(0, idx - 60);
+  const end = Math.min(text.length, idx + query.length + 120);
+  return `${start > 0 ? '…' : ''}${text.slice(start, end).replace(/\s+/g, ' ')}${end < text.length ? '…' : ''}`;
+}

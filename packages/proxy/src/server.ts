@@ -1,0 +1,849 @@
+import { createHash } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import type { AddressInfo, Socket } from 'node:net';
+import tls from 'node:tls';
+import {
+  ContextLoomEngine,
+  createLoomStore,
+  executeLoomTool,
+  getLoomToolSchemas,
+  type CanonicalMessage,
+  type LoomStore,
+} from '@context-loom/core';
+import {
+  appendAnthropicSystemGuidance,
+  decodeAnthropicMessages,
+  decodeGeminiContents,
+  decodeOpenAIChat,
+  decodeOpenAIResponses,
+  encodeAnthropicMessages,
+  encodeGeminiContents,
+  encodeOpenAIChat,
+  encodeOpenAIResponses,
+  extractUsageAnthropicSse,
+  extractUsageGemini,
+  extractUsageOpenAIResponses,
+  injectToolsAnthropic,
+  injectToolsGemini,
+  injectToolsOpenAIChat,
+  injectToolsOpenAIResponses,
+  unwrapGeminiBody,
+} from '@context-loom/codecs';
+import { handleAnthropicWithToolLoop } from './anthropic_sse_loop.js';
+import { loadProxyConfig, resolveModelContextWindow, type ProxyGatewayConfig } from './config.js';
+import { handleGeminiWithToolLoop } from './gemini_sse_loop.js';
+
+export type WireProtocol = 'openai_responses' | 'openai_chat' | 'anthropic' | 'gemini_cloudcode' | 'passthrough';
+
+export function detectWireProtocol(urlPath: string, body: Record<string, unknown>): WireProtocol {
+  const clean = (urlPath.split('?', 2)[0] ?? '').replace(/\/+$/, '');
+  if (
+    clean.endsWith('/count_tokens') ||
+    clean.includes('/batches') ||
+    clean.endsWith('/models') ||
+    clean.includes('/event_logging') ||
+    clean.includes('/telemetry')
+  ) {
+    return 'passthrough';
+  }
+  const hasGeminiContents =
+    Array.isArray(body.contents) ||
+    Boolean(body.request && typeof body.request === 'object' && Array.isArray((body.request as Record<string, unknown>).contents));
+  if (
+    hasGeminiContents &&
+    (clean.includes(':generateContent') || clean.includes(':streamGenerateContent') || clean.includes('v1internal:'))
+  ) {
+    return 'gemini_cloudcode';
+  }
+  if (clean.endsWith('/responses') || (Array.isArray(body.input) && !Array.isArray(body.messages))) {
+    return 'openai_responses';
+  }
+  if (clean.endsWith('/messages')) {
+    return 'anthropic';
+  }
+  if (clean.endsWith('/chat/completions') || Array.isArray(body.messages)) {
+    return 'openai_chat';
+  }
+  return 'passthrough';
+}
+
+/**
+ * Resolve target upstream URL from either:
+ * 1. Embedded target path: `/loom/https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?...`
+ * 2. Header `x-loom-upstream: https://api.openai.com`
+ * 3. Configured `defaultUpstream`
+ */
+export function resolveTargetUrl(
+  reqUrl: string,
+  headers: http.IncomingHttpHeaders,
+  defaultUpstream?: string,
+): { targetUrl: string; wirePath: string; routeSessionHint?: string } | null {
+  const loomPrefix = /^\/loom\/(https?:\/\/.+)$/;
+  const match = loomPrefix.exec(reqUrl);
+  if (match?.[1]) {
+    const parsed = new URL(match[1]);
+    return { targetUrl: parsed.toString(), wirePath: parsed.pathname + parsed.search };
+  }
+
+  // Drop-in route compatibility for legacy AGY CLOUD_CODE_URL `/t3-bili/<32hex>/bili/<https://...>`
+  const compatPrefix = /^\/t3-bili\/([a-f0-9]{32})\/bili\/(https?:\/\/.+)$/;
+  const compatMatch = compatPrefix.exec(reqUrl);
+  if (compatMatch?.[1] && compatMatch?.[2]) {
+    const parsed = new URL(compatMatch[2]);
+    return {
+      targetUrl: parsed.toString(),
+      wirePath: parsed.pathname + parsed.search,
+      routeSessionHint: `t3_${compatMatch[1]}`,
+    };
+  }
+
+  const headerUpstream =
+    typeof headers['x-loom-upstream'] === 'string' ? headers['x-loom-upstream'].trim() : undefined;
+  const base = headerUpstream || defaultUpstream;
+  if (!base) return null;
+
+  const trimmedBase = base.replace(/\/+$/, '');
+  const full = `${trimmedBase}${reqUrl.startsWith('/') ? reqUrl : `/${reqUrl}`}`;
+  const parsed = new URL(full);
+  return { targetUrl: parsed.toString(), wirePath: parsed.pathname + parsed.search };
+}
+
+function extractAnthropicSessionId(body?: Record<string, unknown>): string | undefined {
+  const meta = body?.metadata as Record<string, unknown> | undefined;
+  if (!meta || typeof meta !== 'object') return undefined;
+  const rawUid = typeof meta.user_id === 'string' ? meta.user_id.trim() : '';
+  if (!rawUid) return undefined;
+
+  // Claude Code embeds `_session_<uuid>` inside metadata.user_id
+  const match = /_session_([a-zA-Z0-9._-]+)/.exec(rawUid);
+  if (match?.[1]) {
+    return `cc_${match[1]}`;
+  }
+
+  // Newer Claude Code JSON-encoded user_id format with `session_id`
+  if (rawUid.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawUid) as Record<string, unknown>;
+      if (typeof parsed.session_id === 'string' && parsed.session_id.trim()) {
+        return `cc_${parsed.session_id.trim()}`;
+      }
+    } catch {
+      // Fall through to first-message fingerprint
+    }
+  }
+  return undefined;
+}
+
+export function deriveSessionId(
+  headers: http.IncomingHttpHeaders,
+  protocol: WireProtocol,
+  messages: readonly CanonicalMessage[],
+  body?: Record<string, unknown>,
+): string {
+  const explicit =
+    headers['x-loom-session'] ||
+    headers['x-conversation-id'] ||
+    headers['x-session-id'] ||
+    headers['x-bili-plugin-conversation'];
+  if (typeof explicit === 'string' && explicit.trim()) {
+    return explicit.trim();
+  }
+  if (protocol === 'anthropic') {
+    const ccSession = extractAnthropicSessionId(body);
+    if (ccSession) return ccSession;
+  }
+  // Stable fingerprint from the first non-system message so stateless clients reuse the same archive
+  const firstUser = messages.find((m) => m.role === 'user') ?? messages[0];
+  const seed = firstUser
+    ? firstUser.parts.map((p) => (p.type === 'text' ? p.text.slice(0, 256) : p.type)).join('|')
+    : 'empty';
+  const hash = createHash('sha256').update(`${protocol}:${seed}`).digest('hex').slice(0, 14);
+  return `sess_${hash}`;
+}
+
+export interface LoomProxyHandle {
+  server: http.Server;
+  url: string;
+  port: number;
+  engine: ContextLoomEngine;
+  stats: {
+    requestsHandled: number;
+    retriesPerformed: number;
+    totalTokensSaved: number;
+    sanitizerRepairs: number;
+    toolLoopsExecuted: number;
+  };
+  close: () => Promise<void>;
+}
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+  'content-length',
+  'x-loom-upstream',
+]);
+
+function readBodyBuffer(req: http.IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function isRetryableStatus(statusCode: number): boolean {
+  return statusCode === 502 || statusCode === 503 || statusCode === 504;
+}
+
+function isRetryableError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${err.name} ${err.message} ${(err as { code?: string }).code ?? ''}` : String(err);
+  return /ECONNRESET|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|socket hang up|EOF|timeout/i.test(msg);
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+}
+
+const PRE_HEADER_TIMEOUT_MS = 65_000;
+const STREAM_IDLE_TIMEOUT_MS = 120_000;
+
+function openConnectTunnel(
+  proxyUrl: string,
+  targetHost: string,
+  targetPort: number,
+  signal?: AbortSignal,
+): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Client aborted'));
+      return;
+    }
+    const p = new URL(proxyUrl);
+    const req = http.request({
+      host: p.hostname,
+      port: Number(p.port || 80),
+      method: 'CONNECT',
+      path: `${targetHost}:${targetPort}`,
+      headers: { host: `${targetHost}:${targetPort}` },
+      agent: false,
+      timeout: 25_000,
+    });
+    const onAbort = () => req.destroy(new Error('Client aborted'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.once('connect', (res, socket) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`Upstream proxy CONNECT failed with HTTP ${res.statusCode}`));
+        return;
+      }
+      // Clear the CONNECT request timeout so it never fires 25s into a streaming response.
+      socket.setTimeout(0);
+      socket.setNoDelay(true);
+      resolve(socket);
+    });
+    req.once('timeout', () => {
+      signal?.removeEventListener('abort', onAbort);
+      req.destroy(new Error('Upstream proxy CONNECT timeout'));
+    });
+    req.once('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    req.end();
+  });
+}
+
+function attachStreamLifecycle(
+  req: http.ClientRequest,
+  res: http.IncomingMessage,
+  signal?: AbortSignal,
+): void {
+  // Switch from pre-header timeout to per-chunk idle timeout once headers arrive.
+  req.setTimeout(0);
+  res.setTimeout(STREAM_IDLE_TIMEOUT_MS, () => {
+    res.destroy(new Error('Upstream SSE stream idle timeout'));
+  });
+  const onAbort = () => {
+    if (!res.complete) {
+      res.destroy();
+    }
+    req.destroy();
+  };
+  if (signal?.aborted) {
+    onAbort();
+    return;
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const cleanup = () => signal?.removeEventListener('abort', onAbort);
+  res.once('end', cleanup);
+  res.once('close', cleanup);
+  res.once('error', cleanup);
+}
+
+async function forwardHttpRequest(
+  targetUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  body: Buffer,
+  upstreamProxy?: string,
+  signal?: AbortSignal,
+): Promise<http.IncomingMessage> {
+  if (signal?.aborted) {
+    throw new Error('Client aborted');
+  }
+  const parsed = new URL(targetUrl);
+  const useProxy = Boolean(upstreamProxy && !isLoopbackHost(parsed.hostname));
+
+  // HTTPS over HTTP CONNECT tunnel (required for Google CloudCode / OpenAI / Anthropic behind Clash/7897)
+  if (useProxy && parsed.protocol === 'https:') {
+    const targetPort = Number(parsed.port || 443);
+    const tunnelSocket = await openConnectTunnel(upstreamProxy!, parsed.hostname, targetPort, signal);
+    const tlsSocket = tls.connect({ socket: tunnelSocket, servername: parsed.hostname });
+    tlsSocket.setNoDelay(true);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (err: Error) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (!settled) {
+          settled = true;
+          tlsSocket.destroy();
+          tunnelSocket.destroy();
+          reject(err);
+        }
+      };
+      const req = https.request(
+        {
+          protocol: 'https:',
+          hostname: parsed.hostname,
+          port: targetPort,
+          path: parsed.pathname + parsed.search,
+          method,
+          // CRITICAL: agent:false prevents Node 19+/24 keepAlive globalAgent from ignoring
+          // createConnection and reusing a stale/half-closed CONNECT socket!
+          agent: false,
+          createConnection: () => tlsSocket,
+          headers: {
+            ...headers,
+            host: parsed.host,
+            connection: 'close',
+            'content-length': String(body.length),
+          },
+          timeout: PRE_HEADER_TIMEOUT_MS,
+        },
+        (res) => {
+          signal?.removeEventListener('abort', onAbort);
+          settled = true;
+          attachStreamLifecycle(req, res, signal);
+          resolve(res);
+        },
+      );
+      const onAbort = () => req.destroy(new Error('Client aborted'));
+      signal?.addEventListener('abort', onAbort, { once: true });
+      req.on('timeout', () => req.destroy(new Error('Upstream request timeout')));
+      req.on('error', (err) => fail(err));
+      tlsSocket.on('error', (err) => fail(err));
+      tunnelSocket.on('error', (err) => fail(err));
+      if (body.length > 0) req.write(body);
+      req.end();
+    });
+  }
+
+  // Plain HTTP via upstream HTTP proxy
+  if (useProxy && parsed.protocol === 'http:') {
+    const p = new URL(upstreamProxy!);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const req = http.request(
+        {
+          hostname: p.hostname,
+          port: Number(p.port || 80),
+          path: parsed.toString(),
+          method,
+          agent: false,
+          headers: {
+            ...headers,
+            host: parsed.host,
+            connection: 'close',
+            'content-length': String(body.length),
+          },
+          timeout: PRE_HEADER_TIMEOUT_MS,
+        },
+        (res) => {
+          signal?.removeEventListener('abort', onAbort);
+          settled = true;
+          attachStreamLifecycle(req, res, signal);
+          resolve(res);
+        },
+      );
+      const onAbort = () => req.destroy(new Error('Client aborted'));
+      signal?.addEventListener('abort', onAbort, { once: true });
+      req.on('timeout', () => req.destroy(new Error('Upstream request timeout')));
+      req.on('error', (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      if (body.length > 0) req.write(body);
+      req.end();
+    });
+  }
+
+  // Direct connection (loopback or no upstream proxy)
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: parsed.pathname + parsed.search,
+        method,
+        agent: false,
+        headers: {
+          ...headers,
+          host: parsed.host,
+          connection: 'close',
+          'content-length': String(body.length),
+        },
+        timeout: PRE_HEADER_TIMEOUT_MS,
+      },
+      (res) => {
+        signal?.removeEventListener('abort', onAbort);
+        settled = true;
+        attachStreamLifecycle(req, res, signal);
+        resolve(res);
+      },
+    );
+    const onAbort = () => req.destroy(new Error('Client aborted'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('timeout', () => {
+      req.destroy(new Error('Upstream request timeout'));
+    });
+    req.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    if (body.length > 0) req.write(body);
+    req.end();
+  });
+}
+
+export async function startLoomProxy(
+  partialCfg?: Partial<ProxyGatewayConfig> & { store?: LoomStore },
+): Promise<LoomProxyHandle> {
+  const base = loadProxyConfig();
+  const cfg: ProxyGatewayConfig = {
+    ...base,
+    ...partialCfg,
+    engine: { ...base.engine, ...(partialCfg?.engine ?? {}) },
+    models: { ...base.models, ...(partialCfg?.models ?? {}) },
+  };
+
+  const store = partialCfg?.store ?? (await createLoomStore(cfg.dataDir));
+  const engine = new ContextLoomEngine(store, cfg.engine);
+  const startedAt = Date.now();
+  const latestMessages = new Map<string, CanonicalMessage[]>();
+  const pendingNotes = new Map<string, string[]>();
+
+  const stats = {
+    requestsHandled: 0,
+    retriesPerformed: 0,
+    totalTokensSaved: 0,
+    sanitizerRepairs: 0,
+    toolLoopsExecuted: 0,
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = req.url || '/';
+    const method = req.method || 'GET';
+
+    // 1. Health endpoints (both native /__loom/health and legacy /health compatibility)
+    if (method === 'GET' && (reqUrl === '/__loom/health' || reqUrl === '/health')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: 'context-loom',
+          version: '0.1.0',
+          pid: process.pid,
+          backend: store.backend,
+          uptimeMs: Date.now() - startedAt,
+          activeSessions: latestMessages.size,
+        }),
+      );
+      return;
+    }
+
+    // 2. Observability stats endpoints (both /__loom/stats and legacy /status compatibility)
+    if (method === 'GET' && (reqUrl === '/__loom/stats' || reqUrl.startsWith('/status'))) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'context-loom', stats, sessions: [...latestMessages.keys()] }));
+      return;
+    }
+
+    // 3. Local tool execution endpoint (for MCP bridge or external callers)
+    if (method === 'POST' && reqUrl === '/__loom/tool') {
+      try {
+        const raw = await readBodyBuffer(req);
+        const body = JSON.parse(raw.toString('utf8')) as {
+          sessionId?: string;
+          tool?: string;
+          args?: Record<string, unknown>;
+        };
+        const sid = body.sessionId || 'default';
+        const result = executeLoomTool(
+          engine,
+          sid,
+          latestMessages.get(sid) ?? [],
+          String(body.tool ?? ''),
+          body.args ?? {},
+        );
+        res.writeHead(result.isError ? 400 : 200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ isError: true, text: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
+    }
+
+    // 4. Resolve upstream route
+    const target = resolveTargetUrl(reqUrl, req.headers, cfg.defaultUpstream);
+    if (!target) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error:
+            'No upstream URL resolved. Use /loom/https://target-host/path, set header x-loom-upstream, or configure defaultUpstream.',
+        }),
+      );
+      return;
+    }
+
+    let rawBody: Buffer;
+    try {
+      rawBody = await readBodyBuffer(req);
+    } catch (err) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: `Failed reading request body: ${String(err)}` }));
+      return;
+    }
+
+    let outboundBody = rawBody;
+    let sessionId = 'unknown';
+    let prefixHash = 'init';
+    let detectedProtocol: WireProtocol = 'passthrough';
+
+    // 6. Build forwarded headers (strip hop-by-hop headers)
+    const forwardHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (!v || HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
+      forwardHeaders[k] = Array.isArray(v) ? v.join(', ') : v;
+    }
+
+    const clientAbort = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        clientAbort.abort();
+      }
+    });
+
+    const sendWithRetry = async (payloadBuf: Buffer): Promise<http.IncomingMessage | null> => {
+      for (let attempt = 0; attempt <= cfg.maxPreFirstByteRetries; attempt++) {
+        if (clientAbort.signal.aborted) {
+          return null;
+        }
+        try {
+          const candidate = await forwardHttpRequest(
+            target.targetUrl,
+            method,
+            forwardHeaders,
+            payloadBuf,
+            cfg.upstreamProxy,
+            clientAbort.signal,
+          );
+          if (isRetryableStatus(candidate.statusCode ?? 200) && attempt < cfg.maxPreFirstByteRetries) {
+            candidate.resume();
+            stats.retriesPerformed++;
+            await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+            continue;
+          }
+          return candidate;
+        } catch (err) {
+          if (clientAbort.signal.aborted) {
+            return null;
+          }
+          if (isRetryableError(err) && attempt < cfg.maxPreFirstByteRetries) {
+            stats.retriesPerformed++;
+            await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+            continue;
+          }
+          lastErr = err;
+          return null;
+        }
+      }
+      return null;
+    };
+
+    let lastErr: unknown;
+
+    // 5. Decode -> Materialize (Classify + Sanitize + Epoch Mask + Fold) -> Re-encode
+    const contentType = String(req.headers['content-type'] ?? '');
+    if (method === 'POST' && contentType.includes('json') && rawBody.length > 0) {
+      try {
+        const parsed = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+        detectedProtocol = detectWireProtocol(target.wirePath, parsed);
+
+        if (detectedProtocol === 'gemini_cloudcode' && cfg.injectTools) {
+          const { inner, wrapped } = unwrapGeminiBody(target.wirePath, parsed);
+          const canonical = decodeGeminiContents(inner);
+          const model = typeof parsed.model === 'string' ? parsed.model : undefined;
+          // Stable session ID across restarts (never depend on ephemeral route tokens)
+          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed);
+          latestMessages.set(sessionId, canonical);
+          stats.requestsHandled++;
+          delete forwardHeaders['accept-encoding'];
+
+          await handleGeminiWithToolLoop({
+            engine,
+            sessionId,
+            model,
+            contextWindow: resolveModelContextWindow(cfg, model),
+            wrapped,
+            outerEnvelope: parsed,
+            initialInner: inner,
+            initialCanonical: canonical,
+            pendingNotes,
+            sendUpstream: sendWithRetry,
+            clientRes: res,
+            onStats: (delta) => {
+              stats.totalTokensSaved += delta.tokensSaved;
+              stats.sanitizerRepairs += delta.sanitizerRepairs;
+              stats.toolLoopsExecuted += delta.toolLoops;
+            },
+          });
+          return;
+        }
+
+        if (detectedProtocol === 'anthropic' && cfg.injectTools) {
+          const canonical = decodeAnthropicMessages(parsed);
+          const model = typeof parsed.model === 'string' ? parsed.model : undefined;
+          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed);
+          latestMessages.set(sessionId, canonical);
+          stats.requestsHandled++;
+          delete forwardHeaders['accept-encoding'];
+
+          await handleAnthropicWithToolLoop({
+            engine,
+            sessionId,
+            model,
+            contextWindow: resolveModelContextWindow(cfg, model, req.headers['anthropic-beta']),
+            initialPayload: parsed,
+            initialCanonical: canonical,
+            pendingNotes,
+            sendUpstream: sendWithRetry,
+            clientRes: res,
+            onStats: (delta) => {
+              stats.totalTokensSaved += delta.tokensSaved;
+              stats.sanitizerRepairs += delta.sanitizerRepairs;
+              stats.toolLoopsExecuted += delta.toolLoops;
+            },
+          });
+          return;
+        }
+
+        if (detectedProtocol !== 'passthrough') {
+          delete forwardHeaders['accept-encoding'];
+          let canonical: CanonicalMessage[] = [];
+          let model: string | undefined = typeof parsed.model === 'string' ? parsed.model : undefined;
+          let geminiWrapped = false;
+
+          if (detectedProtocol === 'openai_responses') {
+            canonical = decodeOpenAIResponses(parsed);
+          } else if (detectedProtocol === 'openai_chat') {
+            canonical = decodeOpenAIChat(parsed);
+          } else if (detectedProtocol === 'anthropic') {
+            canonical = decodeAnthropicMessages(parsed);
+          } else if (detectedProtocol === 'gemini_cloudcode') {
+            const { inner, wrapped } = unwrapGeminiBody(target.wirePath, parsed);
+            geminiWrapped = wrapped;
+            canonical = decodeGeminiContents(inner);
+          }
+
+          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed);
+          latestMessages.set(sessionId, canonical);
+
+          const contextWindow = resolveModelContextWindow(cfg, model, req.headers['anthropic-beta']);
+          const mat = engine.materialize(sessionId, canonical, {
+            agent: detectedProtocol,
+            model,
+            contextWindowOverride: contextWindow,
+          });
+
+          prefixHash = mat.prefixHash;
+          stats.requestsHandled++;
+          stats.totalTokensSaved += mat.tokensSaved;
+          stats.sanitizerRepairs +=
+            mat.sanitizer.synthesizedToolResults + mat.sanitizer.droppedOrphanToolResults;
+
+          const toolSchemas = cfg.injectTools ? getLoomToolSchemas() : [];
+          let rewritten: Record<string, unknown> = parsed;
+
+          if (detectedProtocol === 'openai_responses') {
+            rewritten = encodeOpenAIResponses(parsed, mat.messages);
+            if (toolSchemas.length > 0) rewritten = injectToolsOpenAIResponses(rewritten, toolSchemas);
+          } else if (detectedProtocol === 'openai_chat') {
+            rewritten = encodeOpenAIChat(parsed, mat.messages);
+            if (toolSchemas.length > 0) rewritten = injectToolsOpenAIChat(rewritten, toolSchemas);
+          } else if (detectedProtocol === 'anthropic') {
+            rewritten = encodeAnthropicMessages(parsed, mat.messages);
+            if (toolSchemas.length > 0) {
+              rewritten = appendAnthropicSystemGuidance(rewritten);
+              rewritten = injectToolsAnthropic(rewritten, toolSchemas);
+            }
+          } else if (detectedProtocol === 'gemini_cloudcode') {
+            const { inner } = unwrapGeminiBody(target.wirePath, parsed);
+            let encodedInner = encodeGeminiContents(inner, mat.messages);
+            if (toolSchemas.length > 0) encodedInner = injectToolsGemini(encodedInner, toolSchemas);
+            rewritten = geminiWrapped ? { ...parsed, request: encodedInner } : encodedInner;
+          }
+
+          outboundBody = Buffer.from(JSON.stringify(rewritten), 'utf8');
+        }
+      } catch {
+        outboundBody = rawBody;
+      }
+    }
+
+    // 7. Forward upstream with safe pre-first-byte retry on 502/503/504/EOF
+    const upstreamRes = await sendWithRetry(outboundBody);
+
+    if (!upstreamRes) {
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: `ContextLoom upstream failure after retries: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+        }),
+      );
+      return;
+    }
+
+    // 8. Stream upstream response verbatim back to client while tapping usage metadata for cache ledger
+    const respHeaders: Record<string, string | string[]> = {};
+    for (const [k, v] of Object.entries(upstreamRes.headers)) {
+      if (!v || k.toLowerCase() === 'transfer-encoding') continue;
+      respHeaders[k] = v;
+    }
+    res.writeHead(upstreamRes.statusCode ?? 200, respHeaders);
+
+    const headChunks: Buffer[] = [];
+    const tailChunks: Buffer[] = [];
+    const HEAD_LIMIT = 32;
+    const TAIL_LIMIT = 32;
+    const shouldCaptureUsage =
+      detectedProtocol !== 'passthrough' &&
+      (upstreamRes.statusCode ?? 200) >= 200 &&
+      (upstreamRes.statusCode ?? 200) < 300;
+
+    upstreamRes.on('data', (chunk: Buffer) => {
+      res.write(chunk);
+      if (!shouldCaptureUsage) return;
+      if (headChunks.length < HEAD_LIMIT) {
+        headChunks.push(chunk);
+      } else {
+        tailChunks.push(chunk);
+        if (tailChunks.length > TAIL_LIMIT) {
+          tailChunks.shift();
+        }
+      }
+    });
+
+    upstreamRes.on('end', () => {
+      res.end();
+      if (!shouldCaptureUsage) return;
+      try {
+        const text = Buffer.concat([...headChunks, ...tailChunks]).toString('utf8');
+        if (detectedProtocol === 'anthropic') {
+          const usage = extractUsageAnthropicSse(text);
+          if (usage) {
+            engine.cache.recordUsage(sessionId, usage, prefixHash);
+          }
+          return;
+        }
+        // Handle both JSON responses and SSE `data: {...}` tail events
+        const jsonCandidate = text.includes('data: ')
+          ? text
+              .split(/\r?\n/)
+              .filter((l) => l.startsWith('data: ') && !l.includes('[DONE]'))
+              .map((l) => l.slice(6).trim())
+              .reverse()
+              .find((l) => l.includes('usage'))
+          : text;
+        if (!jsonCandidate) return;
+        const parsedResp = JSON.parse(jsonCandidate) as Record<string, unknown>;
+        const usage =
+          detectedProtocol === 'gemini_cloudcode'
+            ? extractUsageGemini(parsedResp)
+            : extractUsageOpenAIResponses(parsedResp);
+        if (usage) {
+          engine.cache.recordUsage(sessionId, usage, prefixHash);
+        }
+      } catch {
+        // Never fail a completed stream on usage telemetry parse
+      }
+    });
+
+    upstreamRes.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+
+    upstreamRes.once('close', () => {
+      if (!res.writableEnded) res.end();
+    });
+  });
+
+  // Disable Node's default 5m requestTimeout so long streaming responses are never cut off by the local server.
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
+  server.keepAliveTimeout = 65_000;
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(cfg.port, cfg.host, () => resolve());
+  });
+
+  const addr = server.address() as AddressInfo;
+  const url = `http://${cfg.host}:${addr.port}`;
+
+  return {
+    server,
+    url,
+    port: addr.port,
+    engine,
+    stats,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      }),
+  };
+}
