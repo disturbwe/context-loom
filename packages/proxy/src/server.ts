@@ -7,12 +7,10 @@ import {
   ContextLoomEngine,
   createLoomStore,
   executeLoomTool,
-  getLoomToolSchemas,
   type CanonicalMessage,
   type LoomStore,
 } from '@context-loom/core';
 import {
-  appendAnthropicSystemGuidance,
   decodeAnthropicMessages,
   decodeGeminiContents,
   decodeOpenAIChat,
@@ -24,45 +22,86 @@ import {
   extractUsageAnthropicSse,
   extractUsageGemini,
   extractUsageOpenAIResponses,
-  injectToolsAnthropic,
-  injectToolsGemini,
-  injectToolsOpenAIChat,
-  injectToolsOpenAIResponses,
   unwrapGeminiBody,
 } from '@context-loom/codecs';
-import { handleAnthropicWithToolLoop } from './anthropic_sse_loop.js';
-import { loadProxyConfig, resolveModelContextWindow, type ProxyGatewayConfig } from './config.js';
-import { handleGeminiWithToolLoop } from './gemini_sse_loop.js';
+import { handleAnthropicWithToolLoop, type AnthropicLoopParams } from './anthropic_sse_loop.js';
+import {
+  loadProxyConfig,
+  resolveModelContextWindow,
+  resolveModelEngineConfig,
+  type ProxyGatewayConfig,
+} from './config.js';
+import { handleGeminiWithToolLoop, type GeminiLoopContext } from './gemini_sse_loop.js';
+import { filterResponseHeaders, lruSet, pipeStreamSafely } from './stream_utils.js';
 
 export type WireProtocol = 'openai_responses' | 'openai_chat' | 'anthropic' | 'gemini_cloudcode' | 'passthrough';
 
+function tryParseHttpUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isGeminiSseRequest(wirePath: string): boolean {
+  const [cleanPath = '', query = ''] = wirePath.split('?', 2);
+  const normalizedPath = cleanPath.replace(/\/+$/, '');
+  if (/(?:v1internal:|[:/])streamGenerateContent$/.test(normalizedPath)) return true;
+  const params = new URLSearchParams(query);
+  return params.get('alt')?.toLowerCase() === 'sse';
+}
+
+export function extractUsageOpenAIChat(
+  resp: Record<string, unknown>,
+): { inputTokens: number; cachedTokens: number; outputTokens: number } | null {
+  const usage = resp.usage;
+  if (!usage || typeof usage !== 'object') return null;
+  const u = usage as Record<string, unknown>;
+  const promptTokens =
+    typeof u.prompt_tokens === 'number' && Number.isFinite(u.prompt_tokens) ? u.prompt_tokens : undefined;
+  const completionTokens =
+    typeof u.completion_tokens === 'number' && Number.isFinite(u.completion_tokens)
+      ? u.completion_tokens
+      : undefined;
+  if (promptTokens === undefined && completionTokens === undefined) return null;
+  const details =
+    u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object'
+      ? (u.prompt_tokens_details as Record<string, unknown>)
+      : undefined;
+  const cachedRaw =
+    details && typeof details.cached_tokens === 'number' && Number.isFinite(details.cached_tokens)
+      ? details.cached_tokens
+      : 0;
+  const cachedTokens = Math.max(0, cachedRaw);
+  const totalPrompt = Math.max(0, promptTokens ?? 0);
+  const inputTokens = Math.max(0, totalPrompt - cachedTokens);
+  const outputTokens = Math.max(0, completionTokens ?? 0);
+  if (inputTokens === 0 && cachedTokens === 0 && outputTokens === 0) return null;
+  return { inputTokens, cachedTokens, outputTokens };
+}
+
 export function detectWireProtocol(urlPath: string, body: Record<string, unknown>): WireProtocol {
   const clean = (urlPath.split('?', 2)[0] ?? '').replace(/\/+$/, '');
-  if (
-    clean.endsWith('/count_tokens') ||
-    clean.includes('/batches') ||
-    clean.endsWith('/models') ||
-    clean.includes('/event_logging') ||
-    clean.includes('/telemetry')
-  ) {
-    return 'passthrough';
-  }
   const hasGeminiContents =
     Array.isArray(body.contents) ||
-    Boolean(body.request && typeof body.request === 'object' && Array.isArray((body.request as Record<string, unknown>).contents));
-  if (
-    hasGeminiContents &&
-    (clean.includes(':generateContent') || clean.includes(':streamGenerateContent') || clean.includes('v1internal:'))
-  ) {
+    Boolean(
+      body.request &&
+        typeof body.request === 'object' &&
+        Array.isArray((body.request as Record<string, unknown>).contents),
+    );
+  if (hasGeminiContents && /(?:v1internal:|[:/])(?:streamGenerateContent|generateContent)$/.test(clean)) {
     return 'gemini_cloudcode';
   }
-  if (clean.endsWith('/responses') || (Array.isArray(body.input) && !Array.isArray(body.messages))) {
-    return 'openai_responses';
-  }
-  if (clean.endsWith('/messages')) {
+  if (clean === '/messages' || clean.endsWith('/messages')) {
     return 'anthropic';
   }
-  if (clean.endsWith('/chat/completions') || Array.isArray(body.messages)) {
+  if (clean === '/responses' || clean.endsWith('/responses')) {
+    return 'openai_responses';
+  }
+  if (clean === '/chat/completions' || clean.endsWith('/chat/completions')) {
     return 'openai_chat';
   }
   return 'passthrough';
@@ -82,7 +121,8 @@ export function resolveTargetUrl(
   const loomPrefix = /^\/loom\/(https?:\/\/.+)$/;
   const match = loomPrefix.exec(reqUrl);
   if (match?.[1]) {
-    const parsed = new URL(match[1]);
+    const parsed = tryParseHttpUrl(match[1]);
+    if (!parsed) return null;
     return { targetUrl: parsed.toString(), wirePath: parsed.pathname + parsed.search };
   }
 
@@ -90,7 +130,8 @@ export function resolveTargetUrl(
   const compatPrefix = /^\/t3-bili\/([a-f0-9]{32})\/bili\/(https?:\/\/.+)$/;
   const compatMatch = compatPrefix.exec(reqUrl);
   if (compatMatch?.[1] && compatMatch?.[2]) {
-    const parsed = new URL(compatMatch[2]);
+    const parsed = tryParseHttpUrl(compatMatch[2]);
+    if (!parsed) return null;
     return {
       targetUrl: parsed.toString(),
       wirePath: parsed.pathname + parsed.search,
@@ -105,7 +146,8 @@ export function resolveTargetUrl(
 
   const trimmedBase = base.replace(/\/+$/, '');
   const full = `${trimmedBase}${reqUrl.startsWith('/') ? reqUrl : `/${reqUrl}`}`;
-  const parsed = new URL(full);
+  const parsed = tryParseHttpUrl(full);
+  if (!parsed) return null;
   return { targetUrl: parsed.toString(), wirePath: parsed.pathname + parsed.search };
 }
 
@@ -135,17 +177,30 @@ function extractAnthropicSessionId(body?: Record<string, unknown>): string | und
   return undefined;
 }
 
+function extractOpenAIConversationId(body?: Record<string, unknown>): string | undefined {
+  const conv = body?.conversation;
+  if (typeof conv === 'string' && conv.trim()) return conv.trim();
+  if (conv && typeof conv === 'object') {
+    const id = (conv as Record<string, unknown>).id;
+    if (typeof id === 'string' && id.trim()) return id.trim();
+  }
+  return undefined;
+}
+
 export function deriveSessionId(
   headers: http.IncomingHttpHeaders,
   protocol: WireProtocol,
   messages: readonly CanonicalMessage[],
   body?: Record<string, unknown>,
+  upstreamOrigin?: string,
 ): string {
   const explicit =
     headers['x-loom-session'] ||
     headers['x-conversation-id'] ||
     headers['x-session-id'] ||
-    headers['x-bili-plugin-conversation'];
+    headers['x-bili-plugin-conversation'] ||
+    headers['conversation_id'] ||
+    headers['session_id'];
   if (typeof explicit === 'string' && explicit.trim()) {
     return explicit.trim();
   }
@@ -153,12 +208,46 @@ export function deriveSessionId(
     const ccSession = extractAnthropicSessionId(body);
     if (ccSession) return ccSession;
   }
-  // Stable fingerprint from the first non-system message so stateless clients reuse the same archive
+  if (protocol === 'gemini_cloudcode') {
+    const reqObj =
+      body?.request && typeof body.request === 'object'
+        ? (body.request as Record<string, unknown>)
+        : undefined;
+    const gemSid =
+      (typeof reqObj?.sessionId === 'string' && reqObj.sessionId.trim()) ||
+      (typeof body?.sessionId === 'string' && body.sessionId.trim()) ||
+      '';
+    if (gemSid) {
+      return `gem_${gemSid}`;
+    }
+  }
+  const upScope = upstreamOrigin
+    ? createHash('sha256').update(upstreamOrigin).digest('hex').slice(0, 6)
+    : '';
+  if (protocol === 'openai_responses') {
+    const convId = extractOpenAIConversationId(body);
+    if (convId) {
+      return upScope ? `oai_conv_${upScope}_${convId}` : `oai_conv_${convId}`;
+    }
+    const prevId = typeof body?.previous_response_id === 'string' ? body.previous_response_id.trim() : '';
+    if (prevId) {
+      return upScope ? `oai_prev_${upScope}_${prevId}` : `oai_prev_${prevId}`;
+    }
+    const cacheKey = typeof body?.prompt_cache_key === 'string' ? body.prompt_cache_key.trim() : '';
+    if (cacheKey) {
+      return upScope ? `oai_${upScope}_${cacheKey}` : `oai_${cacheKey}`;
+    }
+  }
+  // Stable fingerprint scoped by upstream origin + protocol + first non-system message
+  // so distinct upstreams never collide while stateless single-upstream clients keep archive continuity.
   const firstUser = messages.find((m) => m.role === 'user') ?? messages[0];
   const seed = firstUser
     ? firstUser.parts.map((p) => (p.type === 'text' ? p.text.slice(0, 256) : p.type)).join('|')
     : 'empty';
-  const hash = createHash('sha256').update(`${protocol}:${seed}`).digest('hex').slice(0, 14);
+  const hash = createHash('sha256')
+    .update(`${upstreamOrigin ?? ''}:${protocol}:${seed}`)
+    .digest('hex')
+    .slice(0, 14);
   return `sess_${hash}`;
 }
 
@@ -469,7 +558,7 @@ export async function startLoomProxy(
     toolLoopsExecuted: 0,
   };
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     const reqUrl = req.url || '/';
     const method = req.method || 'GET';
 
@@ -530,7 +619,7 @@ export async function startLoomProxy(
       res.end(
         JSON.stringify({
           error:
-            'No upstream URL resolved. Use /loom/https://target-host/path, set header x-loom-upstream, or configure defaultUpstream.',
+            'No valid upstream URL resolved. Use /loom/https://target-host/path, set header x-loom-upstream, or configure defaultUpstream.',
         }),
       );
       return;
@@ -603,28 +692,32 @@ export async function startLoomProxy(
 
     let lastErr: unknown;
 
-    // 5. Decode -> Materialize (Classify + Sanitize + Epoch Mask + Fold) -> Re-encode
+    // 5A. Pre-upstream Decode -> Materialize -> Re-encode (safe to fall back to rawBody ONLY before upstream I/O)
+    let geminiLoopSetup: GeminiLoopContext | null = null;
+    let anthropicLoopSetup: AnthropicLoopParams | null = null;
     const contentType = String(req.headers['content-type'] ?? '');
     if (method === 'POST' && contentType.includes('json') && rawBody.length > 0) {
       try {
         const parsed = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+        const upstreamOrigin = new URL(target.targetUrl).origin;
         detectedProtocol = detectWireProtocol(target.wirePath, parsed);
 
-        if (detectedProtocol === 'gemini_cloudcode' && cfg.injectTools) {
+        if (detectedProtocol === 'gemini_cloudcode' && cfg.injectTools && isGeminiSseRequest(target.wirePath)) {
           const { inner, wrapped } = unwrapGeminiBody(target.wirePath, parsed);
           const canonical = decodeGeminiContents(inner);
           const model = typeof parsed.model === 'string' ? parsed.model : undefined;
-          // Stable session ID across restarts (never depend on ephemeral route tokens)
-          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed);
-          latestMessages.set(sessionId, canonical);
+          const modelConfigOverride = resolveModelEngineConfig(cfg, model, req.headers);
+          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed, upstreamOrigin);
+          lruSet(latestMessages, sessionId, canonical);
           stats.requestsHandled++;
           delete forwardHeaders['accept-encoding'];
 
-          await handleGeminiWithToolLoop({
+          geminiLoopSetup = {
             engine,
             sessionId,
             model,
-            contextWindow: resolveModelContextWindow(cfg, model),
+            contextWindow: modelConfigOverride.contextWindowTokens ?? resolveModelContextWindow(cfg, model),
+            configOverride: modelConfigOverride,
             wrapped,
             outerEnvelope: parsed,
             initialInner: inner,
@@ -637,23 +730,24 @@ export async function startLoomProxy(
               stats.sanitizerRepairs += delta.sanitizerRepairs;
               stats.toolLoopsExecuted += delta.toolLoops;
             },
-          });
-          return;
-        }
-
-        if (detectedProtocol === 'anthropic' && cfg.injectTools) {
+          };
+        } else if (detectedProtocol === 'anthropic' && cfg.injectTools) {
           const canonical = decodeAnthropicMessages(parsed);
           const model = typeof parsed.model === 'string' ? parsed.model : undefined;
-          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed);
-          latestMessages.set(sessionId, canonical);
+          const modelConfigOverride = resolveModelEngineConfig(cfg, model, req.headers);
+          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed, upstreamOrigin);
+          lruSet(latestMessages, sessionId, canonical);
           stats.requestsHandled++;
           delete forwardHeaders['accept-encoding'];
 
-          await handleAnthropicWithToolLoop({
+          anthropicLoopSetup = {
             engine,
             sessionId,
             model,
-            contextWindow: resolveModelContextWindow(cfg, model, req.headers['anthropic-beta']),
+            contextWindow:
+              modelConfigOverride.contextWindowTokens ??
+              resolveModelContextWindow(cfg, model, req.headers['anthropic-beta']),
+            configOverride: modelConfigOverride,
             initialPayload: parsed,
             initialCanonical: canonical,
             pendingNotes,
@@ -664,14 +758,11 @@ export async function startLoomProxy(
               stats.sanitizerRepairs += delta.sanitizerRepairs;
               stats.toolLoopsExecuted += delta.toolLoops;
             },
-          });
-          return;
-        }
-
-        if (detectedProtocol !== 'passthrough') {
+          };
+        } else if (detectedProtocol !== 'passthrough') {
           delete forwardHeaders['accept-encoding'];
           let canonical: CanonicalMessage[] = [];
-          let model: string | undefined = typeof parsed.model === 'string' ? parsed.model : undefined;
+          const model: string | undefined = typeof parsed.model === 'string' ? parsed.model : undefined;
           let geminiWrapped = false;
 
           if (detectedProtocol === 'openai_responses') {
@@ -686,14 +777,24 @@ export async function startLoomProxy(
             canonical = decodeGeminiContents(inner);
           }
 
-          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed);
-          latestMessages.set(sessionId, canonical);
+          sessionId = deriveSessionId(req.headers, detectedProtocol, canonical, parsed, upstreamOrigin);
+          lruSet(latestMessages, sessionId, canonical);
 
-          const contextWindow = resolveModelContextWindow(cfg, model, req.headers['anthropic-beta']);
+          const modelConfigOverride = resolveModelEngineConfig(cfg, model, req.headers);
+          const contextWindow =
+            modelConfigOverride.contextWindowTokens ??
+            resolveModelContextWindow(cfg, model, req.headers['anthropic-beta']);
+          const hasRemoteThreadContinuation =
+            detectedProtocol === 'openai_responses' &&
+            ((typeof parsed.previous_response_id === 'string' && parsed.previous_response_id.trim().length > 0) ||
+              Boolean(extractOpenAIConversationId(parsed)));
+
           const mat = engine.materialize(sessionId, canonical, {
             agent: detectedProtocol,
             model,
             contextWindowOverride: contextWindow,
+            configOverride: modelConfigOverride,
+            skipOrphanToolResultDrop: hasRemoteThreadContinuation,
           });
 
           prefixHash = mat.prefixHash;
@@ -702,55 +803,88 @@ export async function startLoomProxy(
           stats.sanitizerRepairs +=
             mat.sanitizer.synthesizedToolResults + mat.sanitizer.droppedOrphanToolResults;
 
-          const toolSchemas = cfg.injectTools ? getLoomToolSchemas() : [];
+          // Only protocols backed by a server-side execution loop inject ctx_* tools.
+          // Non-loop protocols (openai_responses, openai_chat, non-SSE Gemini, injectTools=false)
+          // re-encode materialized messages without injecting unhandled ctx_* schemas.
           let rewritten: Record<string, unknown> = parsed;
-
           if (detectedProtocol === 'openai_responses') {
             rewritten = encodeOpenAIResponses(parsed, mat.messages);
-            if (toolSchemas.length > 0) rewritten = injectToolsOpenAIResponses(rewritten, toolSchemas);
           } else if (detectedProtocol === 'openai_chat') {
             rewritten = encodeOpenAIChat(parsed, mat.messages);
-            if (toolSchemas.length > 0) rewritten = injectToolsOpenAIChat(rewritten, toolSchemas);
           } else if (detectedProtocol === 'anthropic') {
             rewritten = encodeAnthropicMessages(parsed, mat.messages);
-            if (toolSchemas.length > 0) {
-              rewritten = appendAnthropicSystemGuidance(rewritten);
-              rewritten = injectToolsAnthropic(rewritten, toolSchemas);
-            }
           } else if (detectedProtocol === 'gemini_cloudcode') {
             const { inner } = unwrapGeminiBody(target.wirePath, parsed);
-            let encodedInner = encodeGeminiContents(inner, mat.messages);
-            if (toolSchemas.length > 0) encodedInner = injectToolsGemini(encodedInner, toolSchemas);
+            const encodedInner = encodeGeminiContents(inner, mat.messages);
             rewritten = geminiWrapped ? { ...parsed, request: encodedInner } : encodedInner;
           }
 
           outboundBody = Buffer.from(JSON.stringify(rewritten), 'utf8');
         }
       } catch {
+        geminiLoopSetup = null;
+        anthropicLoopSetup = null;
         outboundBody = rawBody;
       }
+    }
+
+    // 5B. Upstream SSE/Tool Loops (OUTSIDE pre-upstream catch so upstream failures NEVER replay POST!)
+    if (geminiLoopSetup) {
+      try {
+        await handleGeminiWithToolLoop(geminiLoopSetup);
+      } catch (err) {
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: `ContextLoom Gemini upstream error: ${err instanceof Error ? err.message : String(err)}`,
+            }),
+          );
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+      }
+      return;
+    }
+
+    if (anthropicLoopSetup) {
+      try {
+        await handleAnthropicWithToolLoop(anthropicLoopSetup);
+      } catch (err) {
+        if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: `ContextLoom Anthropic upstream error: ${err instanceof Error ? err.message : String(err)}`,
+            }),
+          );
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+      }
+      return;
     }
 
     // 7. Forward upstream with safe pre-first-byte retry on 502/503/504/EOF
     const upstreamRes = await sendWithRetry(outboundBody);
 
     if (!upstreamRes) {
-      res.writeHead(502, { 'content-type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          error: `ContextLoom upstream failure after retries: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
-        }),
-      );
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: `ContextLoom upstream failure after retries: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+          }),
+        );
+      }
       return;
     }
 
-    // 8. Stream upstream response verbatim back to client while tapping usage metadata for cache ledger
-    const respHeaders: Record<string, string | string[]> = {};
-    for (const [k, v] of Object.entries(upstreamRes.headers)) {
-      if (!v || k.toLowerCase() === 'transfer-encoding') continue;
-      respHeaders[k] = v;
+    // 8. Stream upstream response verbatim back to client with backpressure & premature-close safety
+    const respHeaders = filterResponseHeaders(upstreamRes.headers, false);
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      res.writeHead(upstreamRes.statusCode ?? 200, respHeaders);
     }
-    res.writeHead(upstreamRes.statusCode ?? 200, respHeaders);
 
     const headChunks: Buffer[] = [];
     const tailChunks: Buffer[] = [];
@@ -761,60 +895,99 @@ export async function startLoomProxy(
       (upstreamRes.statusCode ?? 200) >= 200 &&
       (upstreamRes.statusCode ?? 200) < 300;
 
-    upstreamRes.on('data', (chunk: Buffer) => {
-      res.write(chunk);
-      if (!shouldCaptureUsage) return;
-      if (headChunks.length < HEAD_LIMIT) {
-        headChunks.push(chunk);
-      } else {
-        tailChunks.push(chunk);
-        if (tailChunks.length > TAIL_LIMIT) {
-          tailChunks.shift();
-        }
-      }
-    });
-
-    upstreamRes.on('end', () => {
-      res.end();
-      if (!shouldCaptureUsage) return;
-      try {
-        const text = Buffer.concat([...headChunks, ...tailChunks]).toString('utf8');
-        if (detectedProtocol === 'anthropic') {
-          const usage = extractUsageAnthropicSse(text);
-          if (usage) {
-            engine.cache.recordUsage(sessionId, usage, prefixHash);
-          }
-          return;
-        }
-        // Handle both JSON responses and SSE `data: {...}` tail events
-        const jsonCandidate = text.includes('data: ')
-          ? text
-              .split(/\r?\n/)
-              .filter((l) => l.startsWith('data: ') && !l.includes('[DONE]'))
-              .map((l) => l.slice(6).trim())
-              .reverse()
-              .find((l) => l.includes('usage'))
-          : text;
-        if (!jsonCandidate) return;
-        const parsedResp = JSON.parse(jsonCandidate) as Record<string, unknown>;
-        const usage =
-          detectedProtocol === 'gemini_cloudcode'
-            ? extractUsageGemini(parsedResp)
+    const extractNonLoopUsage = (
+      protocol: WireProtocol,
+      parsedResp: Record<string, unknown>,
+    ): { inputTokens: number; cachedTokens: number; outputTokens: number } | null => {
+      const usage =
+        protocol === 'gemini_cloudcode'
+          ? extractUsageGemini(parsedResp)
+          : protocol === 'openai_chat'
+            ? extractUsageOpenAIChat(parsedResp)
             : extractUsageOpenAIResponses(parsedResp);
-        if (usage) {
-          engine.cache.recordUsage(sessionId, usage, prefixHash);
+      if (!usage) return null;
+      if (usage.inputTokens === 0 && usage.cachedTokens === 0 && usage.outputTokens === 0) return null;
+      return usage;
+    };
+
+    await pipeStreamSafely(upstreamRes, res, {
+      onChunk: (chunk) => {
+        if (!shouldCaptureUsage) return;
+        if (headChunks.length < HEAD_LIMIT) {
+          headChunks.push(chunk);
+        } else {
+          tailChunks.push(chunk);
+          if (tailChunks.length > TAIL_LIMIT) {
+            tailChunks.shift();
+          }
         }
-      } catch {
-        // Never fail a completed stream on usage telemetry parse
+      },
+      onComplete: () => {
+        if (!shouldCaptureUsage) return;
+        try {
+          const text = Buffer.concat([...headChunks, ...tailChunks]).toString('utf8');
+          if (detectedProtocol === 'anthropic') {
+            const usage = extractUsageAnthropicSse(text);
+            if (usage) {
+              try {
+                engine.cache.recordUsage(sessionId, usage, prefixHash);
+              } catch {
+                // Ignore transient SQLite/telemetry errors
+              }
+            }
+            return;
+          }
+
+          let usage: { inputTokens: number; cachedTokens: number; outputTokens: number } | null = null;
+          if (/^data:/m.test(text)) {
+            const lines = text.split(/\r?\n/);
+            for (let i = lines.length - 1; i >= 0; i--) {
+              const line = lines[i]!;
+              if (!line.startsWith('data:')) continue;
+              const rawJson = line.slice(5).trim();
+              if (!rawJson || rawJson === '[DONE]') continue;
+              try {
+                const parsedResp = JSON.parse(rawJson) as Record<string, unknown>;
+                const candidate = extractNonLoopUsage(detectedProtocol, parsedResp);
+                if (candidate) {
+                  usage = candidate;
+                  break;
+                }
+              } catch {
+                // Skip non-JSON SSE lines
+              }
+            }
+          } else if (text.trim()) {
+            const parsedResp = JSON.parse(text) as Record<string, unknown>;
+            usage = extractNonLoopUsage(detectedProtocol, parsedResp);
+          }
+
+          if (usage) {
+            try {
+              engine.cache.recordUsage(sessionId, usage, prefixHash);
+            } catch {
+              // Ignore transient SQLite/telemetry errors
+            }
+          }
+        } catch {
+          // Never fail a completed stream on usage telemetry parse
+        }
+      },
+    });
+  };
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res).catch((err) => {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: `ContextLoom internal proxy error: ${err instanceof Error ? err.message : String(err)}`,
+          }),
+        );
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
       }
-    });
-
-    upstreamRes.on('error', () => {
-      if (!res.writableEnded) res.end();
-    });
-
-    upstreamRes.once('close', () => {
-      if (!res.writableEnded) res.end();
     });
   });
 

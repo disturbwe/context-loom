@@ -458,3 +458,631 @@ describe('Tier-2 Partial-Commit Folding + Oversized Spill + Bounded Ledger', () 
     expect(afterNewFold.messages[1]!.parts[0]!.type === 'text' ? afterNewFold.messages[1]!.parts[0]!.text : '').toBe('Can you hear me?!');
   });
 });
+
+describe('Wave 1 Core Engine Hardening Regressions', () => {
+  it('deactivateBlocks stops auto-substitution while preserving ctx_restore/ctx_search and non-colliding new block IDs (P0-01)', async () => {
+    const { store, engine } = await makeTempEngine();
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Investigate payment timeout unique_marker_alpha' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Found root cause in gateway retry loop.' }] },
+      { id: 'u2', seq: 3, role: 'user', parts: [{ type: 'text', text: 'Now deploy the fix.' }] },
+    ];
+
+    const firstFold = engine.fold('s_deact', msgs, [
+      { startSeq: 1, endSeq: 2, topic: 'Payment timeout analysis', summary: 'Analyzed payment timeout unique_marker_alpha' },
+    ]);
+    expect(firstFold.committed.length).toBe(1);
+    const oldBlockId = firstFold.committed[0]!.blockId!;
+    expect(oldBlockId).toMatch(/^blk_1_2_[0-9a-f]{6}$/);
+
+    // Deactivate active blocks without deleting archive or FTS5 entries
+    const deactivated = store.deactivateBlocks('s_deact');
+    expect(deactivated).toBe(1);
+    expect(store.deactivateBlocks('s_deact')).toBe(0);
+    expect(store.listBlocks('s_deact').length).toBe(0);
+    expect(store.listBlocks('s_deact', { includeInactive: true }).length).toBe(1);
+
+    // Auto-substitution stops immediately after deactivation
+    const matAfterDeact = engine.materialize('s_deact', msgs);
+    expect(matAfterDeact.messages.some((m) => m.kind === 'folded_block')).toBe(false);
+    expect(matAfterDeact.messages.length).toBe(3);
+
+    // Both ctx_restore and ctx_search STILL locate the deactivated block forever
+    const restored = engine.restore('s_deact', oldBlockId);
+    expect(restored.isError).toBeUndefined();
+    expect(restored.text).toContain('unique_marker_alpha');
+    const hits = engine.search('s_deact', 'unique_marker_alpha');
+    expect(hits.some((h) => h.refId === oldBlockId)).toBe(true);
+
+    // Status notes historical archive count without listing deactivated blocks as active
+    const statusBeforeRefold = engine.formatStatus('s_deact', msgs);
+    expect(statusBeforeRefold).toContain('0 active (+1 historical archive)');
+    expect(statusBeforeRefold).not.toContain('Committed Folded Blocks:');
+
+    // Re-folding the same seq range succeeds with a fresh non-colliding ID
+    const secondFold = engine.fold('s_deact', msgs, [
+      { startSeq: 1, endSeq: 2, topic: 'Payment timeout v2', summary: 'Fresh summary for seq 1-2' },
+    ]);
+    expect(secondFold.committed.length).toBe(1);
+    const newBlockId = secondFold.committed[0]!.blockId!;
+    expect(newBlockId).toMatch(/^blk_1_2_[0-9a-f]{6}$/);
+    expect(newBlockId).not.toBe(oldBlockId);
+
+    // Old block is STILL intact and restorable alongside the new block
+    expect(store.getBlock('s_deact', oldBlockId)?.topic).toBe('Payment timeout analysis');
+    expect(store.getBlock('s_deact', newBlockId)?.topic).toBe('Payment timeout v2');
+  });
+
+  it('prevents overlapping folds atomically inside transactions and supports nested savepoints (P0-04)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-tx-test-'));
+    tempDirs.push(dir);
+    const storeA = await createLoomStore(dir);
+    const storeB = await createLoomStore(dir);
+    stores.push(storeA, storeB);
+    const engineA = new ContextLoomEngine(storeA);
+    const engineB = new ContextLoomEngine(storeB);
+
+    const msgs: CanonicalMessage[] = [
+      { id: 'm1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Step 1 request' }] },
+      { id: 'm2', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Step 1 done' }] },
+      { id: 'm3', seq: 3, role: 'user', parts: [{ type: 'text', text: 'Step 2 request' }] },
+      { id: 'm4', seq: 4, role: 'assistant', parts: [{ type: 'text', text: 'Step 2 done' }] },
+      { id: 'm5', seq: 5, role: 'user', parts: [{ type: 'text', text: 'Active tail request' }] },
+    ];
+
+    // Nested transaction savepoint rollback preserves outer work
+    const nestedResult = storeA.runInTransaction(() => {
+      storeA.ensureSession('s_tx');
+      try {
+        storeA.runInTransaction(() => {
+          storeA.upsertLedger({
+            id: 'obj_rollback_me',
+            sessionId: 's_tx',
+            kind: 'objective',
+            status: 'open',
+            text: 'Should be rolled back',
+            updatedAt: Date.now(),
+          });
+          throw new Error('inner boom');
+        });
+      } catch {
+        // expected
+      }
+      storeA.upsertLedger({
+        id: 'obj_keep_me',
+        sessionId: 's_tx',
+        kind: 'objective',
+        status: 'open',
+        text: 'Should survive outer commit',
+        updatedAt: Date.now(),
+      });
+      return 'ok';
+    });
+    expect(nestedResult).toBe('ok');
+    const ledgerItems = storeB.listLedger('s_tx');
+    expect(ledgerItems.map((l) => l.id)).toEqual(['obj_keep_me']);
+
+    // Engine A commits seq 1-3; Engine B (separate DB handle) sees it inside transaction and skips overlapping 2-4
+    const resA = engineA.fold('s_tx_overlap', msgs, [
+      { startSeq: 1, endSeq: 3, topic: 'Span A', summary: 'Committed by A' },
+    ]);
+    expect(resA.committed.length).toBe(1);
+
+    const resB = engineB.fold('s_tx_overlap', msgs, [
+      { startSeq: 2, endSeq: 4, topic: 'Span B', summary: 'Overlaps A' },
+    ]);
+    expect(resB.committed.length).toBe(0);
+    expect(resB.skipped.length).toBe(1);
+    expect(resB.skipped[0]!.reason).toContain('Overlaps existing block');
+  });
+
+  it('ctx_restore(toFile) refuses to overwrite existing files and handles directory/error paths cleanly (P0-05, P1-21)', async () => {
+    const { dir, engine } = await makeTempEngine({
+      epochMinSavingsTokens: 500,
+      minMaskObservationTokens: 200,
+      keepRecentToolResults: 1,
+    });
+
+    const bigText = Array.from({ length: 120 }, (_, i) => `log line ${i}: payload_export_check`).join('\n');
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Read log' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c1', name: 'read', argsJson: '{"path":"app.log"}' }] },
+      { id: 't1', seq: 3, role: 'tool', parts: [{ type: 'tool_result', callId: 'c1', name: 'read', content: bigText }] },
+      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c2', name: 'read', argsJson: '{"path":"next.log"}' }] },
+      { id: 't2', seq: 5, role: 'tool', parts: [{ type: 'tool_result', callId: 'c2', name: 'read', content: 'tiny' }] },
+    ];
+
+    const mat = engine.materialize('s_restore_safe', msgs, { forceMask: true });
+    const obsId = mat.masking.obsIds[0]!;
+
+    // Existing file must NOT be overwritten
+    const existingFile = path.join(dir, 'important.txt');
+    fs.writeFileSync(existingFile, 'DO_NOT_CLOBBER', 'utf8');
+    const overwriteRes = engine.restore('s_restore_safe', obsId, { toFile: existingFile });
+    expect(overwriteRes.isError).toBe(true);
+    expect(overwriteRes.text).toContain('Refused to overwrite existing file');
+    expect(fs.readFileSync(existingFile, 'utf8')).toBe('DO_NOT_CLOBBER');
+
+    // Directory path must return clean error instead of throwing EISDIR/EEXIST
+    const subDir = path.join(dir, 'a_directory');
+    fs.mkdirSync(subDir);
+    const dirRes = engine.restore('s_restore_safe', obsId, { toFile: subDir });
+    expect(dirRes.isError).toBe(true);
+    expect(dirRes.text).toContain('Failed to export');
+
+    // Non-existent file path succeeds cleanly
+    const freshOut = path.join(dir, 'exports', 'restored.txt');
+    const okRes = engine.restore('s_restore_safe', obsId, { toFile: freshOut });
+    expect(okRes.isError).toBeUndefined();
+    expect(fs.readFileSync(freshOut, 'utf8')).toBe(bigText);
+  });
+
+  it('warns on missing observation blob and restores full spilled block summary from disk (P2-05)', async () => {
+    const { store, engine } = await makeTempEngine({
+      epochMinSavingsTokens: 500,
+      minMaskObservationTokens: 200,
+      keepRecentToolResults: 1,
+      maxSummaryChars: 600,
+    });
+
+    // 1. Huge observation (> 64KB) spills to blob file; deleting blob triggers explicit warning
+    const huge = `${'A'.repeat(70_000)}\nTAIL_MARKER_ONLY_IN_BLOB`;
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Dump huge file' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c1', name: 'read', argsJson: '{"path":"huge.bin"}' }] },
+      { id: 't1', seq: 3, role: 'tool', parts: [{ type: 'tool_result', callId: 'c1', name: 'read', content: huge }] },
+      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c2', name: 'read', argsJson: '{"path":"tail.txt"}' }] },
+      { id: 't2', seq: 5, role: 'tool', parts: [{ type: 'tool_result', callId: 'c2', name: 'read', content: 'ok' }] },
+    ];
+    const mat = engine.materialize('s_spill_warn', msgs, { forceMask: true });
+    const obsId = mat.masking.obsIds[0]!;
+    const obs = store.getObservation('s_spill_warn', obsId)!;
+    expect(obs.blobPath).toBeTruthy();
+
+    fs.unlinkSync(obs.blobPath!);
+    const missingRes = engine.restore('s_spill_warn', obsId);
+    expect(missingRes.isError).toBeUndefined();
+    expect(missingRes.text).toContain('[Warning: archived blob file missing on disk; returning truncated inline preview.]');
+
+    // 2. Oversized fold summary spills to disk; restore() includes full spilled summary tail
+    const foldMsgs: CanonicalMessage[] = [
+      { id: 'f1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'First work' }] },
+      { id: 'f2', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Done first work' }] },
+      { id: 'f3', seq: 3, role: 'user', parts: [{ type: 'text', text: 'Active question' }] },
+    ];
+    const fullSummary = `${'Detailed step.\n'.repeat(80)}UNIQUE_SPILLED_SUMMARY_END_TOKEN`;
+    const foldRes = engine.fold('s_spill_blk', foldMsgs, [
+      { startSeq: 1, endSeq: 2, topic: 'Spilled fold', summary: fullSummary },
+    ]);
+    expect(foldRes.committed[0]!.spillFilePath).toBeTruthy();
+    const blkId = foldRes.committed[0]!.blockId!;
+
+    const blkRestored = engine.restore('s_spill_blk', blkId, { maxChars: 50_000 });
+    expect(blkRestored.text).toContain('UNIQUE_SPILLED_SUMMARY_END_TOKEN');
+  });
+
+  it('invalidates stale folded block on mid-span edits via full-span SHA-256 fingerprint (P1-01)', async () => {
+    const { engine } = await makeTempEngine();
+    const original: CanonicalMessage[] = [
+      { id: 'm1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Start task' }] },
+      { id: 'm2', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Middle turn A: original fact' }] },
+      { id: 'm3', seq: 3, role: 'user', parts: [{ type: 'text', text: 'Middle turn B: check config' }] },
+      { id: 'm4', seq: 4, role: 'assistant', parts: [{ type: 'text', text: 'Middle turn C: verified' }] },
+      { id: 'm5', seq: 5, role: 'user', parts: [{ type: 'text', text: 'Final folded turn' }] },
+      { id: 'm6', seq: 6, role: 'user', parts: [{ type: 'text', text: 'Active protected tail' }] },
+    ];
+
+    const folded = engine.fold('s_span_hash', original, [
+      { startSeq: 1, endSeq: 5, topic: 'Early span', summary: 'Summary of seq 1-5' },
+    ]);
+    expect(folded.committed.length).toBe(1);
+
+    // Identical timeline matches and substitutes block
+    const unchanged = engine.materialize('s_span_hash', original);
+    expect(unchanged.messages[0]!.kind).toBe('folded_block');
+
+    // Editing ONLY msg 2 (not first/middle/last anchor!) MUST invalidate the block!
+    const editedMidSpan = original.map((m) =>
+      m.seq === 2
+        ? { ...m, parts: [{ type: 'text' as const, text: 'Middle turn A: EDITED CRITICAL FACT' }] }
+        : m,
+    );
+    const afterEdit = engine.materialize('s_span_hash', editedMidSpan);
+    expect(afterEdit.messages.some((m) => m.kind === 'folded_block')).toBe(false);
+    expect(afterEdit.messages.length).toBe(6);
+    expect(afterEdit.messages[1]!.parts[0]!.type === 'text' ? afterEdit.messages[1]!.parts[0]!.text : '').toBe(
+      'Middle turn A: EDITED CRITICAL FACT',
+    );
+  });
+
+  it('ctx_fold rejects protected tail turn, out-of-bounds ranges (1-99), and mixed tool_result+human text turns (P1-02, P1-05)', async () => {
+    const { engine } = await makeTempEngine();
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'First prompt' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c1', name: 'read', argsJson: '{"path":"a.ts"}' }] },
+      {
+        id: 't1',
+        seq: 3,
+        role: 'tool',
+        parts: [
+          { type: 'tool_result', callId: 'c1', name: 'read', content: 'file body' },
+          { type: 'text', text: 'new instruction here: abort old plan and patch router.ts' },
+        ],
+      },
+    ];
+
+    // 1. Out-of-bounds 1-99 MUST be skipped instead of silently clamping to 1-3!
+    const oob = engine.fold('s_bounds', msgs, [
+      { startSeq: 1, endSeq: 99, topic: 'OOB', summary: 'Should not clamp' },
+    ]);
+    expect(oob.committed.length).toBe(0);
+    expect(oob.skipped.length).toBe(1);
+    expect(oob.skipped[0]!.reason).toContain('out of bounds');
+
+    // 2. Folding seq 2-2 snaps to 2-3 (atomic tool pair), which contains the protected mixed human turn -> MUST be rejected!
+    const snapIntoProtected = engine.fold('s_bounds', msgs, [
+      { startSeq: 2, endSeq: 2, topic: 'Try fold tool call', summary: 'Would swallow mixed turn' },
+    ]);
+    expect(snapIntoProtected.committed.length).toBe(0);
+    expect(snapIntoProtected.skipped.length).toBe(1);
+    expect(snapIntoProtected.skipped[0]!.reason).toContain('protected');
+
+    // 3. Direct fold on plain tail human turn (without manually setting protected:true on input!) MUST also be rejected!
+    const plainMsgs: CanonicalMessage[] = [
+      { id: 'p1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Earlier prompt' }] },
+      { id: 'p2', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Earlier reply' }] },
+      { id: 'p3', seq: 3, role: 'user', parts: [{ type: 'text', text: 'Latest user request' }] },
+    ];
+    const tailRes = engine.fold('s_tail_protect', plainMsgs, [
+      { startSeq: 2, endSeq: 3, topic: 'Tail attempt', summary: 'Tries to fold latest user turn' },
+    ]);
+    expect(tailRes.committed.length).toBe(0);
+    expect(tailRes.skipped[0]!.reason).toContain('protected');
+  });
+
+  it('protects newly replayed identical content inside hot window, avoids callId collision, and includes target in stub (P1-04)', async () => {
+    const { engine } = await makeTempEngine({
+      epochMinSavingsTokens: 400,
+      minMaskObservationTokens: 200,
+      keepRecentToolResults: 1,
+    });
+
+    const repeatedOutput = Array.from({ length: 100 }, (_, i) => `export const line_${i} = ${i};`).join('\n');
+    const turn1: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Inspect folder.ts and run tests' }] },
+      {
+        id: 'a1',
+        seq: 2,
+        role: 'assistant',
+        parts: [{ type: 'tool_call', callId: 'read_1', name: 'read', argsJson: JSON.stringify({ path: 'packages/core/src/folder.ts' }) }],
+      },
+      {
+        id: 't1',
+        seq: 3,
+        role: 'tool',
+        parts: [{ type: 'tool_result', callId: 'read_1', name: 'read', content: repeatedOutput }],
+      },
+      {
+        id: 'a2',
+        seq: 4,
+        role: 'assistant',
+        parts: [{ type: 'tool_call', callId: 'bash_1', name: 'bash', argsJson: JSON.stringify({ command: 'npm test' }) }],
+      },
+      {
+        id: 't2',
+        seq: 5,
+        role: 'tool',
+        parts: [{ type: 'tool_result', callId: 'bash_1', name: 'bash', content: repeatedOutput }],
+      },
+      {
+        id: 'a3',
+        seq: 6,
+        role: 'assistant',
+        parts: [{ type: 'tool_call', callId: 'read_hot', name: 'read', argsJson: '{"path":"hot.ts"}' }],
+      },
+      {
+        id: 't3',
+        seq: 7,
+        role: 'tool',
+        parts: [{ type: 'tool_result', callId: 'read_hot', name: 'read', content: 'hot_placeholder' }],
+      },
+    ];
+
+    const r1 = engine.materialize('s_hot_replay', turn1, { forceMask: true });
+    expect(r1.masking.maskedCount).toBe(2);
+    const stub1 = (r1.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>).content;
+    const stub2 = (r1.messages[4]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>).content;
+    expect(stub1).toContain('read[OK,');
+    expect(stub1).toContain('(packages/core/src/folder.ts)');
+    expect(stub2).toContain('bash[OK,');
+    expect(stub2).toContain('(npm test)');
+
+    // Now append a brand-new call in the hot window that returns the EXACT SAME `repeatedOutput`!
+    const turn2: CanonicalMessage[] = [
+      ...turn1,
+      {
+        id: 'a4',
+        seq: 8,
+        role: 'assistant',
+        parts: [{ type: 'tool_call', callId: 'read_again', name: 'read', argsJson: JSON.stringify({ path: 'packages/core/src/folder.ts' }) }],
+      },
+      {
+        id: 't4',
+        seq: 9,
+        role: 'tool',
+        parts: [{ type: 'tool_result', callId: 'read_again', name: 'read', content: repeatedOutput }],
+      },
+    ];
+    const r2 = engine.materialize('s_hot_replay', turn2);
+    const newestPart = r2.messages[8]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    // Newest tool_result inside hot window MUST stay verbatim even though identical content was archived earlier!
+    expect(newestPart.maskedObsId).toBeUndefined();
+    expect(newestPart.content).toBe(repeatedOutput);
+
+    // Reusing synthetic callId `read_1` with DIFFERENT short content must NEVER collide with earlier archive!
+    const rewound: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Rewound turn' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'read_1', name: 'read', argsJson: '{"path":"other.ts"}' }] },
+      { id: 't1', seq: 3, role: 'tool', parts: [{ type: 'tool_result', callId: 'read_1', name: 'read', content: 'CHANGED_SHORT_CONTENT' }] },
+      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'tool_call', callId: 'read_2', name: 'read', argsJson: '{"path":"b.ts"}' }] },
+      { id: 't2', seq: 5, role: 'tool', parts: [{ type: 'tool_result', callId: 'read_2', name: 'read', content: 'hot' }] },
+    ];
+    const r3 = engine.materialize('s_hot_replay', rewound);
+    const rewoundPart = r3.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(rewoundPart.maskedObsId).toBeUndefined();
+    expect(rewoundPart.content).toBe('CHANGED_SHORT_CONTENT');
+  });
+
+  it('offloads pure-image tool_result outside hot window and records image blob paths in archive + stub (P1-19)', async () => {
+    const { engine } = await makeTempEngine({
+      epochMinSavingsTokens: 500,
+      minMaskObservationTokens: 1_200,
+      keepRecentToolResults: 1,
+    });
+
+    const pngBytes = Buffer.from('fake-png-screenshot-payload-1234567890').toString('base64');
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Take a screenshot of homepage' }] },
+      {
+        id: 'a1',
+        seq: 2,
+        role: 'assistant',
+        parts: [{ type: 'tool_call', callId: 'shot1', name: 'screenshot', argsJson: '{"url":"http://localhost:3000"}' }],
+      },
+      {
+        id: 't1',
+        seq: 3,
+        role: 'tool',
+        parts: [
+          {
+            type: 'tool_result',
+            callId: 'shot1',
+            name: 'screenshot',
+            content: '',
+            images: [{ type: 'image', mimeType: 'image/png', dataBase64: pngBytes }],
+          },
+        ],
+      },
+      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c2', name: 'bash', argsJson: '{"command":"ls"}' }] },
+      { id: 't2', seq: 5, role: 'tool', parts: [{ type: 'tool_result', callId: 'c2', name: 'bash', content: 'index.ts' }] },
+    ];
+
+    const res = engine.materialize('s_img_tool', msgs, { forceMask: true });
+    expect(res.masking.maskedCount).toBe(1);
+    const maskedPart = res.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(maskedPart.maskedObsId).toMatch(/^obs_/);
+    expect(maskedPart.content).toContain('screenshot[OK, 1 image] (http://localhost:3000)');
+    expect(maskedPart.images?.[0]?.dataBase64).toBeUndefined();
+    const blobRef = maskedPart.images?.[0]?.blobRef;
+    expect(blobRef).toBeTruthy();
+    expect(fs.existsSync(blobRef!)).toBe(true);
+    expect(maskedPart.content).toContain(blobRef!);
+
+    const restored = engine.restore('s_img_tool', maskedPart.maskedObsId!);
+    expect(restored.text).toContain(`[Attached images: ${blobRef}]`);
+  });
+
+  it('ctx_status is strictly read-only (dryRun: true) and supports configOverride + skipOrphanToolResultDrop (P1-13, P2-09, P2-10)', async () => {
+    const { store, engine } = await makeTempEngine({
+      epochMinSavingsTokens: 400,
+      minMaskObservationTokens: 200,
+      keepRecentToolResults: 1,
+    });
+
+    const bigOut = Array.from({ length: 120 }, (_, i) => `output line ${i}: diagnostic_data`).join('\n');
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Run diagnostics on cluster' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c1', name: 'bash', argsJson: '{"command":"diag"}' }] },
+      { id: 't1', seq: 3, role: 'tool', parts: [{ type: 'tool_result', callId: 'c1', name: 'bash', content: bigOut }] },
+      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c2', name: 'bash', argsJson: '{"command":"echo hi"}' }] },
+      { id: 't2', seq: 5, role: 'tool', parts: [{ type: 'tool_result', callId: 'c2', name: 'bash', content: 'hi' }] },
+    ];
+
+    // ctx_status MUST NOT write observations, ledger entries, or blobs
+    const status = engine.formatStatus('s_readonly', msgs, true);
+    expect(status).toContain('ContextLoom Status');
+    expect(store.listObservationMetas('s_readonly').length).toBe(0);
+    expect(store.listLedger('s_readonly').length).toBe(0);
+
+    // configOverride applies per-call threshold overrides cleanly
+    const overrideRes = engine.materialize('s_override', msgs, {
+      configOverride: { epochMinSavingsTokens: 999_999 },
+    });
+    expect(overrideRes.masking.triggered).toBe(false);
+    expect(store.listObservationMetas('s_override').length).toBe(0);
+
+    // skipOrphanToolResultDrop retains server-side function_call outputs for incremental Responses turns
+    const incrementalMsgs: CanonicalMessage[] = [
+      { id: 't_inc', seq: 1, role: 'tool', parts: [{ type: 'tool_result', callId: 'call_server_side', name: 'bash', content: 'server result' }] },
+    ];
+    const dropped = sanitizeProtocol(incrementalMsgs);
+    expect(dropped.report.droppedOrphanToolResults).toBe(1);
+    const kept = engine.materialize('s_inc', incrementalMsgs, { skipOrphanToolResultDrop: true });
+    expect(kept.sanitizer.droppedOrphanToolResults).toBe(0);
+    expect(kept.messages.length).toBe(1);
+  });
+
+  it('reopens objective when user repeats a completed request at a newer seq while ignoring earlier replays (P2-07)', async () => {
+    const { engine } = await makeTempEngine();
+
+    const turn1: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'need second run of integration tests' }] },
+    ];
+    engine.materialize('s_reopen', turn1);
+    const open1 = engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' });
+    expect(open1.length).toBe(1);
+    const objId = open1[0]!.id;
+
+    // Mark objective done
+    expect(engine.ledger.setStatus('s_reopen', objId, 'done')?.status).toBe('done');
+    expect(engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' }).length).toBe(0);
+
+    // Replaying seq 1 MUST keep it done
+    engine.materialize('s_reopen', [
+      ...turn1,
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Completed first run.' }] },
+    ]);
+    expect(engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' }).length).toBe(0);
+
+    // Fresh user turn at seq 3 repeating the exact same request MUST reopen it!
+    const turn2: CanonicalMessage[] = [
+      ...turn1,
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Completed first run.' }] },
+      { id: 'u2', seq: 3, role: 'user', parts: [{ type: 'text', text: 'need second run of integration tests' }] },
+    ];
+    engine.materialize('s_reopen', turn2);
+    const open2 = engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' });
+    expect(open2.length).toBe(1);
+    expect(open2[0]!.id).toBe(objId);
+    expect(open2[0]!.sourceRef).toBe('seq:3');
+
+    // Marking done again at seq 3: subsequent replay of seq 1 AND seq 3 must stay done!
+    expect(engine.ledger.setStatus('s_reopen', objId, 'done')?.status).toBe('done');
+    engine.materialize('s_reopen', [
+      ...turn2,
+      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'text', text: 'Second run done.' }] },
+    ]);
+    expect(engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' }).length).toBe(0);
+  });
+
+  it('migrates legacy SQLite blocks table missing active/span_hash columns idempotently', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-legacy-db-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'loom.sqlite');
+
+    // Create a legacy DB with pre-Wave-1 `blocks` schema (no `active` or `span_hash` columns)
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`
+      CREATE TABLE sessions (session_id TEXT PRIMARY KEY, agent TEXT, model TEXT, workspace TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE blocks (
+        block_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        start_seq INTEGER NOT NULL,
+        end_seq INTEGER NOT NULL,
+        topic TEXT NOT NULL,
+        summary_markdown TEXT NOT NULL,
+        original_messages_json TEXT NOT NULL,
+        original_tokens INTEGER NOT NULL,
+        summary_tokens INTEGER NOT NULL,
+        spill_file_path TEXT,
+        tier INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, block_id)
+      );
+      INSERT INTO sessions VALUES ('s_leg', 'test', 'm', '.', 1, 1);
+      INSERT INTO blocks VALUES ('blk_legacy_1', 's_leg', 1, 2, 'Legacy', 'Old summary', '[]', 100, 20, NULL, 1, 1);
+    `);
+    rawDb.close();
+
+    // Opening via createLoomStore migrates cleanly and preserves legacy block as active=true
+    const store = await createLoomStore(dir);
+    stores.push(store);
+    const blocks = store.listBlocks('s_leg');
+    expect(blocks.length).toBe(1);
+    expect(blocks[0]!.blockId).toBe('blk_legacy_1');
+    expect(blocks[0]!.active).toBe(true);
+    expect(store.deactivateBlocks('s_leg')).toBe(1);
+    expect(store.listBlocks('s_leg').length).toBe(0);
+    expect(store.getBlock('s_leg', 'blk_legacy_1')?.active).toBe(false);
+  });
+
+  it('re-audit regressions: rawVendor doc hash (P1-01), distinct read target paths (P1-04), single-char/image after tool_result (P1-05)', async () => {
+    const { engine } = await makeTempEngine({
+      epochMinSavingsTokens: 200,
+      minMaskObservationTokens: 200,
+      keepRecentToolResults: 1,
+    });
+
+    // 1. P1-01: Changing rawVendor document payload (invoice 10 -> 100) MUST invalidate folded block
+    const docTurnA: CanonicalMessage[] = [
+      {
+        id: 'u1',
+        seq: 1,
+        role: 'user',
+        parts: [{ type: 'text', text: '', rawVendor: { type: 'document', source: { type: 'text', data: 'invoice=10' } } }],
+      },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Noted invoice 10' }] },
+      { id: 'u2', seq: 3, role: 'user', parts: [{ type: 'text', text: 'Current active prompt' }] },
+    ];
+    expect(engine.fold('s_rawdoc', docTurnA, [{ startSeq: 1, endSeq: 2, topic: 'Invoice', summary: 'Invoice was 10' }]).committed.length).toBe(1);
+    const docTurnB = structuredClone(docTurnA);
+    docTurnB[0]!.parts[0]!.rawVendor = { type: 'document', source: { type: 'text', data: 'invoice=100' } };
+    const matB = engine.materialize('s_rawdoc', docTurnB);
+    expect(matB.messages.some((m) => m.kind === 'folded_block')).toBe(false);
+
+    // 2. P1-04: Identical content read from foo.txt vs bar.txt MUST keep separate target labels
+    const sameContent = Array.from({ length: 80 }, (_, i) => `identical_line_${i}: value`).join('\n');
+    const twoPaths: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Read foo and bar' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c_foo', name: 'read', argsJson: '{"path":"foo.txt"}' }] },
+      { id: 't1', seq: 3, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_foo', name: 'read', content: sameContent }] },
+      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c_bar', name: 'read', argsJson: '{"path":"bar.txt"}' }] },
+      { id: 't2', seq: 5, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_bar', name: 'read', content: sameContent }] },
+      { id: 'a3', seq: 6, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c_hot', name: 'bash', argsJson: '{"command":"ls"}' }] },
+      { id: 't3', seq: 7, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_hot', name: 'bash', content: 'ok' }] },
+    ];
+    const matPaths = engine.materialize('s_paths', twoPaths, { forceMask: true });
+    const fooPart = matPaths.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    const barPart = matPaths.messages[4]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(fooPart.content).toContain('(foo.txt)');
+    expect(barPart.content).toContain('(bar.txt)');
+    expect(barPart.content).not.toContain('(foo.txt)');
+    expect(fooPart.maskedObsId).not.toBe(barPart.maskedObsId);
+
+    // 3. P1-05: Single-char "停" or user image after tool_result MUST be classified human_intent & protected from fold
+    const singleCharTurn: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Start job' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c1', name: 'bash', argsJson: '{}' }] },
+      {
+        id: 'u2',
+        seq: 3,
+        role: 'user',
+        parts: [
+          { type: 'tool_result', callId: 'c1', name: 'bash', content: 'running' },
+          { type: 'text', text: '停' },
+        ],
+      },
+    ];
+    const foldSingle = engine.fold('s_single_char', singleCharTurn, [{ startSeq: 2, endSeq: 3, topic: 'Bad', summary: 'Should skip' }]);
+    expect(foldSingle.committed.length).toBe(0);
+    expect(foldSingle.skipped.length).toBe(1);
+
+    const imgAfterToolTurn: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Check UI' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c1', name: 'bash', argsJson: '{}' }] },
+      {
+        id: 'u2',
+        seq: 3,
+        role: 'user',
+        parts: [
+          { type: 'tool_result', callId: 'c1', name: 'bash', content: 'done' },
+          { type: 'image', mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' },
+        ],
+      },
+    ];
+    const foldImg = engine.fold('s_img_after_tr', imgAfterToolTurn, [{ startSeq: 2, endSeq: 3, topic: 'Bad', summary: 'Should skip' }]);
+    expect(foldImg.committed.length).toBe(0);
+    expect(foldImg.skipped.length).toBe(1);
+  });
+});

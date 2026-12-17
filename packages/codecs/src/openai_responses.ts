@@ -1,20 +1,34 @@
 import type {
   CanonicalMessage,
   CanonicalPart,
+  ImagePart,
   ToolSchemaDefinition,
 } from '@context-loom/core';
 
 export interface ResponsesPayload {
   model?: string;
   instructions?: string;
-  input?: unknown[];
+  input?: string | unknown[];
   tools?: unknown[];
   [key: string]: unknown;
 }
 
 export function decodeOpenAIResponses(payload: ResponsesPayload): CanonicalMessage[] {
+  if (typeof payload.input === 'string') {
+    return [
+      {
+        id: 'resp_str_1',
+        seq: 1,
+        role: 'user',
+        parts: [{ type: 'text', text: payload.input }],
+        rawVendor: { responsesInputWasString: true, rawRole: 'user' },
+      },
+    ];
+  }
+
   const input = Array.isArray(payload.input) ? payload.input : [];
   const messages: CanonicalMessage[] = [];
+  const callNameById = new Map<string, string>();
   let seq = 1;
 
   for (let i = 0; i < input.length; i++) {
@@ -25,6 +39,7 @@ export function decodeOpenAIResponses(payload: ResponsesPayload): CanonicalMessa
     if (itemType === 'function_call') {
       const callId = String(item.call_id ?? item.id ?? `call_${i}`);
       const name = String(item.name ?? 'unknown');
+      callNameById.set(callId, name);
       const argsJson = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {});
       const prev = messages[messages.length - 1];
       if (prev && prev.role === 'assistant' && prev.rawVendor?.responsesGrouped !== false) {
@@ -43,8 +58,36 @@ export function decodeOpenAIResponses(payload: ResponsesPayload): CanonicalMessa
 
     if (itemType === 'function_call_output') {
       const callId = String(item.call_id ?? `call_${i}`);
-      const output =
-        typeof item.output === 'string' ? item.output : JSON.stringify(item.output ?? '');
+      const resolvedName =
+        typeof item.name === 'string' && item.name ? item.name : (callNameById.get(callId) ?? 'tool');
+      let output = '';
+      const images: ImagePart[] = [];
+      if (typeof item.output === 'string') {
+        output = item.output;
+      } else if (Array.isArray(item.output)) {
+        const textChunks: string[] = [];
+        for (const sub of item.output) {
+          if (!sub || typeof sub !== 'object') continue;
+          const sObj = sub as Record<string, unknown>;
+          const st = String(sObj.type ?? '');
+          if (st === 'input_text' || st === 'output_text' || st === 'text') {
+            textChunks.push(String(sObj.text ?? ''));
+          } else if (st === 'input_image') {
+            const url = typeof sObj.image_url === 'string' ? sObj.image_url : '';
+            const dm = /^data:([^;]+);base64,(.+)$/.exec(url);
+            if (dm) {
+              images.push({ type: 'image', mimeType: dm[1]!, dataBase64: dm[2]!, rawVendor: sObj });
+            } else {
+              images.push({ type: 'image', mimeType: 'image/png', uri: url || undefined, rawVendor: sObj });
+            }
+          } else {
+            textChunks.push(JSON.stringify(sObj));
+          }
+        }
+        output = textChunks.join('\n');
+      } else {
+        output = JSON.stringify(item.output ?? '');
+      }
       messages.push({
         id: String(item.id ?? `resp_out_${seq}`),
         seq: seq++,
@@ -53,8 +96,9 @@ export function decodeOpenAIResponses(payload: ResponsesPayload): CanonicalMessa
           {
             type: 'tool_result',
             callId,
-            name: String(item.name ?? 'tool'),
+            name: resolvedName,
             content: output,
+            images: images.length > 0 ? images : undefined,
             rawVendor: item,
           },
         ],
@@ -85,6 +129,21 @@ export function decodeOpenAIResponses(payload: ResponsesPayload): CanonicalMessa
       continue;
     }
 
+    // Preserve native non-message items losslessly (item_reference, compaction, custom_tool_call, etc.)
+    if (typeof item.type === 'string' && item.type !== 'message') {
+      const summaryText =
+        typeof item.summary === 'string' ? item.summary : typeof item.text === 'string' ? item.text : '';
+      messages.push({
+        id: String(item.id ?? `resp_native_${seq}`),
+        seq: seq++,
+        role: 'user',
+        kind: item.type === 'compaction' ? 'host_summary' : 'platform_envelope',
+        parts: [{ type: 'text', text: summaryText, rawVendor: item }],
+        rawVendor: { responsesOpaqueItem: item, responsesItemType: item.type },
+      });
+      continue;
+    }
+
     // Standard message item (user / assistant / developer / system)
     const rawRole = String(item.role ?? 'user');
     const role: CanonicalMessage['role'] =
@@ -103,15 +162,18 @@ export function decodeOpenAIResponses(payload: ResponsesPayload): CanonicalMessa
         const cObj = c as Record<string, unknown>;
         const ct = String(cObj.type ?? 'input_text');
         if (ct === 'input_text' || ct === 'output_text' || ct === 'text') {
-          parts.push({ type: 'text', text: String(cObj.text ?? '') });
+          parts.push({ type: 'text', text: String(cObj.text ?? ''), rawVendor: cObj });
         } else if (ct === 'input_image') {
-          const url = String(cObj.image_url ?? '');
+          const url = typeof cObj.image_url === 'string' ? cObj.image_url : '';
           const dataMatch = /^data:([^;]+);base64,(.+)$/.exec(url);
           if (dataMatch) {
-            parts.push({ type: 'image', mimeType: dataMatch[1]!, dataBase64: dataMatch[2]! });
+            parts.push({ type: 'image', mimeType: dataMatch[1]!, dataBase64: dataMatch[2]!, rawVendor: cObj });
           } else {
-            parts.push({ type: 'image', mimeType: 'image/png', uri: url });
+            parts.push({ type: 'image', mimeType: 'image/png', uri: url || undefined, rawVendor: cObj });
           }
+        } else {
+          // Lossless passthrough for input_file, input_audio, refusal, or future content blocks
+          parts.push({ type: 'text', text: '', rawVendor: cObj });
         }
       }
     }
@@ -125,7 +187,7 @@ export function decodeOpenAIResponses(payload: ResponsesPayload): CanonicalMessa
       seq: seq++,
       role,
       parts,
-      rawVendor: { responsesItemType: itemType, rawRole },
+      rawVendor: { responsesItemType: itemType, rawRole, responsesMessage: item },
     });
   }
 
@@ -136,9 +198,30 @@ export function encodeOpenAIResponses(
   originalPayload: ResponsesPayload,
   messages: readonly CanonicalMessage[],
 ): ResponsesPayload {
+  // Round-trip string input directly when still a single unmodified string user turn
+  if (
+    typeof originalPayload.input === 'string' &&
+    messages.length === 1 &&
+    messages[0]!.role === 'user' &&
+    messages[0]!.parts.length === 1 &&
+    messages[0]!.parts[0]!.type === 'text' &&
+    messages[0]!.rawVendor?.responsesInputWasString === true
+  ) {
+    return {
+      ...originalPayload,
+      input: messages[0]!.parts[0]!.text,
+    };
+  }
+
   const input: unknown[] = [];
 
   for (const msg of messages) {
+    // Emit native opaque Responses items verbatim (item_reference, compaction, etc.)
+    if (msg.rawVendor?.responsesOpaqueItem && typeof msg.rawVendor.responsesOpaqueItem === 'object') {
+      input.push(msg.rawVendor.responsesOpaqueItem);
+      continue;
+    }
+
     // Emit reasoning items verbatim when preserved
     const reasoningParts = msg.parts.filter((p) => p.type === 'reasoning');
     const toolCallParts = msg.parts.filter((p) => p.type === 'tool_call');
@@ -165,36 +248,75 @@ export function encodeOpenAIResponses(
         (msg.role === 'assistant' ? 'assistant' : msg.role === 'system' ? 'developer' : 'user');
       const textType = rawRole === 'assistant' ? 'output_text' : 'input_text';
       const content = contentParts.map((p) => {
-        if (p.type === 'text') return { type: textType, text: p.text };
+        if (p.type === 'text') {
+          if (p.rawVendor) {
+            const ct = String(p.rawVendor.type ?? '');
+            if (ct !== 'input_text' && ct !== 'output_text' && ct !== 'text') {
+              // Preserve input_file, input_audio, refusal, etc. verbatim
+              return p.rawVendor;
+            }
+            if (String(p.rawVendor.text ?? '') === p.text) {
+              return p.rawVendor;
+            }
+            return { ...p.rawVendor, text: p.text };
+          }
+          return { type: textType, text: p.text };
+        }
+        // Only emit archived placeholder when the image was actually offloaded to disk (p.blobRef set)
+        if (p.blobRef && !p.dataBase64) {
+          return {
+            type: textType,
+            text: `[ContextLoom archived image: ${p.blobRef}]`,
+          };
+        }
+        if (p.rawVendor) {
+          return p.rawVendor;
+        }
         if (p.dataBase64) {
           return { type: 'input_image', image_url: `data:${p.mimeType};base64,${p.dataBase64}` };
         }
+        if (p.uri) {
+          return { type: 'input_image', image_url: p.uri };
+        }
         return {
           type: textType,
-          text: `[ContextLoom archived image: ${p.blobRef ?? p.uri ?? p.mimeType}]`,
+          text: `[ContextLoom archived image: ${p.mimeType}]`,
         };
       });
-      input.push({ type: 'message', role: rawRole, content });
+      const origMsg = msg.rawVendor?.responsesMessage as Record<string, unknown> | undefined;
+      if (origMsg) {
+        input.push({ ...origMsg, role: rawRole, content });
+      } else {
+        input.push({ type: 'message', role: rawRole, content });
+      }
     }
 
     for (const tc of toolCallParts) {
       if (tc.type === 'tool_call') {
-        input.push({
-          type: 'function_call',
-          call_id: tc.callId,
-          name: tc.name,
-          arguments: tc.argsJson,
-        });
+        if (tc.rawVendor) {
+          input.push(tc.rawVendor);
+        } else {
+          input.push({
+            type: 'function_call',
+            call_id: tc.callId,
+            name: tc.name,
+            arguments: tc.argsJson,
+          });
+        }
       }
     }
 
     for (const tr of toolResultParts) {
       if (tr.type === 'tool_result') {
-        input.push({
-          type: 'function_call_output',
-          call_id: tr.callId,
-          output: tr.content,
-        });
+        if (!tr.maskedObsId && tr.rawVendor) {
+          input.push(tr.rawVendor);
+        } else {
+          input.push({
+            type: 'function_call_output',
+            call_id: tr.callId,
+            output: tr.content,
+          });
+        }
       }
     }
   }

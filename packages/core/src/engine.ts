@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CacheTracker, computePrefixHash } from './cache_tracker.js';
 import { classifyMessage } from './classifier.js';
-import { applyFoldedBlocks, commitFoldBatch } from './folder.js';
+import { applyFoldedBlocks, commitFoldBatch, doesBlockMatchTimeline } from './folder.js';
 import { AnchoredLedger } from './ledger.js';
 import { applyEpochObservationMasking } from './masker.js';
 import { sanitizeProtocol } from './sanitizer.js';
@@ -14,6 +14,7 @@ import {
   type ContextLoomConfig,
   type FoldBatchResult,
   type FoldRangeInput,
+  type MaterializeOptions,
   type MaterializeResult,
   type SearchHit,
 } from './types.js';
@@ -38,40 +39,11 @@ export class ContextLoomEngine {
   }
 
   /**
-   * Run the full deterministic context pipeline before sending a turn to an LLM:
-   * 1. Classify messages (human_intent vs platform_envelope vs host_summary vs tool_observation)
-   * 2. Ingest genuine human intents into the bounded Anchored Ledger
-   * 3. Apply already-committed Tier-2 folded blocks
-   * 4. Run Protocol Integrity Sanitizer (guarantees 0 orphan tool_calls / 0 400 errors)
-   * 5. Run Tier-1 Cache-Aware Epoch Observation Masking
-   * 6. Compute watermark status & prefix hash
+   * Shared message classification + token estimation + latest-human-turn protection.
+   * Used identically by `materialize()`, `fold()`, and `formatStatus()` so folding rules
+   * always respect the exact same protected tail turn as materialization.
    */
-  materialize(
-    sessionId: string,
-    rawMessages: readonly CanonicalMessage[],
-    options?: {
-      agent?: string;
-      model?: string;
-      workspace?: string;
-      forceMask?: boolean;
-      contextWindowOverride?: number;
-    },
-  ): MaterializeResult {
-    this.store.ensureSession(sessionId, {
-      agent: options?.agent,
-      model: options?.model,
-      workspace: options?.workspace,
-    });
-
-    if (options?.contextWindowOverride && options.contextWindowOverride > 0) {
-      this.sessionContextWindow.set(sessionId, options.contextWindowOverride);
-    }
-
-    const effectiveWindow =
-      options?.contextWindowOverride ?? this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
-    const effectiveConfig: ContextLoomConfig = { ...this.config, contextWindowTokens: effectiveWindow };
-
-    // 1. Classify + compute token estimates + protect the latest human turn
+  private classifyAndProtectMessages(rawMessages: readonly CanonicalMessage[]): CanonicalMessage[] {
     let lastHumanIdx = -1;
     const classified: CanonicalMessage[] = rawMessages.map((msg, idx) => {
       const kind = msg.kind ?? classifyMessage(msg);
@@ -88,19 +60,114 @@ export class ContextLoomEngine {
       classified[lastHumanIdx] = { ...classified[lastHumanIdx]!, protected: true };
     }
 
+    return classified;
+  }
+
+  private exportRestoredPayload(
+    id: string,
+    payload: string,
+    toFile: string,
+  ): { text: string; isError?: boolean } {
+    const dest = path.resolve(toFile);
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, payload, { encoding: 'utf8', flag: 'wx' });
+      return { text: `Restored ${id} (${payload.length} chars) to ${dest}.` };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') {
+        try {
+          if (fs.statSync(dest).isDirectory()) {
+            return {
+              text: `Failed to export ${id} to "${dest}": target path is an existing directory.`,
+              isError: true,
+            };
+          }
+        } catch {
+          // fall through to existing-file message
+        }
+        return {
+          text: `Refused to overwrite existing file "${dest}". Specify a new file path to export ${id}.`,
+          isError: true,
+        };
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        text: `Failed to export ${id} to "${dest}": ${message}`,
+        isError: true,
+      };
+    }
+  }
+
+  /**
+   * Run the full deterministic context pipeline before sending a turn to an LLM:
+   * 1. Classify messages (human_intent vs platform_envelope vs host_summary vs tool_observation)
+   * 2. Ingest genuine human intents into the bounded Anchored Ledger
+   * 3. Apply already-committed Tier-2 folded blocks
+   * 4. Run Protocol Integrity Sanitizer (guarantees 0 orphan tool_calls / 0 400 errors)
+   * 5. Run Tier-1 Cache-Aware Epoch Observation Masking
+   * 6. Compute watermark status & prefix hash
+   */
+  materialize(
+    sessionId: string,
+    rawMessages: readonly CanonicalMessage[],
+    options?: MaterializeOptions,
+  ): MaterializeResult {
+    const dryRun = Boolean(options?.dryRun);
+
+    if (!dryRun) {
+      this.store.ensureSession(sessionId, {
+        agent: options?.agent,
+        model: options?.model,
+        workspace: options?.workspace,
+      });
+    }
+
+    const cleanedOverride: Partial<ContextLoomConfig> = {};
+    if (options?.configOverride) {
+      for (const [key, value] of Object.entries(options.configOverride)) {
+        if (value !== undefined) {
+          (cleanedOverride as Record<string, unknown>)[key] = value;
+        }
+      }
+    }
+
+    const explicitWindow =
+      options?.contextWindowOverride && options.contextWindowOverride > 0
+        ? options.contextWindowOverride
+        : cleanedOverride.contextWindowTokens && cleanedOverride.contextWindowTokens > 0
+          ? cleanedOverride.contextWindowTokens
+          : undefined;
+
+    if (!dryRun && explicitWindow) {
+      this.sessionContextWindow.set(sessionId, explicitWindow);
+    }
+
+    const effectiveWindow =
+      explicitWindow ?? this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
+    const effectiveConfig: ContextLoomConfig = {
+      ...this.config,
+      ...cleanedOverride,
+      contextWindowTokens: effectiveWindow,
+    };
+
+    // 1. Classify + compute token estimates + protect the latest human turn
+    const classified = this.classifyAndProtectMessages(rawMessages);
     const originalTokens = estimateConversationTokens(classified);
 
     // 2. Track real human intents into the bounded Anchored Ledger (ignoring envelopes & host summaries)
-    if (effectiveConfig.autoTrackObjectives) {
+    if (!dryRun && effectiveConfig.autoTrackObjectives) {
       this.ledger.ingestMessages(sessionId, classified);
     }
 
-    // 3. Substitute previously folded blocks
+    // 3. Substitute previously folded active blocks matching the current timeline
     const blocks = this.store.listBlocks(sessionId);
     const afterFold = applyFoldedBlocks(classified, blocks);
 
     // 4. Sanitize protocol invariants (tool_call ↔ tool_result)
-    const { messages: sanitized, report: sanitizer } = sanitizeProtocol(afterFold);
+    const { messages: sanitized, report: sanitizer } = sanitizeProtocol(afterFold, {
+      skipOrphanToolResultDrop: options?.skipOrphanToolResultDrop,
+    });
 
     // 5. Tier-1 Cache-Aware Epoch Observation Masking
     const currentBeforeMask = estimateConversationTokens(sanitized);
@@ -109,10 +176,10 @@ export class ContextLoomEngine {
       sanitized,
       this.store,
       effectiveConfig,
-      { force: options?.forceMask, currentTotalTokens: currentBeforeMask },
+      { force: options?.forceMask, currentTotalTokens: currentBeforeMask, dryRun },
     );
 
-    if (masking.triggered) {
+    if (!dryRun && masking.triggered) {
       this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
     }
 
@@ -144,12 +211,7 @@ export class ContextLoomEngine {
   }
 
   fold(sessionId: string, messages: readonly CanonicalMessage[], ranges: readonly FoldRangeInput[]): FoldBatchResult {
-    const classified = messages.map((m, idx) => ({
-      ...m,
-      seq: m.seq || idx + 1,
-      kind: m.kind ?? classifyMessage(m),
-      tokenEstimate: m.tokenEstimate ?? estimateMessageTokens(m),
-    }));
+    const classified = this.classifyAndProtectMessages(messages);
     const res = commitFoldBatch(sessionId, classified, ranges, this.store, this.ledger, this.config);
     if (res.committed.length > 0) {
       this.cache.markPrefixMutated(sessionId, 'fold_repay');
@@ -173,42 +235,58 @@ export class ContextLoomEngine {
       if (!obs) return { text: `Observation "${id}" not found in session archive.`, isError: true };
 
       let full = obs.contentText;
+      let missingBlobWarning = '';
       if (obs.blobPath) {
         const buf = this.store.readBlob(obs.blobPath);
-        if (buf) full = buf.toString('utf8');
+        if (buf) {
+          full = buf.toString('utf8');
+        } else {
+          missingBlobWarning =
+            '[Warning: archived blob file missing on disk; returning truncated inline preview.]\n\n';
+        }
       }
+
+      const finalPayload = missingBlobWarning ? `${missingBlobWarning}${full}` : full;
 
       if (options?.toFile) {
-        const dest = path.resolve(options.toFile);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, full, 'utf8');
-        return { text: `Restored ${id} (${full.length} chars) to ${dest}.` };
+        return this.exportRestoredPayload(id, finalPayload, options.toFile);
       }
 
-      if (full.length > maxChars) {
+      if (finalPayload.length > maxChars) {
         return {
-          text: `${full.slice(0, maxChars)}\n\n[Truncated at ${maxChars} of ${full.length} chars; pass toFile or read ${obs.blobPath ?? 'archive'} for full content.]`,
+          text: `${finalPayload.slice(0, maxChars)}\n\n[Truncated at ${maxChars} of ${finalPayload.length} chars; pass toFile or read ${obs.blobPath ?? 'archive'} for full content.]`,
         };
       }
-      return { text: full };
+      return { text: finalPayload };
     }
 
     if (id.startsWith('blk_')) {
       const blk = this.store.getBlock(sessionId, id);
       if (!blk) return { text: `Folded block "${id}" not found in session archive.`, isError: true };
 
-      const payload = [
+      let summaryText = blk.summaryMarkdown;
+      let spillMissingWarning = '';
+      if (blk.spillFilePath) {
+        const spilled = this.store.readBlob(blk.spillFilePath);
+        if (spilled) {
+          summaryText = spilled.toString('utf8');
+        } else {
+          spillMissingWarning =
+            '[Warning: spilled summary file missing on disk; returning truncated inline summary.]';
+        }
+      }
+
+      const sections = [
         `# Block ${blk.blockId} (seq ${blk.startSeq}-${blk.endSeq}): ${blk.topic}`,
-        blk.summaryMarkdown,
+        ...(spillMissingWarning ? [spillMissingWarning] : []),
+        summaryText,
         '--- ORIGINAL MESSAGES JSON ---',
         blk.originalMessagesJson,
-      ].join('\n\n');
+      ];
+      const payload = sections.join('\n\n');
 
       if (options?.toFile) {
-        const dest = path.resolve(options.toFile);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, payload, 'utf8');
-        return { text: `Restored ${id} (${payload.length} chars) to ${dest}.` };
+        return this.exportRestoredPayload(id, payload, options.toFile);
       }
 
       if (payload.length > maxChars) {
@@ -258,17 +336,25 @@ export class ContextLoomEngine {
 
   formatStatus(sessionId: string, messages: readonly CanonicalMessage[], verbose = false): string {
     const effectiveWindow = this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
-    const mat = this.materialize(sessionId, messages, { contextWindowOverride: effectiveWindow });
-    const blocks = this.store.listBlocks(sessionId);
+    const mat = this.materialize(sessionId, messages, { contextWindowOverride: effectiveWindow, dryRun: true });
+    const classified = this.classifyAndProtectMessages(messages);
+    const allBlocks = this.store.listBlocks(sessionId, { includeInactive: true });
+    const matchingBlocks = allBlocks.filter((b) => b.active !== false && doesBlockMatchTimeline(classified, b));
+    const historicalArchiveCount = allBlocks.length - matchingBlocks.length;
     const obs = this.store.listObservationMetas(sessionId);
     const openObjs = this.ledger.list(sessionId, { kind: 'objective', status: 'open' });
     const cacheSum = this.cache.getSummary(sessionId);
+
+    const blockSummaryCount =
+      historicalArchiveCount > 0
+        ? `${matchingBlocks.length} active (+${historicalArchiveCount} historical archive)`
+        : String(matchingBlocks.length);
 
     const lines: string[] = [
       `ContextLoom Status (session=${sessionId}, backend=${this.store.backend})`,
       `- Active tokens: ${formatTokenCount(mat.materializedTokens)} / ${formatTokenCount(effectiveWindow)} (${(mat.watermarkRatio * 100).toFixed(1)}%)`,
       `- Raw tokens: ${formatTokenCount(mat.originalTokens)} | Saved: ${formatTokenCount(mat.tokensSaved)}`,
-      `- Archived observations: ${obs.length} | Folded blocks: ${blocks.length} | Open objectives: ${openObjs.length}`,
+      `- Archived observations: ${obs.length} | Folded blocks: ${blockSummaryCount} | Open objectives: ${openObjs.length}`,
       `- Prompt cache: ${(cacheSum.hitRate * 100).toFixed(1)}% hit (${cacheSum.totalRequests} reqs)`,
     ];
 
@@ -333,11 +419,16 @@ export class ContextLoomEngine {
       }
     }
 
-    if (blocks.length > 0) {
+    if (matchingBlocks.length > 0) {
       lines.push('\nCommitted Folded Blocks:');
-      for (const b of blocks.slice(-10)) {
+      for (const b of matchingBlocks.slice(-10)) {
         lines.push(`  ${b.blockId} (seq ${b.startSeq}-${b.endSeq}): ${b.topic} [saved ~${formatTokenCount(Math.max(0, b.originalTokens - b.summaryTokens))}]`);
       }
+    }
+    if (historicalArchiveCount > 0) {
+      lines.push(
+        `\nHistorical Archived Blocks: ${historicalArchiveCount} (inactive or from prior timeline; queryable via ctx_search / ctx_restore)`,
+      );
     }
 
     return lines.join('\n');

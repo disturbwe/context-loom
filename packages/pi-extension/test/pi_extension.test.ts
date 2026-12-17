@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createPiExtension, type PiExtensionAPILike } from '@context-loom/pi-extension';
+import { createPiExtension, resolvePiDataDir, type PiExtensionAPILike } from '@context-loom/pi-extension';
 
 const tempDirs: string[] = [];
 
@@ -124,15 +124,172 @@ describe('Native Pi Extension (In-Process, Zero HTTP Proxy)', () => {
     expect(highWatermarkOut.messages[2].content[0].text).toContain('[ContextLoom Note:');
     expect(highWatermarkOut.messages[2].content[0].text).toContain('ctx_fold');
 
-    // Regression: session_before_compact clears pre-compaction blocks so post-compaction seq 1..N never collide
-    engine.fold('pi_sess_001', [
-      { id: 'm1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'old turn 1' }] },
+    // Regression: session_before_compact deactivates (NEVER deletes) pre-compaction blocks so post-compaction
+    // seq 1..N never collide while ctx_restore and ctx_search permanently remain usable
+    const foldRes = engine.fold('pi_sess_001', [
+      { id: 'm1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'old turn 1 unique_token_alpha' }] },
       { id: 'm2', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'old reply 1' }] },
       { id: 'm3', seq: 3, role: 'user', parts: [{ type: 'text', text: 'old turn 2' }] },
     ], [{ startSeq: 1, endSeq: 2, topic: 'Pre-compact span', summary: 'Old summary' }]);
+    const oldBlkId = foldRes.committed[0]!.blockId;
     expect(engine.store.listBlocks('pi_sess_001').length).toBe(1);
     handlers.get('session_before_compact')!({ preparation: { firstKeptEntryId: 'e_post' } }, mockCtx);
     expect(engine.store.listBlocks('pi_sess_001').length).toBe(0);
+    const restoredOld = await tools.get('ctx_restore').execute('call_r', { id: oldBlkId }, undefined, undefined, mockCtx);
+    expect(restoredOld.isError).toBeFalsy();
+    expect(restoredOld.content[0].text).toContain('old turn 1 unique_token_alpha');
+    const searchOld = await tools.get('ctx_search').execute('call_s2', { query: 'unique_token_alpha' }, undefined, undefined, mockCtx);
+    expect(searchOld.content[0].text).toContain(oldBlkId);
+
+    engine.store.close();
+  });
+
+  it('returns undefined on cold empty compaction, consumes preparation messages + previousSummary, protects special tail roles, accounts for cacheWrite, and aligns dataDir via config.json', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-pi-ext-fixes-'));
+    const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-pi-shared-'));
+    tempDirs.push(dir, sharedDir);
+
+    // P2-11: resolvePiDataDir reads config.json under CONTEXT_LOOM_DIR when explicit dataDir is omitted
+    const prevEnvDir = process.env.CONTEXT_LOOM_DIR;
+    try {
+      fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ dataDir: sharedDir }), 'utf8');
+      process.env.CONTEXT_LOOM_DIR = dir;
+      expect(resolvePiDataDir()).toBe(sharedDir);
+      expect(resolvePiDataDir('/explicit/override')).toBe('/explicit/override');
+    } finally {
+      if (prevEnvDir === undefined) delete process.env.CONTEXT_LOOM_DIR;
+      else process.env.CONTEXT_LOOM_DIR = prevEnvDir;
+    }
+
+    const handlers = new Map<string, (ev: any, ctx: any) => any>();
+    const tools = new Map<string, any>();
+    const mockPi: PiExtensionAPILike = {
+      on(event, handler) {
+        handlers.set(event, handler);
+      },
+      registerTool(def) {
+        tools.set(def.name, def);
+      },
+    };
+
+    const ext = createPiExtension({
+      dataDir: sharedDir,
+      config: {
+        contextWindowTokens: 50_000,
+        keepRecentTurns: 1,
+        keepRecentToolResults: 1,
+      },
+    });
+    const { engine } = await ext(mockPi);
+
+    const coldCtx = {
+      cwd: '/repo',
+      model: { id: 'claude-sonnet-4-6', provider: 'anthropic', contextWindow: 50_000 },
+      sessionManager: { getSessionId: () => 'pi_cold_sess' },
+    };
+
+    // P0-01: Cold-reopened session compacting with no preparation messages and no snapshot returns undefined
+    const coldCompact = handlers.get('session_before_compact')!(
+      { preparation: { firstKeptEntryId: 'e_cold', messagesToSummarize: [] } },
+      coldCtx,
+    );
+    expect(coldCompact).toBeUndefined();
+
+    // P0-01: When Pi passes preparation.messagesToSummarize, turnPrefixMessages, and previousSummary on a cold session,
+    // consume all three, preserve previousSummary, and archive verbatim compacted span restorable via ctx_restore
+    const prepCompact = handlers.get('session_before_compact')!(
+      {
+        preparation: {
+          firstKeptEntryId: 'e_kept_10',
+          tokensBefore: 32_000,
+          previousSummary: 'Earlier compaction resolved tax rounding bug.',
+          messagesToSummarize: [
+            { role: 'user', content: [{ type: 'text', text: 'Investigate checkout webhook retry storm' }], timestamp: 100 },
+            { role: 'assistant', content: [{ type: 'text', text: 'Found missing idempotency key in WebhookHandler.ts' }], timestamp: 101 },
+          ],
+          turnPrefixMessages: [
+            { role: 'user', content: [{ type: 'text', text: 'Add idempotency key and unit test' }], timestamp: 102 },
+          ],
+        },
+      },
+      coldCtx,
+    );
+    expect(prepCompact).toBeDefined();
+    expect(prepCompact.compaction.summary).toContain('Earlier compaction resolved tax rounding bug.');
+    expect(prepCompact.compaction.summary).toContain('WebhookHandler.ts');
+    const compactBlkId = prepCompact.compaction.details.compactBlockId as string;
+    expect(compactBlkId.startsWith('blk_compact_')).toBe(true);
+    const restoredCompact = await tools.get('ctx_restore').execute('call_rc', { id: compactBlkId }, undefined, undefined, coldCtx);
+    expect(restoredCompact.isError).toBeFalsy();
+    expect(restoredCompact.content[0].text).toContain('Investigate checkout webhook retry storm');
+
+    // P2-01: message_end includes cacheWrite in uncached input tokens (~10.0% hit rate, NOT fake 99.0%)
+    handlers.get('message_end')!(
+      {
+        message: {
+          role: 'assistant',
+          usage: { input: 10, cacheRead: 1000, cacheWrite: 9000, output: 50 },
+        },
+      },
+      coldCtx,
+    );
+    const cacheSum = engine.cache.getSummary('pi_cold_sess');
+    expect(cacheSum.totalInputTokens).toBe(9010);
+    expect(cacheSum.totalCachedTokens).toBe(1000);
+    expect(cacheSum.hitRate).toBeCloseTo(1000 / 10010, 3);
+
+    // P1-20: High watermark (>=75%) advisory must NEVER mutate a Pi special-role tail message (bashExecution)
+    const hugePrompt = 'padding_word '.repeat(12_000); // > 40K tokens on 50K window (>80%)
+    const bashTail = {
+      role: 'bashExecution',
+      command: 'git status -s',
+      output: 'M packages/codecs/src/pi_messages.ts',
+      exitCode: 0,
+      timestamp: 200,
+    };
+    const compMsg = {
+      role: 'compactionSummary',
+      summary: 'Summary of earlier work',
+      tokensBefore: 20000,
+      timestamp: 199,
+    };
+    const contextOut = handlers.get('context')!(
+      {
+        messages: [
+          compMsg,
+          { role: 'user', content: [{ type: 'text', text: hugePrompt }], timestamp: 198 },
+          bashTail,
+        ],
+      },
+      coldCtx,
+    );
+    expect(contextOut.messages[0]).toEqual(compMsg);
+    expect(contextOut.messages[2]).toEqual(bashTail);
+    expect(contextOut.messages[2].role).toBe('bashExecution');
+    expect(contextOut.messages[2].command).toBe('git status -s');
+
+    // P0-01: Non-persistent memory store MUST return undefined from session_before_compact (hand back to Pi native compactor)
+    const { createMemoryStore } = await import('@context-loom/core');
+    const memStore = createMemoryStore();
+    const memHandlers = new Map<string, (ev: any, ctx: any) => any>();
+    await createPiExtension({ store: memStore })({
+      on(event, fn) {
+        memHandlers.set(event, fn);
+      },
+      registerTool() {},
+      registerCommand() {},
+    });
+    const memCompact = memHandlers.get('session_before_compact')!(
+      {
+        preparation: {
+          firstKeptEntryId: 'e_mem_1',
+          messagesToSummarize: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }], timestamp: 1 }],
+        },
+      },
+      { sessionManager: { getSessionId: () => 'pi_mem_sess' } },
+    );
+    expect(memCompact).toBeUndefined();
+    memStore.close();
 
     engine.store.close();
   });

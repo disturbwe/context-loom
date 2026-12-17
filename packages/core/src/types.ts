@@ -128,6 +128,10 @@ export interface FoldedBlock {
   spillFilePath?: string;
   tier: number;
   createdAt: number;
+  /** Defaults to true when undefined; false once deactivated (still queryable via getBlock/search). */
+  active?: boolean;
+  /** Optional persisted full-span SHA-256 fingerprint of the folded messages. */
+  spanHash?: string;
 }
 
 export interface FoldRangeInput {
@@ -256,6 +260,20 @@ export const DEFAULT_CONFIG: ContextLoomConfig = {
   autoTrackObjectives: true,
   offloadStaleImages: true,
 };
+
+export interface MaterializeOptions {
+  agent?: string;
+  model?: string;
+  workspace?: string;
+  forceMask?: boolean;
+  contextWindowOverride?: number;
+  /** When true, performs a strictly read-only projection without mutating store, ledger, blobs, or cache tracker. */
+  dryRun?: boolean;
+  /** Per-call config overrides merged onto the engine's base config. */
+  configOverride?: Partial<ContextLoomConfig>;
+  /** When true (e.g. OpenAI Responses previous_response_id incremental turns), do not drop orphan tool_results. */
+  skipOrphanToolResultDrop?: boolean;
+}
 
 export interface MaterializeResult {
   messages: CanonicalMessage[];

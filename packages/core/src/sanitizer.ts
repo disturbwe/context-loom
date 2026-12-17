@@ -15,6 +15,11 @@ export interface SanitizeOptions {
    * - 'drop_call': strip the orphaned tool_call part from the assistant message
    */
   orphanToolCallStrategy?: 'synthesize' | 'drop_call';
+  /**
+   * When true (e.g. OpenAI Responses `previous_response_id` incremental turns where tool calls live
+   * server-side), retain tool_result parts whose callId was not emitted in this partial message list.
+   */
+  skipOrphanToolResultDrop?: boolean;
 }
 
 /**
@@ -60,6 +65,9 @@ export function sanitizeProtocol(
     // Filter out orphan tool_results whose callId was never emitted before this point
     const filteredParts = msg.parts.filter((part) => {
       if (part.type === 'tool_result') {
+        if (options.skipOrphanToolResultDrop) {
+          return true;
+        }
         if (!part.callId || !emittedCallIds.has(part.callId)) {
           report.droppedOrphanToolResults++;
           if (part.callId) report.repairedCallIds.push(part.callId);
@@ -159,7 +167,14 @@ export function computeAtomicGroups(messages: readonly CanonicalMessage[]): Atom
       }
       if (matchedHere) {
         lastMatch = j;
-      } else if (next.role === 'user' && !next.parts.some((p) => p.type === 'tool_result')) {
+        if (next.kind === 'human_intent') {
+          // Mixed user message containing both tool_result and human text closes the tool group here
+          break;
+        }
+      } else if (
+        (next.role === 'user' && !next.parts.some((p) => p.type === 'tool_result')) ||
+        next.kind === 'human_intent'
+      ) {
         // Reached next human turn without finding remaining tool_results; stop group cleanly
         break;
       }

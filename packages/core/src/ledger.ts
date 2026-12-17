@@ -9,16 +9,27 @@ function stableLedgerId(kind: LedgerKind, text: string): string {
   return `${kind.slice(0, 3)}_${hash}`;
 }
 
+function parseSourceSeq(sourceRef?: string): number | null {
+  if (!sourceRef) return null;
+  const m = /^seq:(\d+)$/.exec(sourceRef.trim());
+  return m ? Number(m[1]) : null;
+}
+
 export class AnchoredLedger {
   constructor(private readonly store: LoomStore) {}
 
   /**
    * Incrementally record genuine human intents into the session's objective ledger.
    * Ignores platform envelopes, host summaries, and trivial one-word acknowledgements ("ok", "？").
+   * Distinguishes same-message replay (`sourceRef = seq:<msg.seq>`) from a fresh user re-request
+   * at a newer seq so repeated tasks reopen cleanly once previously completed.
    */
   ingestMessages(sessionId: string, messages: readonly CanonicalMessage[]): LedgerEntry[] {
     const added: LedgerEntry[] = [];
-    const existing = new Set(this.store.listLedger(sessionId).map((e) => e.id));
+    const existingById = new Map<string, LedgerEntry>();
+    for (const e of this.store.listLedger(sessionId)) {
+      existingById.set(e.id, e);
+    }
 
     for (const msg of messages) {
       if (msg.kind !== 'human_intent') continue;
@@ -31,8 +42,36 @@ export class AnchoredLedger {
       if (/^(ok+|okk|好的|行|可以|继续|嗯+|收到|谢谢|[?？!！.。]+)$/i.test(cleaned)) continue;
 
       const concise = cleaned.length > 260 ? `${cleaned.slice(0, 257).trim()}...` : cleaned;
-      const id = stableLedgerId('objective', concise);
-      if (existing.has(id)) continue;
+      const id = stableLedgerId('objective', cleaned);
+      const sourceRef = `seq:${msg.seq}`;
+      const prev = existingById.get(id);
+
+      if (prev) {
+        const prevSeq = parseSourceSeq(prev.sourceRef);
+        if (prev.status === 'open') {
+          if (prevSeq !== null && msg.seq > prevSeq) {
+            const refreshed: LedgerEntry = { ...prev, sourceRef, updatedAt: Date.now() };
+            this.store.upsertLedger(refreshed);
+            existingById.set(id, refreshed);
+          }
+          continue;
+        }
+        // Already done/superseded: skip if same or earlier seq replay, reopen on a newer seq re-request
+        if (prevSeq !== null && msg.seq <= prevSeq) {
+          continue;
+        }
+        const reopened: LedgerEntry = {
+          ...prev,
+          status: 'open',
+          text: concise.replace(/\s+/g, ' '),
+          sourceRef,
+          updatedAt: Date.now(),
+        };
+        this.store.upsertLedger(reopened);
+        existingById.set(id, reopened);
+        added.push(reopened);
+        continue;
+      }
 
       const entry: LedgerEntry = {
         id,
@@ -40,11 +79,11 @@ export class AnchoredLedger {
         kind: 'objective',
         status: 'open',
         text: concise.replace(/\s+/g, ' '),
-        sourceRef: `seq:${msg.seq}`,
+        sourceRef,
         updatedAt: Date.now(),
       };
       this.store.upsertLedger(entry);
-      existing.add(id);
+      existingById.set(id, entry);
       added.push(entry);
     }
 

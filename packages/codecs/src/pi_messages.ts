@@ -15,6 +15,38 @@ export interface PiAgentMessageLike {
   [key: string]: unknown;
 }
 
+export function isPiSpecialRole(role: string | undefined): boolean {
+  return Boolean(role && role !== 'user' && role !== 'assistant' && role !== 'toolResult');
+}
+
+function extractPiContentParts(content: unknown, fallbackSummary?: unknown): CanonicalPart[] {
+  const parts: CanonicalPart[] = [];
+  if (typeof content === 'string') {
+    parts.push({ type: 'text', text: content });
+  } else if (Array.isArray(content)) {
+    for (const item of content) {
+      if (!item || typeof item !== 'object') continue;
+      const c = item as Record<string, unknown>;
+      if (c.type === 'text') {
+        parts.push({ type: 'text', text: String(c.text ?? ''), rawVendor: c });
+      } else if (c.type === 'image') {
+        parts.push({
+          type: 'image',
+          mimeType: String(c.mimeType ?? 'image/png'),
+          dataBase64: typeof c.data === 'string' ? c.data : undefined,
+          rawVendor: c,
+        });
+      }
+    }
+  } else if (typeof fallbackSummary === 'string') {
+    parts.push({ type: 'text', text: fallbackSummary });
+  }
+  if (parts.length === 0) {
+    parts.push({ type: 'text', text: '' });
+  }
+  return parts;
+}
+
 export function decodePiMessages(messages: readonly PiAgentMessageLike[]): CanonicalMessage[] {
   const out: CanonicalMessage[] = [];
   let seq = 1;
@@ -39,11 +71,13 @@ export function decodePiMessages(messages: readonly PiAgentMessageLike[]): Canon
               type: 'image',
               mimeType: String(c.mimeType ?? 'image/png'),
               dataBase64: typeof c.data === 'string' ? c.data : undefined,
+              rawVendor: c,
             });
           }
         }
       }
 
+      const joinedText = textChunks.join('\n');
       out.push({
         id: `pi_${seq}`,
         seq: seq++,
@@ -54,9 +88,10 @@ export function decodePiMessages(messages: readonly PiAgentMessageLike[]): Canon
             type: 'tool_result',
             callId: String(m.toolCallId ?? `pi_call_${i}`),
             name: String(m.toolName ?? 'tool'),
-            content: textChunks.join('\n'),
+            content: joinedText,
             isError: Boolean(m.isError),
             images: images.length > 0 ? images : undefined,
+            rawVendor: { originalText: joinedText },
           },
         ],
         rawVendor: { piMessage: m },
@@ -104,28 +139,58 @@ export function decodePiMessages(messages: readonly PiAgentMessageLike[]): Canon
       continue;
     }
 
-    // User, custom, compactionSummary, branchSummary, etc.
-    const parts: CanonicalPart[] = [];
-    if (typeof m.content === 'string') {
-      parts.push({ type: 'text', text: m.content });
-    } else if (Array.isArray(m.content)) {
-      for (const item of m.content) {
-        if (!item || typeof item !== 'object') continue;
-        const c = item as Record<string, unknown>;
-        if (c.type === 'text') parts.push({ type: 'text', text: String(c.text ?? '') });
-        else if (c.type === 'image') {
-          parts.push({
-            type: 'image',
-            mimeType: String(c.mimeType ?? 'image/png'),
-            dataBase64: typeof c.data === 'string' ? c.data : undefined,
-          });
-        }
-      }
-    } else if (typeof m.summary === 'string') {
-      parts.push({ type: 'text', text: m.summary });
+    if (roleStr === 'bashExecution') {
+      const chunks: string[] = [];
+      if (typeof m.command === 'string' && m.command) chunks.push(`$ ${m.command}`);
+      if (typeof m.output === 'string' && m.output) chunks.push(m.output);
+      if (typeof m.content === 'string' && m.content) chunks.push(m.content);
+      out.push({
+        id: `pi_${seq}`,
+        seq: seq++,
+        role: 'user',
+        kind: 'platform_envelope',
+        timestamp: m.timestamp ? new Date(m.timestamp).toISOString() : undefined,
+        parts: [{ type: 'text', text: chunks.join('\n') }],
+        rawVendor: { piMessage: m },
+      });
+      continue;
     }
-    if (parts.length === 0) parts.push({ type: 'text', text: '' });
 
+    if (roleStr === 'compactionSummary' || roleStr === 'branchSummary') {
+      const summaryText = typeof m.summary === 'string' ? m.summary : undefined;
+      const parts =
+        summaryText !== undefined
+          ? [{ type: 'text' as const, text: summaryText }]
+          : extractPiContentParts(m.content, m.summary);
+      out.push({
+        id: `pi_${seq}`,
+        seq: seq++,
+        role: 'user',
+        kind: 'host_summary',
+        timestamp: m.timestamp ? new Date(m.timestamp).toISOString() : undefined,
+        parts,
+        rawVendor: { piMessage: m },
+      });
+      continue;
+    }
+
+    if (roleStr !== 'user' && roleStr !== 'system') {
+      // Custom or other Pi host special message roles: decode text accurately, never treat as human_intent
+      const parts = extractPiContentParts(m.content, typeof m.summary === 'string' ? m.summary : m.text);
+      out.push({
+        id: `pi_${seq}`,
+        seq: seq++,
+        role: 'user',
+        kind: 'platform_envelope',
+        timestamp: m.timestamp ? new Date(m.timestamp).toISOString() : undefined,
+        parts,
+        rawVendor: { piMessage: m },
+      });
+      continue;
+    }
+
+    // Standard user / system message
+    const parts = extractPiContentParts(m.content, m.summary);
     out.push({
       id: `pi_${seq}`,
       seq: seq++,
@@ -149,19 +214,46 @@ export function encodePiMessages(messages: readonly CanonicalMessage[]): PiAgent
   for (const msg of messages) {
     const orig = msg.rawVendor?.piMessage as PiAgentMessageLike | undefined;
 
+    // ALWAYS preserve Pi special roles (bashExecution, compactionSummary, branchSummary, custom, etc.) verbatim
+    if (orig && isPiSpecialRole(orig.role)) {
+      out.push(orig);
+      continue;
+    }
+
     if (msg.role === 'tool') {
+      // Preserve untouched toolResult verbatim so multi-part ordering ([text A, image, text B]) never scrambles
+      if (
+        orig &&
+        orig.role === 'toolResult' &&
+        msg.parts.length === 1 &&
+        msg.parts[0]!.type === 'tool_result'
+      ) {
+        const tr = msg.parts[0]!;
+        const hadImageOffload = Boolean(tr.images?.some((img) => Boolean(img.blobRef) && !img.dataBase64));
+        const origText = typeof tr.rawVendor?.originalText === 'string' ? tr.rawVendor.originalText : undefined;
+        const contentUnmodified = origText !== undefined && tr.content === origText;
+        if (!tr.maskedObsId && !hadImageOffload && contentUnmodified) {
+          out.push(orig);
+          continue;
+        }
+      }
+
       for (const p of msg.parts) {
         if (p.type !== 'tool_result') continue;
         const content: unknown[] = [{ type: 'text', text: p.content }];
         if (p.images) {
           for (const img of p.images) {
-            if (img.dataBase64) {
-              content.push({ type: 'image', mimeType: img.mimeType, data: img.dataBase64 });
-            } else {
+            if (img.blobRef && !img.dataBase64) {
               content.push({
                 type: 'text',
-                text: `[ContextLoom archived image: ${img.blobRef ?? img.uri ?? img.mimeType}]`,
+                text: `[ContextLoom archived image: ${img.blobRef}]`,
               });
+            } else if (img.rawVendor && !img.blobRef) {
+              content.push(img.rawVendor);
+            } else if (img.dataBase64) {
+              content.push({ type: 'image', mimeType: img.mimeType, data: img.dataBase64 });
+            } else if (img.uri) {
+              content.push({ type: 'text', text: `[Image URI: ${img.uri}]` });
             }
           }
         }
@@ -238,8 +330,12 @@ export function encodePiMessages(messages: readonly CanonicalMessage[]): PiAgent
     const content: unknown[] = msg.parts.map((p) => {
       if (p.type === 'text') return { type: 'text', text: p.text };
       if (p.type === 'image') {
+        if (p.blobRef && !p.dataBase64) {
+          return { type: 'text', text: `[ContextLoom archived image: ${p.blobRef}]` };
+        }
+        if (p.rawVendor && !p.blobRef) return p.rawVendor;
         if (p.dataBase64) return { type: 'image', mimeType: p.mimeType, data: p.dataBase64 };
-        return { type: 'text', text: `[ContextLoom archived image: ${p.blobRef ?? p.uri ?? p.mimeType}]` };
+        return { type: 'text', text: `[ContextLoom archived image: ${p.uri ?? p.mimeType}]` };
       }
       return { type: 'text', text: '' };
     });

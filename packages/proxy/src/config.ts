@@ -101,23 +101,73 @@ export function loadProxyConfig(configPath?: string): ProxyGatewayConfig {
   };
 }
 
+const MODEL_OVERRIDE_KEYS: ReadonlyArray<keyof ModelOverrideConfig> = [
+  'contextWindowTokens',
+  'softWatermarkRatio',
+  'hardWatermarkRatio',
+  'epochMinSavingsTokens',
+];
+
+function findMatchingModelEntry(
+  models: Record<string, ModelOverrideConfig>,
+  model?: string,
+): { key: string; override: ModelOverrideConfig } | undefined {
+  if (!model) return undefined;
+  const exact = models[model];
+  if (exact) return { key: model, override: exact };
+  let best: { key: string; override: ModelOverrideConfig } | undefined;
+  for (const [key, override] of Object.entries(models)) {
+    if (model.includes(key) && (!best || key.length > best.key.length)) {
+      best = { key, override };
+    }
+  }
+  return best;
+}
+
+/**
+ * Resolve the effective per-request engine config by merging `cfg.engine`, matching
+ * `cfg.models` overrides (`contextWindowTokens`, `softWatermarkRatio`,
+ * `hardWatermarkRatio`, `epochMinSavingsTokens`), and `anthropic-beta: context-1m` headers.
+ */
+export function resolveModelEngineConfig(
+  cfg: ProxyGatewayConfig,
+  model?: string,
+  headers?: Record<string, string | string[] | undefined> | string | string[],
+): Partial<ContextLoomConfig> {
+  const merged: Partial<ContextLoomConfig> = { ...cfg.engine };
+
+  const matched = findMatchingModelEntry(cfg.models, model);
+  if (matched) {
+    const builtinDefault = DEFAULT_MODEL_OVERRIDES[matched.key];
+    for (const field of MODEL_OVERRIDE_KEYS) {
+      const modelVal = matched.override[field];
+      if (modelVal === undefined) continue;
+      const isCustomModelOverride = !builtinDefault || modelVal !== builtinDefault[field];
+      const engineVal = cfg.engine[field];
+      const isCustomEngineOverride = engineVal !== undefined && engineVal !== DEFAULT_CONFIG[field];
+      if (isCustomModelOverride || !isCustomEngineOverride) {
+        merged[field] = modelVal;
+      }
+    }
+  }
+
+  const anthropicBeta =
+    typeof headers === 'string' || Array.isArray(headers)
+      ? headers
+      : headers?.['anthropic-beta'];
+  const betaStr = Array.isArray(anthropicBeta) ? anthropicBeta.join(',') : (anthropicBeta ?? '');
+  if (betaStr.toLowerCase().includes('context-1m') && (!model || model.toLowerCase().includes('claude'))) {
+    merged.contextWindowTokens = 1_000_000;
+  }
+
+  return merged;
+}
+
 export function resolveModelContextWindow(
   cfg: ProxyGatewayConfig,
   model?: string,
   anthropicBeta?: string | string[],
 ): number {
-  const betaStr = Array.isArray(anthropicBeta) ? anthropicBeta.join(',') : (anthropicBeta ?? '');
-  if (betaStr.toLowerCase().includes('context-1m') && (!model || model.toLowerCase().includes('claude'))) {
-    return 1_000_000;
-  }
-  if (model) {
-    const exact = cfg.models[model];
-    if (exact?.contextWindowTokens) return exact.contextWindowTokens;
-    for (const [key, val] of Object.entries(cfg.models)) {
-      if (model.includes(key) && val.contextWindowTokens) {
-        return val.contextWindowTokens;
-      }
-    }
-  }
-  return cfg.engine.contextWindowTokens ?? DEFAULT_CONFIG.contextWindowTokens;
+  const resolved = resolveModelEngineConfig(cfg, model, anthropicBeta);
+  return resolved.contextWindowTokens ?? DEFAULT_CONFIG.contextWindowTokens;
 }

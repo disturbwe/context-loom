@@ -15,6 +15,19 @@ const ANTHROPIC_SYSTEM_GUIDANCE = [
 
 const GUIDANCE_MARKER = 'Context management is handled by Context Loom';
 
+function summarizeNonTextAnthropicBlock(item: Record<string, unknown>): string {
+  const itemType = String(item.type ?? 'block');
+  if (itemType === 'document') {
+    const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : undefined;
+    const src = item.source && typeof item.source === 'object' ? (item.source as Record<string, unknown>) : undefined;
+    const mediaType = typeof src?.media_type === 'string' ? src.media_type : undefined;
+    const url = typeof src?.url === 'string' ? src.url : undefined;
+    const details = [title, mediaType, url].filter(Boolean).join(', ');
+    return details ? `[Attached document: ${details}]` : '[Attached document]';
+  }
+  return `[Attached ${itemType} block]`;
+}
+
 export function decodeAnthropicMessages(payload: AnthropicPayload): CanonicalMessage[] {
   const raw = Array.isArray(payload.messages) ? payload.messages : [];
   const out: CanonicalMessage[] = [];
@@ -87,6 +100,9 @@ export function decodeAnthropicMessages(payload: AnthropicPayload): CanonicalMes
                   uri: src?.type === 'url' && typeof src?.url === 'string' ? src.url : undefined,
                   rawVendor: item,
                 });
+              } else {
+                // Capture concise summary note for non-text/non-image blocks (e.g. document)
+                textParts.push(summarizeNonTextAnthropicBlock(item));
               }
             }
             contentText = textParts.join('\n');
@@ -122,10 +138,18 @@ export function decodeAnthropicMessages(payload: AnthropicPayload): CanonicalMes
 
     if (parts.length === 0) continue;
     const hasToolResult = parts.some((p) => p.type === 'tool_result');
+    const hasUserContent = parts.some(
+      (p) =>
+        (p.type === 'text' && (p.text.trim().length > 0 || (p.rawVendor && p.rawVendor.type !== 'text'))) ||
+        p.type === 'image',
+    );
+    // Mixed [tool_result, text/image] messages stay role='user' so human_intent, protection, and ledger remain intact
+    const canonicalRole: CanonicalMessage['role'] =
+      role === 'assistant' ? 'assistant' : hasToolResult && !hasUserContent ? 'tool' : role;
     out.push({
       id: `anth_${seq}`,
       seq: seq++,
-      role: hasToolResult ? 'tool' : role,
+      role: canonicalRole,
       parts,
       rawVendor: m as Record<string, unknown>,
     });
@@ -193,10 +217,55 @@ export function encodeAnthropicMessages(
           } else {
             const origCacheControl =
               p.rawVendor && typeof p.rawVendor === 'object' ? p.rawVendor.cache_control : undefined;
+            const origContent =
+              p.rawVendor && typeof p.rawVendor === 'object' ? p.rawVendor.content : undefined;
+            const preservedNonTextBlocks: Array<Record<string, unknown>> = [];
+            if (Array.isArray(origContent)) {
+              for (const item of origContent) {
+                if (
+                  item &&
+                  typeof item === 'object' &&
+                  (item as Record<string, unknown>).type !== 'text' &&
+                  (item as Record<string, unknown>).type !== 'image'
+                ) {
+                  preservedNonTextBlocks.push(item as Record<string, unknown>);
+                }
+              }
+            }
+
+            let stubText = p.content;
+            const extraBlocks: Array<Record<string, unknown>> = [];
+            if (p.images?.length) {
+              const missingBlobRefs: string[] = [];
+              for (const img of p.images) {
+                if (img.blobRef && !img.dataBase64) {
+                  if (!stubText.includes(img.blobRef)) {
+                    missingBlobRefs.push(img.blobRef);
+                  }
+                } else if (!img.blobRef && img.rawVendor) {
+                  extraBlocks.push(img.rawVendor);
+                } else if (!img.blobRef && img.uri) {
+                  extraBlocks.push({
+                    type: 'image',
+                    source: { type: 'url', url: img.uri },
+                  });
+                }
+              }
+              if (missingBlobRefs.length > 0) {
+                stubText = `${stubText} [Archived images: ${missingBlobRefs.join(', ')}]`;
+              }
+            }
+
+            const trailingBlocks = [...extraBlocks, ...preservedNonTextBlocks];
+            const encodedContent =
+              trailingBlocks.length > 0
+                ? [{ type: 'text', text: stubText }, ...trailingBlocks]
+                : stubText;
+
             blocks.push({
               type: 'tool_result',
               tool_use_id: p.callId,
-              content: p.content,
+              content: encodedContent,
               ...(p.isError ? { is_error: true } : {}),
               ...(origCacheControl !== undefined ? { cache_control: origCacheControl } : {}),
             });
@@ -212,11 +281,18 @@ export function encodeAnthropicMessages(
               source: { type: 'base64', media_type: p.mimeType, data: p.dataBase64 },
               ...(cc !== undefined ? { cache_control: cc } : {}),
             });
-          } else {
+          } else if (p.blobRef) {
             const cc = p.rawVendor?.cache_control;
             blocks.push({
               type: 'text',
-              text: `[ContextLoom archived image: ${p.blobRef ?? p.uri ?? p.mimeType}]`,
+              text: `[ContextLoom archived image: ${p.blobRef}]`,
+              ...(cc !== undefined ? { cache_control: cc } : {}),
+            });
+          } else if (p.uri) {
+            const cc = p.rawVendor?.cache_control;
+            blocks.push({
+              type: 'image',
+              source: { type: 'url', url: p.uri },
               ...(cc !== undefined ? { cache_control: cc } : {}),
             });
           }

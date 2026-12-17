@@ -56,6 +56,7 @@ export interface ObservationMeta {
 export interface LoomStore {
   readonly backend: 'sqlite' | 'memory';
   readonly dataDir: string;
+  runInTransaction<T>(fn: () => T): T;
   ensureSession(sessionId: string, meta?: { agent?: string; model?: string; workspace?: string }): void;
   getLatestSessionId(): string | undefined;
   saveObservation(obs: ArchivedObservation): void;
@@ -64,7 +65,8 @@ export interface LoomStore {
   listObservationMetas(sessionId: string): ObservationMeta[];
   saveBlock(block: FoldedBlock): void;
   getBlock(sessionId: string, blockId: string): FoldedBlock | undefined;
-  listBlocks(sessionId: string): FoldedBlock[];
+  listBlocks(sessionId: string, options?: { includeInactive?: boolean }): FoldedBlock[];
+  deactivateBlocks(sessionId: string): number;
   deleteBlock(sessionId: string, blockId: string): boolean;
   upsertLedger(entry: LedgerEntry): void;
   listLedger(sessionId: string, filter?: { status?: LedgerStatus; kind?: LedgerKind }): LedgerEntry[];
@@ -106,6 +108,8 @@ class SqliteLoomStore implements LoomStore {
   readonly dataDir: string;
   private db: SqliteDatabase;
   private ftsAvailable = true;
+  private txDepth = 0;
+  private savepointSeq = 0;
 
   constructor(dataDir: string, DatabaseSyncCtor: new (p: string) => SqliteDatabase) {
     this.dataDir = dataDir;
@@ -158,6 +162,8 @@ class SqliteLoomStore implements LoomStore {
         spill_file_path TEXT,
         tier INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        span_hash TEXT,
         PRIMARY KEY (session_id, block_id)
       );
       CREATE INDEX IF NOT EXISTS idx_blocks_session_range ON blocks(session_id, start_seq, end_seq);
@@ -189,6 +195,19 @@ class SqliteLoomStore implements LoomStore {
       CREATE INDEX IF NOT EXISTS idx_cache_session ON cache_events(session_id, id);
     `);
 
+    // Idempotent migrations for existing databases created before `active` / `span_hash` columns existed
+    const blockCols = this.db.prepare(`PRAGMA table_info(blocks)`).all();
+    const blockColNames = new Set(blockCols.map((c) => String(c.name)));
+    if (!blockColNames.has('active')) {
+      this.db.exec(`ALTER TABLE blocks ADD COLUMN active INTEGER NOT NULL DEFAULT 1`);
+    }
+    if (!blockColNames.has('span_hash')) {
+      this.db.exec(`ALTER TABLE blocks ADD COLUMN span_hash TEXT`);
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_blocks_session_active ON blocks(session_id, active, start_seq)`,
+    );
+
     try {
       this.db.exec(`
         CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(
@@ -201,6 +220,46 @@ class SqliteLoomStore implements LoomStore {
       `);
     } catch {
       this.ftsAvailable = false;
+    }
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    if (this.txDepth === 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+      this.txDepth = 1;
+      try {
+        const res = fn();
+        this.db.exec('COMMIT');
+        return res;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore if transaction already rolled back
+        }
+        throw err;
+      } finally {
+        this.txDepth = 0;
+      }
+    }
+
+    const sp = `loom_sp_${++this.savepointSeq}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    this.txDepth++;
+    try {
+      const res = fn();
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return res;
+    } catch (err) {
+      try {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+        // ignore rollback cleanup failure
+      }
+      throw err;
+    } finally {
+      this.txDepth--;
     }
   }
 
@@ -302,11 +361,12 @@ class SqliteLoomStore implements LoomStore {
 
   saveBlock(block: FoldedBlock): void {
     this.ensureSession(block.sessionId);
+    const activeInt = block.active === false ? 0 : 1;
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO blocks
-         (block_id, session_id, start_seq, end_seq, topic, summary_markdown, original_messages_json, original_tokens, summary_tokens, spill_file_path, tier, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO blocks
+         (block_id, session_id, start_seq, end_seq, topic, summary_markdown, original_messages_json, original_tokens, summary_tokens, spill_file_path, tier, created_at, active, span_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         block.blockId,
@@ -321,6 +381,8 @@ class SqliteLoomStore implements LoomStore {
         block.spillFilePath ?? null,
         block.tier,
         block.createdAt,
+        activeInt,
+        block.spanHash ?? null,
       );
     this.upsertFts(
       block.sessionId,
@@ -339,11 +401,19 @@ class SqliteLoomStore implements LoomStore {
     return mapBlockRow(row);
   }
 
-  listBlocks(sessionId: string): FoldedBlock[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM blocks WHERE session_id = ? ORDER BY start_seq ASC`)
-      .all(sessionId);
+  listBlocks(sessionId: string, options?: { includeInactive?: boolean }): FoldedBlock[] {
+    const sql = options?.includeInactive
+      ? `SELECT * FROM blocks WHERE session_id = ? ORDER BY start_seq ASC`
+      : `SELECT * FROM blocks WHERE session_id = ? AND active = 1 ORDER BY start_seq ASC`;
+    const rows = this.db.prepare(sql).all(sessionId);
     return rows.map(mapBlockRow);
+  }
+
+  deactivateBlocks(sessionId: string): number {
+    const res = this.db
+      .prepare(`UPDATE blocks SET active = 0 WHERE session_id = ? AND active = 1`)
+      .run(sessionId);
+    return Number(res.changes ?? 0);
   }
 
   deleteBlock(sessionId: string, blockId: string): boolean {
@@ -545,6 +615,10 @@ class MemoryLoomStore implements LoomStore {
     this.dataDir = dataDir;
   }
 
+  runInTransaction<T>(fn: () => T): T {
+    return fn();
+  }
+
   ensureSession(sessionId: string): void {
     this.sessions.set(sessionId, Date.now());
   }
@@ -590,15 +664,30 @@ class MemoryLoomStore implements LoomStore {
       m = new Map();
       this.blocks.set(block.sessionId, m);
     }
-    m.set(block.blockId, block);
+    m.set(block.blockId, { ...block, active: block.active === false ? false : true });
   }
 
   getBlock(sessionId: string, blockId: string): FoldedBlock | undefined {
     return this.blocks.get(sessionId)?.get(blockId);
   }
 
-  listBlocks(sessionId: string): FoldedBlock[] {
-    return [...(this.blocks.get(sessionId)?.values() ?? [])].sort((a, b) => a.startSeq - b.startSeq);
+  listBlocks(sessionId: string, options?: { includeInactive?: boolean }): FoldedBlock[] {
+    const all = [...(this.blocks.get(sessionId)?.values() ?? [])];
+    const filtered = options?.includeInactive ? all : all.filter((b) => b.active !== false);
+    return filtered.sort((a, b) => a.startSeq - b.startSeq);
+  }
+
+  deactivateBlocks(sessionId: string): number {
+    const m = this.blocks.get(sessionId);
+    if (!m) return 0;
+    let count = 0;
+    for (const [id, blk] of m.entries()) {
+      if (blk.active !== false) {
+        m.set(id, { ...blk, active: false });
+        count++;
+      }
+    }
+    return count;
   }
 
   deleteBlock(sessionId: string, blockId: string): boolean {
@@ -646,7 +735,7 @@ class MemoryLoomStore implements LoomStore {
     if (!q) return [];
     const hits: SearchHit[] = [];
 
-    for (const b of this.listBlocks(sessionId)) {
+    for (const b of this.listBlocks(sessionId, { includeInactive: true })) {
       if (
         b.topic.toLowerCase().includes(q) ||
         b.summaryMarkdown.toLowerCase().includes(q) ||
@@ -739,6 +828,8 @@ function mapBlockRow(r: Record<string, unknown>): FoldedBlock {
     spillFilePath: r.spill_file_path ? String(r.spill_file_path) : undefined,
     tier: Number(r.tier),
     createdAt: Number(r.created_at),
+    active: r.active === undefined || r.active === null ? true : Number(r.active) !== 0,
+    spanHash: r.span_hash ? String(r.span_hash) : undefined,
   };
 }
 

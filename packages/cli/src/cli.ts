@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createLoomStore, resolveDefaultDataDir } from '@context-loom/core';
-import { loadProxyConfig, startLoomProxy } from '@context-loom/proxy';
+import { createLoomStore } from '@context-loom/core';
+import { loadProxyConfig, startLoomProxy, type ProxyGatewayConfig } from '@context-loom/proxy';
 import { runMcpStdioServer } from './mcp.js';
 import { formatReplayReport, replaySessionFile } from './replay.js';
 
@@ -12,8 +12,8 @@ function printHelp(): void {
   console.log(`context-loom — Multi-agent context management engine (Pi, AGY, Claude Code, Codex, OpenCode)
 
 Usage:
-  context-loom serve [--port 18890] [--upstream <url>] [--inject-tools]
-  context-loom mcp [--session <id>]
+  context-loom serve [--host 127.0.0.1] [--port 18890] [--upstream <url>] [--proxy <url>] [--data-dir <path>] [--inject-tools | --no-inject-tools]
+  context-loom mcp [--session <id>] [--data-dir <path>]
   context-loom doctor
   context-loom env <pi|agy|claude|codex|opencode> [--port 18890]
   context-loom install pi [--apply]
@@ -22,13 +22,116 @@ Usage:
 `);
 }
 
+function getFlag(args: string[], flag: string): { present: boolean; value?: string } {
+  const prefix = `${flag}=`;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === flag) {
+      return { present: true, value: i + 1 < args.length ? args[i + 1] : undefined };
+    }
+    if (token.startsWith(prefix)) {
+      return { present: true, value: token.slice(prefix.length) };
+    }
+  }
+  return { present: false };
+}
+
 function getArg(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  return idx !== -1 && idx + 1 < args.length ? args[idx + 1] : undefined;
+  const res = getFlag(args, flag);
+  return res.present ? res.value : undefined;
+}
+
+export function validateHttpUrl(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid ${label} URL: value cannot be empty (expected http:// or https:// URL).`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      `Invalid ${label} URL "${raw}": expected a full http:// or https:// URL (for example http://127.0.0.1:9000).`,
+    );
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(
+      `Invalid ${label} URL "${raw}": unsupported protocol "${parsed.protocol}" (expected http:// or https://).`,
+    );
+  }
+  if (!parsed.hostname) {
+    throw new Error(`Invalid ${label} URL "${raw}": missing hostname.`);
+  }
+  return trimmed;
+}
+
+/**
+ * Parse ONLY explicitly supplied CLI flags for `context-loom serve`.
+ * Omitted flags are left absent so `startLoomProxy` preserves values from `~/.context-loom/config.json`.
+ */
+export function parseServeOptions(args: string[]): Partial<ProxyGatewayConfig> {
+  const overrides: Partial<ProxyGatewayConfig> = {};
+
+  const hostFlag = getFlag(args, '--host');
+  if (hostFlag.present) {
+    const host = hostFlag.value?.trim();
+    if (!host || host.startsWith('--')) {
+      throw new Error('Missing value for --host.');
+    }
+    overrides.host = host;
+  }
+
+  const portFlag = getFlag(args, '--port');
+  if (portFlag.present) {
+    const rawPort = portFlag.value?.trim() ?? '';
+    if (!rawPort || !/^\d+$/.test(rawPort)) {
+      throw new Error(`Invalid --port value "${portFlag.value ?? ''}": expected an integer between 0 and 65535.`);
+    }
+    const port = Number(rawPort);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new Error(`Invalid --port value "${rawPort}": expected an integer between 0 and 65535.`);
+    }
+    overrides.port = port;
+  }
+
+  const dataDirFlag = getFlag(args, '--data-dir');
+  if (dataDirFlag.present) {
+    const dataDir = dataDirFlag.value?.trim();
+    if (!dataDir || dataDir.startsWith('--')) {
+      throw new Error('Missing value for --data-dir.');
+    }
+    overrides.dataDir = dataDir;
+  }
+
+  const upstreamFlag = getFlag(args, '--upstream');
+  if (upstreamFlag.present) {
+    if (upstreamFlag.value === undefined) {
+      throw new Error('Missing value for --upstream.');
+    }
+    overrides.defaultUpstream = validateHttpUrl(upstreamFlag.value, '--upstream');
+  }
+
+  const proxyFlag = getFlag(args, '--proxy');
+  const upstreamProxyFlag = getFlag(args, '--upstream-proxy');
+  const activeProxyFlag = proxyFlag.present ? { flag: '--proxy', ...proxyFlag } : upstreamProxyFlag.present ? { flag: '--upstream-proxy', ...upstreamProxyFlag } : null;
+  if (activeProxyFlag) {
+    if (activeProxyFlag.value === undefined) {
+      throw new Error(`Missing value for ${activeProxyFlag.flag}.`);
+    }
+    overrides.upstreamProxy = validateHttpUrl(activeProxyFlag.value, activeProxyFlag.flag);
+  }
+
+  if (args.includes('--no-inject-tools')) {
+    overrides.injectTools = false;
+  } else if (args.includes('--inject-tools')) {
+    overrides.injectTools = true;
+  }
+
+  return overrides;
 }
 
 async function cmdDoctor(): Promise<void> {
-  const dataDir = resolveDefaultDataDir();
+  const dataDir = loadProxyConfig().dataDir;
   const store = await createLoomStore(dataDir);
   const piDir = path.join(os.homedir(), '.pi', 'agent', 'extensions');
   const agyDir = path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -127,7 +230,8 @@ export function installClaudeSettings(options: InstallClaudeOptions): {
   written: boolean;
 } {
   const settingsPath = options.settingsPath || path.join(os.homedir(), '.claude', 'settings.json');
-  const cleanUpstream = options.upstream.replace(/\/+$/, '');
+  const validatedUpstream = validateHttpUrl(options.upstream, '--upstream');
+  const cleanUpstream = validatedUpstream.replace(/\/+$/, '');
   const baseUrl = `http://127.0.0.1:${options.port}/loom/${cleanUpstream}`;
 
   let existing: Record<string, unknown> = {};
@@ -193,8 +297,7 @@ function cmdInstallClaude(args: string[]): void {
   }
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+export async function runCli(args: string[]): Promise<void> {
   const cmd = args[0];
 
   if (!cmd || cmd === '-h' || cmd === '--help') {
@@ -203,7 +306,10 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'mcp') {
-    await runMcpStdioServer({ defaultSessionId: getArg(args, '--session') });
+    await runMcpStdioServer({
+      defaultSessionId: getArg(args, '--session'),
+      dataDir: getArg(args, '--data-dir'),
+    });
     return;
   }
 
@@ -246,10 +352,25 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'serve') {
-    const port = Number(getArg(args, '--port') || loadProxyConfig().port);
-    const defaultUpstream = getArg(args, '--upstream');
-    const injectTools = args.includes('--inject-tools');
-    const handle = await startLoomProxy({ port, defaultUpstream, injectTools });
+    let overrides: Partial<ProxyGatewayConfig>;
+    try {
+      overrides = parseServeOptions(args.slice(1));
+      const baseCfg = loadProxyConfig();
+      const effectiveUpstream = overrides.defaultUpstream ?? baseCfg.defaultUpstream;
+      if (effectiveUpstream && effectiveUpstream.trim()) {
+        validateHttpUrl(effectiveUpstream, 'defaultUpstream');
+      }
+      const effectiveProxy = overrides.upstreamProxy ?? baseCfg.upstreamProxy;
+      if (effectiveProxy && effectiveProxy.trim()) {
+        validateHttpUrl(effectiveProxy, 'upstreamProxy');
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+      return;
+    }
+
+    const handle = await startLoomProxy(overrides);
     console.log(`Context Loom gateway listening on ${handle.url} (store=${handle.engine.store.backend})`);
     console.log(`Health: ${handle.url}/__loom/health | Stats: ${handle.url}/__loom/stats`);
     process.on('SIGINT', async () => {
@@ -266,6 +387,10 @@ async function main(): Promise<void> {
   console.error(`Unknown command: ${cmd}`);
   printHelp();
   process.exitCode = 1;
+}
+
+async function main(): Promise<void> {
+  await runCli(process.argv.slice(2));
 }
 
 function isExecutedDirectly(): boolean {

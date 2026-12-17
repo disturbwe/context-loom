@@ -1,9 +1,16 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
+  computeSpanHash,
   ContextLoomEngine,
   createLoomStore,
+  estimateConversationTokens,
   estimateTextTokens,
   executeLoomTool,
   getLoomToolSchemas,
+  resolveDefaultDataDir,
   type CanonicalMessage,
   type ContextLoomConfig,
   type LoomStore,
@@ -11,8 +18,34 @@ import {
 import {
   decodePiMessages,
   encodePiMessages,
+  isPiSpecialRole,
   type PiAgentMessageLike,
 } from '@context-loom/codecs';
+
+/**
+ * Resolve the shared Context Loom data directory for Pi:
+ * explicit option > config.json `dataDir` (under CONTEXT_LOOM_DIR or ~/.context-loom) > default dir.
+ * Keeps Pi, proxy, and MCP pointed at the exact same SQLite database.
+ */
+export function resolvePiDataDir(explicitDataDir?: string): string {
+  if (explicitDataDir && explicitDataDir.trim()) {
+    return explicitDataDir.trim();
+  }
+  const baseDir = resolveDefaultDataDir();
+  const configPath = path.join(baseDir, 'config.json');
+  if (fs.existsSync(configPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { dataDir?: unknown };
+      if (typeof parsed?.dataDir === 'string' && parsed.dataDir.trim()) {
+        const raw = parsed.dataDir.trim();
+        return raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
+      }
+    } catch {
+      // Ignore malformed config.json and fall back to baseDir
+    }
+  }
+  return baseDir;
+}
 
 /**
  * Minimal structural typing for Pi 1.10.0+ ExtensionAPI so @context-loom/pi-extension
@@ -83,7 +116,8 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
     engine: ContextLoomEngine;
     getLastCanonical: (sessionId: string) => CanonicalMessage[];
   }> {
-    const store = options.store ?? (await createLoomStore(options.dataDir));
+    const resolvedDataDir = resolvePiDataDir(options.dataDir);
+    const store = options.store ?? (await createLoomStore(resolvedDataDir));
     const engine = new ContextLoomEngine(store, options.config);
 
     const latestCanonicalBySession = new Map<string, CanonicalMessage[]>();
@@ -147,20 +181,29 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
 
       // Tail-only advisory when crossing hard watermark (zero prefix cache invalidation!).
       // In Pi tool loops, the tail message is usually `role: 'tool'` (`toolResult`), so support
-      // attaching to both user turns AND toolResult turns, and only burn cooldown when delivered.
+      // attaching to genuine `user` turns AND `toolResult` turns, while NEVER mutating Pi special
+      // host messages (`bashExecution`, `compactionSummary`, `branchSummary`, `custom`).
       if (mat.advisory) {
         const lastAdvCount = lastAdvisoryTurnBySession.get(sid) ?? -999;
         if (canonical.length - lastAdvCount >= 6) {
           const tailIdx = outMessages.length - 1;
           const tail = outMessages[tailIdx];
+          const tailOrig = tail?.rawVendor?.piMessage as PiAgentMessageLike | undefined;
           const noteText = `\n\n[ContextLoom Note: ${mat.advisory}]`;
           let delivered = false;
 
-          if (tail && tail.role === 'user') {
+          const isGenuineUserTail = Boolean(
+            tail &&
+              tail.role === 'user' &&
+              tail.kind !== 'folded_block' &&
+              (!tailOrig || !isPiSpecialRole(tailOrig.role)),
+          );
+
+          if (isGenuineUserTail && tail) {
             outMessages[tailIdx] = {
               ...tail,
               parts: [...tail.parts, { type: 'text', text: noteText }],
-              rawVendor: undefined, // force re-encode of tail message only
+              rawVendor: undefined, // force re-encode of genuine user tail message only
             };
             delivered = true;
           } else if (tail && tail.role === 'tool') {
@@ -196,12 +239,42 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
     // 3. Intercept Pi's built-in compaction cleanly (single-writer: eliminates dual-compaction conflict!)
     pi.on(
       'session_before_compact',
-      (event: { preparation?: { firstKeptEntryId?: string; tokensBefore?: number } }, ctx) => {
-        const firstKeptEntryId = event?.preparation?.firstKeptEntryId;
+      (
+        event: {
+          preparation?: {
+            firstKeptEntryId?: string;
+            tokensBefore?: number;
+            messagesToSummarize?: PiAgentMessageLike[];
+            turnPrefixMessages?: PiAgentMessageLike[];
+            previousSummary?: string;
+          };
+        },
+        ctx,
+      ) => {
+        const prep = event?.preparation;
+        const firstKeptEntryId = prep?.firstKeptEntryId;
         if (!firstKeptEntryId) return undefined;
 
+        // Never hijack compaction when backed by a non-persistent in-memory store:
+        // archived blocks/observations would vanish on restart despite checkpoint claims.
+        if (store.backend !== 'sqlite') {
+          return undefined;
+        }
+
         const sid = resolveSessionId(ctx);
-        const canonical = latestCanonicalBySession.get(sid) ?? [];
+        const prepToSummarize = Array.isArray(prep?.messagesToSummarize) ? prep.messagesToSummarize : [];
+        const prepTurnPrefix = Array.isArray(prep?.turnPrefixMessages) ? prep.turnPrefixMessages : [];
+        const prepRaw = [...prepToSummarize, ...prepTurnPrefix];
+        const snapshotCanonical = latestCanonicalBySession.get(sid) ?? [];
+
+        // If both Pi's preparation range AND our in-memory snapshot are empty (e.g. cold-reopened session
+        // compacting before any context turn), hand compaction back to Pi's native compactor instead of
+        // emitting a bogus `Messages archived: 0` checkpoint.
+        if (prepRaw.length === 0 && snapshotCanonical.length === 0) {
+          return undefined;
+        }
+
+        const canonical = prepRaw.length > 0 ? decodePiMessages(prepRaw) : snapshotCanonical;
 
         engine.materialize(sid, canonical, {
           agent: 'pi',
@@ -210,17 +283,67 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
           forceMask: true,
         });
 
-        const summary = engine.buildAnchoredCompactionSummary(sid, canonical);
+        const baseSummary = engine.buildAnchoredCompactionSummary(sid, canonical);
+        const prevSummary = typeof prep?.previousSummary === 'string' ? prep.previousSummary.trim() : '';
+
+        const turnHighlights: string[] = [];
+        for (const msg of canonical) {
+          if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+          if (msg.kind === 'host_summary' || msg.kind === 'folded_block') continue;
+          const text = msg.parts
+            .filter((p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text')
+            .map((p) => p.text.trim())
+            .filter(Boolean)
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (!text) continue;
+          const label = msg.role === 'user' ? 'User' : 'Assistant';
+          turnHighlights.push(`- [${label} seq ${msg.seq}]: ${text.slice(0, 180)}`);
+        }
+
+        const sections: string[] = [baseSummary];
+        if (prevSummary) {
+          sections.push(`## Prior Compaction Summary\n${prevSummary}`);
+        }
+        if (turnHighlights.length > 0) {
+          sections.push(`## Summarized Messages\n${turnHighlights.slice(-16).join('\n')}`);
+        }
+
+        // Archive the verbatim compacted span as an inactive block so un-folded messages remain
+        // permanently searchable via ctx_search and restorable via ctx_restore(id="blk_...").
+        const compactStartSeq = canonical[0]?.seq ?? 1;
+        const compactEndSeq = canonical[canonical.length - 1]?.seq ?? canonical.length;
+        const compactBlockId = `blk_compact_${compactStartSeq}_${compactEndSeq}_${randomBytes(3).toString('hex')}`;
+        const preArchiveSummary = sections.join('\n\n');
+        store.saveBlock({
+          blockId: compactBlockId,
+          sessionId: sid,
+          startSeq: compactStartSeq,
+          endSeq: compactEndSeq,
+          topic: 'Pi Compaction Archive',
+          summaryMarkdown: preArchiveSummary,
+          originalMessagesJson: JSON.stringify(canonical),
+          originalTokens: estimateConversationTokens(canonical),
+          summaryTokens: estimateTextTokens(preArchiveSummary),
+          tier: 1,
+          createdAt: Date.now(),
+          active: false,
+          spanHash: computeSpanHash(canonical),
+        });
+        sections.push(
+          `Verbatim compacted span archived as \`${compactBlockId}\` (restore via \`ctx_restore(id="${compactBlockId}")\`).`,
+        );
+
+        const summary = sections.join('\n\n');
         const tokensBefore =
-          event?.preparation?.tokensBefore ??
+          prep?.tokensBefore ??
           canonical.reduce((acc, m) => acc + (m.tokenEstimate ?? 0), 0);
 
         // Pi is about to rewrite the session prefix and renumber post-compaction messages from seq 1.
-        // Clear pre-compaction folded blocks (their summaries are already embedded in `summary`)
-        // so old seq ranges can never collide with post-compaction turns.
-        for (const blk of store.listBlocks(sid)) {
-          store.deleteBlock(sid, blk.blockId);
-        }
+        // Deactivate (NEVER delete!) pre-compaction blocks so old seq ranges never auto-substitute on
+        // the new timeline while every historical block stays permanently restorable & searchable.
+        store.deactivateBlocks(sid);
         lastAdvisoryTurnBySession.delete(sid);
 
         return {
@@ -229,24 +352,40 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
             firstKeptEntryId,
             tokensBefore,
             estimatedTokensAfter: estimateTextTokens(summary),
-            details: { managedBy: 'context-loom', backend: store.backend },
+            details: { managedBy: 'context-loom', backend: store.backend, compactBlockId },
           },
         };
       },
     );
 
     // 4. Track real provider usage for accurate prompt-cache hit rate reconciliation
-    pi.on('message_end', (event: { message?: { role?: string; usage?: Record<string, number> } }, ctx) => {
+    pi.on('message_end', (event: { message?: { role?: string; usage?: Record<string, unknown> } }, ctx) => {
       const msg = event?.message;
-      if (!msg || msg.role !== 'assistant' || !msg.usage) return;
+      if (!msg || msg.role !== 'assistant' || !msg.usage || typeof msg.usage !== 'object') return;
+      const usage = msg.usage;
+      const num = (key: string): number | undefined => {
+        const v = usage[key];
+        return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+      };
+      const rawInput = num('input') ?? num('input_tokens') ?? 0;
+      const cacheWrite = num('cacheWrite') ?? num('cache_creation_input_tokens') ?? 0;
+      const cacheRead = num('cacheRead') ?? num('cache_read_input_tokens') ?? 0;
+      const output = num('output') ?? num('output_tokens') ?? 0;
+
+      // Include cacheWrite in uncached billable input tokens (matching Anthropic & CacheTracker semantics)
+      const inputTokens = Math.max(0, rawInput + cacheWrite);
+      const cachedTokens = Math.max(0, cacheRead);
+      const outputTokens = Math.max(0, output);
+      if (inputTokens === 0 && cachedTokens === 0 && outputTokens === 0) return;
+
       const sid = resolveSessionId(ctx);
       const prefixHash = lastPrefixHashBySession.get(sid) ?? 'init';
       engine.cache.recordUsage(
         sid,
         {
-          inputTokens: Number(msg.usage.input ?? 0),
-          cachedTokens: Number(msg.usage.cacheRead ?? 0),
-          outputTokens: Number(msg.usage.output ?? 0),
+          inputTokens,
+          cachedTokens,
+          outputTokens,
         },
         prefixHash,
       );

@@ -89,7 +89,10 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
         properties: {
           id: { type: 'string', description: 'Observation ID (obs_...) or Block ID (blk_...).' },
           maxChars: { type: 'integer', description: 'Optional max characters to return inline (default 16000).' },
-          toFile: { type: 'string', description: 'Optional path to write full restored content to disk.' },
+          toFile: {
+            type: 'string',
+            description: 'Optional new file path to write full restored content to disk (refuses to overwrite existing files).',
+          },
         },
         required: ['id'],
       },
@@ -174,8 +177,11 @@ export function executeLoomTool(
 
     case 'ctx_restore': {
       const id = typeof args.id === 'string' ? args.id.trim() : '';
-      const maxChars = typeof args.maxChars === 'number' ? args.maxChars : 16_000;
-      const toFile = typeof args.toFile === 'string' ? args.toFile : undefined;
+      const maxChars =
+        typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) && args.maxChars > 0
+          ? args.maxChars
+          : 16_000;
+      const toFile = typeof args.toFile === 'string' && args.toFile.trim() ? args.toFile.trim() : undefined;
       return engine.restore(sessionId, id, { maxChars, toFile });
     }
 

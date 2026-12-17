@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { AnchoredLedger } from './ledger.js';
 import { snapRangeToAtomicBounds } from './sanitizer.js';
 import type { LoomStore } from './store.js';
@@ -10,14 +10,11 @@ import type {
   FoldRangeInput,
   FoldRangeOutcome,
   FoldedBlock,
+  ImagePart,
 } from './types.js';
 
-function nextBlockId(sessionId: string, startSeq: number, endSeq: number, existingCount: number): string {
-  const short = createHash('sha256')
-    .update(`${sessionId}:${startSeq}:${endSeq}:${existingCount}`)
-    .digest('hex')
-    .slice(0, 6);
-  return `blk_${existingCount + 1}_${short}`;
+function nextBlockId(startSeq: number, endSeq: number): string {
+  return `blk_${startSeq}_${endSeq}_${randomBytes(3).toString('hex')}`;
 }
 
 /**
@@ -86,69 +83,145 @@ export function parseFoldInput(input: string | FoldRangeInput[]): FoldRangeInput
  *    and a bounded summary + file pointer is committed instead of rejecting the fold.
  * 4. Atomic boundary snapping: ranges automatically expand to keep tool_call ↔ tool_result pairs intact.
  */
-function fingerprintMessage(msg: CanonicalMessage): string {
-  const partsSig = msg.parts
-    .map((p) => {
+function updateLenStr(h: ReturnType<typeof createHash>, value: string): void {
+  h.update(`${value.length}:`);
+  h.update(value);
+  h.update('\0');
+}
+
+function updateImageDigest(h: ReturnType<typeof createHash>, img: ImagePart): void {
+  h.update('img:');
+  updateLenStr(h, img.mimeType || '');
+  updateLenStr(h, img.uri || '');
+  updateLenStr(h, img.blobRef || '');
+  if (img.dataBase64) {
+    const dataHash = createHash('sha256').update(img.dataBase64).digest('hex');
+    updateLenStr(h, `b64:${dataHash}`);
+  } else {
+    updateLenStr(h, 'b64:');
+  }
+}
+
+function stableCanonicalJson(val: unknown): string {
+  if (val === null || val === undefined) return String(val);
+  if (typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return `[${val.map((v) => stableCanonicalJson(v)).join(',')}]`;
+  }
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableCanonicalJson(obj[k])}`).join(',')}}`;
+}
+
+/**
+ * Deterministic full-span SHA-256 fingerprint covering every message and every part in `slice`.
+ * Detects mid-span edits, tail text mutations, argsJson edits, isError flips, image byte changes,
+ * and rawVendor native attachments/documents (e.g. Anthropic document blocks, Gemini fileData).
+ */
+export function computeSpanHash(slice: readonly CanonicalMessage[]): string {
+  const h = createHash('sha256');
+  h.update(`msgs:${slice.length}\0`);
+  for (const msg of slice) {
+    h.update('msg:');
+    updateLenStr(h, msg.role);
+    if (msg.rawVendor) {
+      updateLenStr(h, `mrv:${stableCanonicalJson(msg.rawVendor)}`);
+    } else {
+      updateLenStr(h, 'mrv:');
+    }
+    h.update(`parts:${msg.parts.length}\0`);
+    for (const p of msg.parts) {
+      updateLenStr(h, p.type);
       switch (p.type) {
         case 'text':
-          return `t:${p.text.slice(0, 120)}`;
-        case 'tool_call':
-          return `tc:${p.callId}:${p.name}`;
-        case 'tool_result':
-          return `tr:${p.callId}:${p.name}:${p.content.slice(0, 80)}`;
+          updateLenStr(h, p.text);
+          if (p.rawVendor) {
+            updateLenStr(h, `rv:${stableCanonicalJson(p.rawVendor)}`);
+          }
+          break;
         case 'reasoning':
-          return `r:${p.text.slice(0, 60)}`;
+          updateLenStr(h, p.text);
+          updateLenStr(h, p.signature ?? '');
+          if (p.rawVendor) {
+            updateLenStr(h, `rv:${stableCanonicalJson(p.rawVendor)}`);
+          }
+          break;
+        case 'tool_call':
+          updateLenStr(h, p.callId);
+          updateLenStr(h, p.name);
+          updateLenStr(h, p.argsJson);
+          if (p.rawVendor) {
+            updateLenStr(h, `rv:${stableCanonicalJson(p.rawVendor)}`);
+          }
+          break;
+        case 'tool_result': {
+          updateLenStr(h, p.callId);
+          updateLenStr(h, p.name);
+          updateLenStr(h, p.content);
+          h.update(`err:${p.isError ? '1' : '0'}\0`);
+          const imgs = p.images ?? [];
+          h.update(`imgs:${imgs.length}\0`);
+          for (const img of imgs) {
+            updateImageDigest(h, img);
+          }
+          if (p.rawVendor) {
+            updateLenStr(h, `rv:${stableCanonicalJson(p.rawVendor)}`);
+          }
+          break;
+        }
         case 'image':
-          return `img:${p.mimeType}:${p.blobRef ?? p.uri ?? ''}`;
+          updateImageDigest(h, p);
+          if (p.rawVendor) {
+            updateLenStr(h, `rv:${stableCanonicalJson(p.rawVendor)}`);
+          }
+          break;
       }
-    })
-    .join('|');
-  return `${msg.role}#${partsSig}`;
+    }
+  }
+  return h.digest('hex');
 }
 
-interface BlockAnchorSignature {
+interface BlockSpanSignature {
   length: number;
-  first: string;
-  middle: string;
-  last: string;
+  spanHash: string;
 }
 
-const blockAnchorCache = new Map<string, BlockAnchorSignature | null>();
+const blockSpanCache = new Map<string, BlockSpanSignature | null>();
 
-function getBlockAnchorSignature(block: FoldedBlock): BlockAnchorSignature | null {
+function getBlockSpanSignature(block: FoldedBlock): BlockSpanSignature | null {
   const cacheKey = `${block.sessionId}:${block.blockId}:${block.createdAt}`;
-  if (blockAnchorCache.has(cacheKey)) {
-    return blockAnchorCache.get(cacheKey)!;
+  if (blockSpanCache.has(cacheKey)) {
+    return blockSpanCache.get(cacheKey)!;
   }
   try {
     const parsed = JSON.parse(block.originalMessagesJson) as CanonicalMessage[];
     if (!Array.isArray(parsed) || parsed.length === 0) {
-      blockAnchorCache.set(cacheKey, null);
+      blockSpanCache.set(cacheKey, null);
       return null;
     }
-    const sig: BlockAnchorSignature = {
+    const sig: BlockSpanSignature = {
       length: parsed.length,
-      first: fingerprintMessage(parsed[0]!),
-      middle: fingerprintMessage(parsed[Math.floor(parsed.length / 2)]!),
-      last: fingerprintMessage(parsed[parsed.length - 1]!),
+      spanHash: block.spanHash || computeSpanHash(parsed),
     };
-    blockAnchorCache.set(cacheKey, sig);
+    blockSpanCache.set(cacheKey, sig);
     return sig;
   } catch {
-    blockAnchorCache.set(cacheKey, null);
+    blockSpanCache.set(cacheKey, null);
     return null;
   }
 }
 
 /**
- * Verifies that a persisted FoldedBlock still corresponds to the EXACT messages at
- * `startSeq..endSeq` in the current timeline. Prevents pre-compaction or pre-branch
- * blocks from ever swallowing unrelated new messages after host compaction resets seq!
+ * Verifies that a persisted FoldedBlock is active and still corresponds to the EXACT messages at
+ * `startSeq..endSeq` in the current timeline. Prevents pre-compaction, deactivated, or mid-span-edited
+ * blocks from ever swallowing unrelated messages.
  */
 export function doesBlockMatchTimeline(
   messages: readonly CanonicalMessage[],
   block: FoldedBlock,
 ): boolean {
+  if (block.active === false) return false;
+
   const slice = messages.filter((m) => m.seq >= block.startSeq && m.seq <= block.endSeq);
   if (slice.length === 0) return false;
 
@@ -160,16 +233,11 @@ export function doesBlockMatchTimeline(
     return false;
   }
 
-  const sig = getBlockAnchorSignature(block);
+  const sig = getBlockSpanSignature(block);
   if (!sig) return false;
   if (slice.length !== sig.length) return false;
 
-  const midIdx = Math.floor(slice.length / 2);
-  return (
-    fingerprintMessage(slice[0]!) === sig.first &&
-    fingerprintMessage(slice[midIdx]!) === sig.middle &&
-    fingerprintMessage(slice[slice.length - 1]!) === sig.last
-  );
+  return computeSpanHash(slice) === sig.spanHash;
 }
 
 export function commitFoldBatch(
@@ -184,10 +252,12 @@ export function commitFoldBatch(
   const skipped: FoldRangeOutcome[] = [];
   let totalTokensSaved = 0;
 
-  // Only treat blocks still matching the current timeline as overlapping (ignore stale pre-compaction blocks)
-  const allStoredBlocks = store.listBlocks(sessionId);
-  const existingBlocks = allStoredBlocks.filter((b) => doesBlockMatchTimeline(messages, b));
-  let blockCounter = allStoredBlocks.length;
+  let minSeq = Infinity;
+  let maxSeq = -Infinity;
+  for (const m of messages) {
+    if (m.seq < minSeq) minSeq = m.seq;
+    if (m.seq > maxSeq) maxSeq = m.seq;
+  }
 
   for (const range of ranges) {
     if (!Number.isInteger(range.startSeq) || !Number.isInteger(range.endSeq) || range.startSeq > range.endSeq) {
@@ -207,6 +277,19 @@ export function commitFoldBatch(
         startSeq: range.startSeq,
         endSeq: range.endSeq,
         reason: 'Empty summary.',
+      });
+      continue;
+    }
+
+    if (messages.length === 0 || range.startSeq < minSeq || range.endSeq > maxSeq) {
+      skipped.push({
+        status: 'skipped',
+        startSeq: range.startSeq,
+        endSeq: range.endSeq,
+        reason:
+          messages.length === 0
+            ? 'No messages available to fold.'
+            : `Range seq ${range.startSeq}-${range.endSeq} is out of bounds (available seq ${minSeq}-${maxSeq}).`,
       });
       continue;
     }
@@ -234,85 +317,108 @@ export function commitFoldBatch(
       continue;
     }
 
-    // Check overlap with already committed blocks
-    const overlapping = existingBlocks.find(
-      (b) => b.endSeq >= snapped.startSeq && b.startSeq <= snapped.endSeq,
-    );
-    if (overlapping) {
-      skipped.push({
-        status: 'skipped',
+    const spanHash = computeSpanHash(slice);
+    const originalTokens = estimateConversationTokens(slice);
+    const originalMessagesJson = JSON.stringify(slice);
+
+    const outcome: FoldRangeOutcome = store.runInTransaction(() => {
+      // Only treat active blocks still matching the current timeline as overlapping
+      const activeBlocks = store
+        .listBlocks(sessionId)
+        .filter((b) => doesBlockMatchTimeline(messages, b));
+
+      const overlapping = activeBlocks.find(
+        (b) => b.endSeq >= snapped.startSeq && b.startSeq <= snapped.endSeq,
+      );
+      if (overlapping) {
+        return {
+          status: 'skipped',
+          startSeq: snapped.startSeq,
+          endSeq: snapped.endSeq,
+          reason: `Overlaps existing block ${overlapping.blockId} (seq ${overlapping.startSeq}-${overlapping.endSeq}).`,
+        };
+      }
+
+      // Build structured anchored summary (Factory.ai schema) and spill excess to cold file if oversized
+      const sections: string[] = [rawSummary];
+      if (range.filesChanged?.length) {
+        sections.push(`Files: ${range.filesChanged.join(', ')}`);
+      }
+      if (range.decisions?.length) {
+        sections.push(`Decisions:\n${range.decisions.map((d) => `- ${d}`).join('\n')}`);
+      }
+      if (range.openObjectives?.length) {
+        sections.push(`Open Objectives:\n${range.openObjectives.map((o) => `- ${o}`).join('\n')}`);
+      }
+
+      let summaryMarkdown = sections.join('\n');
+      let spillFilePath: string | undefined;
+
+      if (summaryMarkdown.length > config.maxSummaryChars) {
+        spillFilePath = store.writeBlob(summaryMarkdown, 'md');
+        const headBudget = Math.max(400, config.maxSummaryChars - 220);
+        summaryMarkdown = `${summaryMarkdown.slice(0, headBudget).trim()}\n\n[Full summary spilled to ${spillFilePath}; use ctx_restore to read verbatim.]`;
+      }
+
+      const summaryTokens = estimateTextTokens(summaryMarkdown) + 24;
+      let blockId = nextBlockId(snapped.startSeq, snapped.endSeq);
+      while (store.getBlock(sessionId, blockId)) {
+        blockId = nextBlockId(snapped.startSeq, snapped.endSeq);
+      }
+
+      const block: FoldedBlock = {
+        blockId,
+        sessionId,
         startSeq: snapped.startSeq,
         endSeq: snapped.endSeq,
-        reason: `Overlaps existing block ${overlapping.blockId} (seq ${overlapping.startSeq}-${overlapping.endSeq}).`,
-      });
-      continue;
-    }
+        topic: range.topic || `Turns seq ${snapped.startSeq}-${snapped.endSeq}`,
+        summaryMarkdown,
+        originalMessagesJson,
+        originalTokens,
+        summaryTokens,
+        spillFilePath,
+        tier: 1,
+        createdAt: Date.now(),
+        active: true,
+        spanHash,
+      };
 
-    // Build structured anchored summary (Factory.ai schema) and spill excess to cold file if oversized
-    const sections: string[] = [rawSummary];
-    if (range.filesChanged?.length) {
-      sections.push(`Files: ${range.filesChanged.join(', ')}`);
-      for (const f of range.filesChanged) {
-        ledger.upsert(sessionId, 'artifact', f, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
+      store.saveBlock(block);
+
+      // Update ledger atomically inside the same transaction
+      if (range.filesChanged?.length) {
+        for (const f of range.filesChanged) {
+          ledger.upsert(sessionId, 'artifact', f, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
+        }
       }
-    }
-    if (range.decisions?.length) {
-      sections.push(`Decisions:\n${range.decisions.map((d) => `- ${d}`).join('\n')}`);
-      for (const d of range.decisions) {
-        ledger.upsert(sessionId, 'decision', d, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
+      if (range.decisions?.length) {
+        for (const d of range.decisions) {
+          ledger.upsert(sessionId, 'decision', d, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
+        }
       }
-    }
-    if (range.openObjectives?.length) {
-      sections.push(`Open Objectives:\n${range.openObjectives.map((o) => `- ${o}`).join('\n')}`);
-      for (const o of range.openObjectives) {
-        ledger.upsert(sessionId, 'objective', o, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
+      if (range.openObjectives?.length) {
+        for (const o of range.openObjectives) {
+          ledger.upsert(sessionId, 'objective', o, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
+        }
       }
-    }
 
-    let summaryMarkdown = sections.join('\n');
-    let spillFilePath: string | undefined;
-
-    if (summaryMarkdown.length > config.maxSummaryChars) {
-      spillFilePath = store.writeBlob(summaryMarkdown, 'md');
-      const headBudget = Math.max(400, config.maxSummaryChars - 220);
-      summaryMarkdown = `${summaryMarkdown.slice(0, headBudget).trim()}\n\n[Full summary spilled to ${spillFilePath}; use ctx_restore to read verbatim.]`;
-    }
-
-    const originalTokens = estimateConversationTokens(slice);
-    const summaryTokens = estimateTextTokens(summaryMarkdown) + 24;
-    let blockId = nextBlockId(sessionId, snapped.startSeq, snapped.endSeq, blockCounter++);
-    while (store.getBlock(sessionId, blockId)) {
-      blockId = nextBlockId(sessionId, snapped.startSeq, snapped.endSeq, blockCounter++);
-    }
-
-    const block: FoldedBlock = {
-      blockId,
-      sessionId,
-      startSeq: snapped.startSeq,
-      endSeq: snapped.endSeq,
-      topic: range.topic || `Turns seq ${snapped.startSeq}-${snapped.endSeq}`,
-      summaryMarkdown,
-      originalMessagesJson: JSON.stringify(slice),
-      originalTokens,
-      summaryTokens,
-      spillFilePath,
-      tier: 1,
-      createdAt: Date.now(),
-    };
-
-    store.saveBlock(block);
-    existingBlocks.push(block);
-
-    const saved = Math.max(0, originalTokens - summaryTokens);
-    totalTokensSaved += saved;
-    committed.push({
-      status: 'committed',
-      blockId,
-      startSeq: snapped.startSeq,
-      endSeq: snapped.endSeq,
-      tokensSaved: saved,
-      spillFilePath,
+      const saved = Math.max(0, originalTokens - summaryTokens);
+      return {
+        status: 'committed',
+        blockId,
+        startSeq: snapped.startSeq,
+        endSeq: snapped.endSeq,
+        tokensSaved: saved,
+        spillFilePath,
+      };
     });
+
+    if (outcome.status === 'committed') {
+      totalTokensSaved += outcome.tokensSaved ?? 0;
+      committed.push(outcome);
+    } else {
+      skipped.push(outcome);
+    }
   }
 
   return { committed, skipped, totalTokensSaved };

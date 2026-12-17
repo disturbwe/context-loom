@@ -1,19 +1,28 @@
 import type http from 'node:http';
+import { StringDecoder } from 'node:string_decoder';
 import {
   ContextLoomEngine,
   executeLoomTool,
   getLoomToolSchemas,
   type CanonicalMessage,
+  type ContextLoomConfig,
 } from '@context-loom/core';
 import {
   appendAnthropicSystemGuidance,
-  decodeAnthropicMessages,
   encodeAnthropicMessages,
   extractUsageAnthropic,
   injectToolsAnthropic,
   type AnthropicPayload,
 } from '@context-loom/codecs';
-import { resolveLoomToolName } from './gemini_sse_loop.js';
+import {
+  createSafeResponseWriter,
+  extractAnthropicHostToolNames,
+  filterResponseHeaders,
+  lruSet,
+  pipeStreamSafely,
+  resolveLoomToolName,
+  type SafeResponseWriter,
+} from './stream_utils.js';
 
 const MAX_TOOL_LOOPS = 4;
 const INTRO_TEXT_BUFFER_LIMIT = 280;
@@ -92,6 +101,7 @@ interface BlockAccumulator {
   thinkingBuf: string;
   signatureBuf: string;
   partialJsonBuf: string;
+  stopped: boolean;
 }
 
 function createAccumulator(index: number, cb: Record<string, unknown>): BlockAccumulator {
@@ -103,6 +113,7 @@ function createAccumulator(index: number, cb: Record<string, unknown>): BlockAcc
     thinkingBuf: typeof cb.thinking === 'string' ? cb.thinking : '',
     signatureBuf: typeof cb.signature === 'string' ? cb.signature : '',
     partialJsonBuf: '',
+    stopped: false,
   };
 }
 
@@ -172,38 +183,87 @@ function isToolUseBlock(b: Record<string, unknown>): b is Record<string, unknown
   return b.type === 'tool_use' && typeof b.name === 'string';
 }
 
-function filterResponseHeaders(headers: http.IncomingHttpHeaders, stripLength: boolean): http.OutgoingHttpHeaders {
-  const out: http.OutgoingHttpHeaders = {};
-  for (const [k, v] of Object.entries(headers)) {
-    const lk = k.toLowerCase();
-    if (lk === 'transfer-encoding' || lk === 'connection' || lk === 'keep-alive') continue;
-    if (stripLength && lk === 'content-length') continue;
-    if (v !== undefined) out[k] = v;
-  }
-  return out;
-}
-
-function readFullResponse(res: http.IncomingMessage): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
+function readFullResponse(
+  res: http.IncomingMessage,
+  clientRes: http.ServerResponse,
+): Promise<{ buf: Buffer; complete: boolean }> {
+  return new Promise((resolve) => {
     let settled = false;
     const chunks: Buffer[] = [];
-    res.on('data', (c: Buffer) => chunks.push(c));
-    res.on('end', () => {
+
+    const cleanup = () => {
+      res.removeListener('data', onData);
+      res.removeListener('end', onEnd);
+      res.removeListener('error', onAbort);
+      res.removeListener('aborted', onAbort);
+      res.removeListener('close', onClose);
+      clientRes.removeListener('close', onClientClose);
+    };
+
+    const onData = (c: Buffer) => {
+      chunks.push(c);
+    };
+
+    const onEnd = () => {
       if (settled) return;
       settled = true;
-      resolve(Buffer.concat(chunks));
-    });
-    res.on('error', (err) => {
+      cleanup();
+      resolve({
+        buf: Buffer.concat(chunks),
+        complete: res.complete !== false,
+      });
+    };
+
+    const onAbort = () => {
       if (settled) return;
       settled = true;
-      reject(err);
-    });
-    res.once('close', () => {
-      if (settled) return;
-      settled = true;
-      resolve(Buffer.concat(chunks));
-    });
+      cleanup();
+      resolve({
+        buf: Buffer.concat(chunks),
+        complete: false,
+      });
+    };
+
+    const onClose = () => {
+      if (!settled) {
+        onAbort();
+      }
+    };
+
+    const onClientClose = () => {
+      if (!clientRes.writableEnded && !settled) {
+        if (!res.complete && !res.destroyed) {
+          res.destroy();
+        }
+        onAbort();
+      }
+    };
+
+    res.on('data', onData);
+    res.once('end', onEnd);
+    res.on('error', onAbort);
+    res.once('aborted', onAbort);
+    res.once('close', onClose);
+    clientRes.once('close', onClientClose);
   });
+}
+
+function appendAnthropicInternalBlocks(
+  messages: Array<{ role: string; content: string | Array<Record<string, unknown>> }>,
+  role: 'assistant' | 'user',
+  blocks: Array<Record<string, unknown>>,
+): void {
+  if (blocks.length === 0) return;
+  const prev = messages[messages.length - 1];
+  if (prev && prev.role === role) {
+    if (Array.isArray(prev.content)) {
+      prev.content = [...prev.content, ...blocks];
+    } else {
+      prev.content = [{ type: 'text', text: String(prev.content) }, ...blocks];
+    }
+  } else {
+    messages.push({ role, content: blocks });
+  }
 }
 
 export interface AnthropicLoopParams {
@@ -211,12 +271,14 @@ export interface AnthropicLoopParams {
   sessionId: string;
   model?: string;
   contextWindow: number;
+  configOverride?: Partial<ContextLoomConfig>;
   initialPayload: AnthropicPayload;
   initialCanonical: CanonicalMessage[];
   pendingNotes: Map<string, string[]>;
   sendUpstream: (bodyBuf: Buffer) => Promise<http.IncomingMessage | null>;
   clientRes: http.ServerResponse;
   onStats: (delta: { tokensSaved: number; sanitizerRepairs: number; toolLoops: number }) => void;
+  keepaliveIntervalMs?: number;
 }
 
 /**
@@ -224,32 +286,34 @@ export interface AnthropicLoopParams {
  * and non-streaming JSON responses with transparent server-side execution of Context Loom
  * `ctx_*` tools:
  *
- * - Pure `ctx_*` turn (including thinking and/or short intro text <= 280 chars): buffered,
- *   executed locally, appended as assistant tool_use + user tool_result, and looped upstream
- *   transparently (up to MAX_TOOL_LOOPS) so Claude Code only receives the final clean turn.
- * - Normal answer (> 280 chars text) or host tool turn (Bash/Read/Edit/...): immediately
- *   flushes buffered SSE events and streams live with minimal latency.
- * - Mixed turn (host tool + `ctx_*` tool, OR `ctx_*` arriving after passthrough began):
- *   executes `ctx_*` locally, queues results into `pendingNotes` for the next user turn,
- *   strips `ctx_*` content_block_* events cleanly (renumbering remaining block indices and
- *   normalizing `stop_reason` to `end_turn` if no host tool blocks were emitted).
- * - Records exactly 1 combined usage event per upstream call (merging `message_start` +
- *   `message_delta` for SSE).
+ * - Single unified `SafeResponseWriter` prevents double `writeHead` (`ERR_HTTP_HEADERS_SENT`)
+ *   even when keepalive timers fire before normal text or across tool loops.
+ * - Keeps the host's original `baseCanonical` timeline immutable across internal loops so
+ *   `ctx_status` -> `ctx_fold` always resolves exact host `seq` numbers.
+ * - Never executes or persists `ctx_*` mutations when a stream errors or aborts prematurely.
  */
 export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): Promise<void> {
   const { engine, sessionId, model, contextWindow, pendingNotes, sendUpstream, clientRes, onStats } = params;
+  const writer = createSafeResponseWriter(clientRes);
+  const baseCanonical = params.initialCanonical;
+  const hostToolNames = extractAnthropicHostToolNames(params.initialPayload);
+  const keepaliveIntervalMs = params.keepaliveIntervalMs ?? 15_000;
 
-  let currentPayload: AnthropicPayload = params.initialPayload;
-  let canonical = params.initialCanonical;
+  const internalTurns: Array<{
+    assistantBlocks: Array<Record<string, unknown>>;
+    toolResultBlocks: Array<Record<string, unknown>>;
+  }> = [];
+
+  let attachedTailNotes: string[] = [];
 
   const executeLoomCalls = (
     calls: Array<Record<string, unknown> & AnthropicToolUseBlock>,
   ): Array<{ id: string; name: string; output: string; isError: boolean }> => {
     return calls.map((c) => {
-      const canonicalName = resolveLoomToolName(c.name) ?? c.name;
+      const canonicalName = resolveLoomToolName(c.name, hostToolNames) ?? c.name;
       const rawArgs = c.input && typeof c.input === 'object' ? c.input : {};
       const mappedArgs = mapLegacyArgs(canonicalName, rawArgs);
-      const result = executeLoomTool(engine, sessionId, canonical, canonicalName, mappedArgs);
+      const result = executeLoomTool(engine, sessionId, baseCanonical, canonicalName, mappedArgs);
       return {
         id: c.id,
         name: c.name,
@@ -261,51 +325,90 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
 
   const queuePendingNotes = (results: Array<{ name: string; output: string }>): void => {
     if (results.length === 0) return;
-    const notes = pendingNotes.get(sessionId) ?? [];
+    const notes = [...(pendingNotes.get(sessionId) ?? [])];
     for (const r of results) {
       notes.push(`[ContextLoom ${r.name} result]\n${r.output}`);
     }
-    pendingNotes.set(sessionId, notes);
+    lruSet(pendingNotes, sessionId, notes);
+  };
+
+  const safeRecordUsage = (payload: Record<string, unknown>, prefixHash: string): void => {
+    try {
+      const usage = extractUsageAnthropic(payload);
+      if (usage) {
+        engine.cache.recordUsage(sessionId, usage, prefixHash);
+      }
+    } catch {
+      // Never fail a response on transient SQLite/telemetry errors
+    }
   };
 
   for (let loop = 0; loop <= MAX_TOOL_LOOPS; loop++) {
-    const mat = engine.materialize(sessionId, canonical, {
+    const mat = engine.materialize(sessionId, baseCanonical, {
       agent: 'claude-code',
       model,
       contextWindowOverride: contextWindow,
+      configOverride: params.configOverride,
     });
 
     onStats({
-      tokensSaved: mat.tokensSaved,
+      tokensSaved: loop === 0 ? mat.tokensSaved : 0,
       sanitizerRepairs: mat.sanitizer.synthesizedToolResults + mat.sanitizer.droppedOrphanToolResults,
       toolLoops: loop > 0 ? 1 : 0,
     });
 
-    // Attach queued mixed-turn tool notes or soft-watermark advisory to the tail user turn (0 prefix churn)
+    // Attach queued mixed-turn tool notes or watermark advisory to tail user/tool turn (0 prefix churn)
     const outMessages = [...mat.messages];
-    const extraTailNotes: string[] = [];
     if (loop === 0) {
+      const candidateNotes: string[] = [];
       const queued = pendingNotes.get(sessionId);
+      let hasQueuedNotes = false;
       if (queued?.length) {
-        extraTailNotes.push(...queued);
-        pendingNotes.delete(sessionId);
+        candidateNotes.push(...queued);
+        hasQueuedNotes = true;
       }
       if (mat.advisory) {
-        extraTailNotes.push(mat.advisory);
+        candidateNotes.push(mat.advisory);
+      }
+      if (candidateNotes.length > 0 && outMessages.length > 0) {
+        const lastIdx = outMessages.length - 1;
+        const tail = outMessages[lastIdx]!;
+        if (tail.role === 'user' || tail.role === 'tool') {
+          attachedTailNotes = candidateNotes;
+          if (hasQueuedNotes) {
+            pendingNotes.delete(sessionId);
+          }
+        }
       }
     }
-    if (extraTailNotes.length > 0 && outMessages.length > 0) {
+
+    if (attachedTailNotes.length > 0 && outMessages.length > 0) {
       const lastIdx = outMessages.length - 1;
       const tail = outMessages[lastIdx]!;
       if (tail.role === 'user' || tail.role === 'tool') {
         outMessages[lastIdx] = {
           ...tail,
-          parts: [...tail.parts, { type: 'text', text: `\n\n${extraTailNotes.join('\n\n')}` }],
+          parts: [...tail.parts, { type: 'text', text: `\n\n${attachedTailNotes.join('\n\n')}` }],
         };
       }
     }
 
-    let encodedPayload = encodeAnthropicMessages(currentPayload, outMessages);
+    let encodedPayload = encodeAnthropicMessages(params.initialPayload, outMessages);
+    if (internalTurns.length > 0) {
+      const nextMessages: Array<{ role: string; content: string | Array<Record<string, unknown>> }> = Array.isArray(
+        encodedPayload.messages,
+      )
+        ? encodedPayload.messages.map((m) => ({
+            ...m,
+            content: Array.isArray(m.content) ? [...m.content] : m.content,
+          }))
+        : [];
+      for (const turn of internalTurns) {
+        appendAnthropicInternalBlocks(nextMessages, 'assistant', turn.assistantBlocks);
+        appendAnthropicInternalBlocks(nextMessages, 'user', turn.toolResultBlocks);
+      }
+      encodedPayload = { ...encodedPayload, messages: nextMessages };
+    }
     encodedPayload = appendAnthropicSystemGuidance(encodedPayload);
     encodedPayload = injectToolsAnthropic(encodedPayload, getLoomToolSchemas());
 
@@ -313,11 +416,20 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
     const upstreamRes = await sendUpstream(bodyBuf);
 
     if (!upstreamRes) {
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(502, { 'content-type': 'application/json' });
-      }
-      if (!clientRes.writableEnded) {
-        clientRes.end(JSON.stringify({ error: 'ContextLoom Anthropic upstream failure after retries' }));
+      if (!writer.headersSent) {
+        writer.ensureHeaders(502, { 'content-type': 'application/json' });
+        writer.end(JSON.stringify({ error: 'ContextLoom Anthropic upstream failure after retries' }));
+      } else {
+        writer.write(
+          formatSseEvent(
+            {
+              type: 'error',
+              error: { type: 'api_error', message: 'ContextLoom Anthropic upstream failure after retries' },
+            },
+            'error',
+          ),
+        );
+        writer.end();
       }
       return;
     }
@@ -325,16 +437,37 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
     const statusCode = upstreamRes.statusCode ?? 200;
     const contentType = String(upstreamRes.headers['content-type'] ?? '').toLowerCase();
 
-    // Error status -> pass straight through untouched
+    // Error status -> forward safely with premature-close protection (never double writeHead!)
     if (statusCode >= 400) {
-      clientRes.writeHead(statusCode, filterResponseHeaders(upstreamRes.headers, false));
-      upstreamRes.pipe(clientRes);
+      if (writer.headersSent) {
+        upstreamRes.resume();
+        writer.write(
+          formatSseEvent(
+            { type: 'error', error: { type: 'api_error', message: `Upstream returned HTTP ${statusCode}` } },
+            'error',
+          ),
+        );
+        writer.end();
+        return;
+      }
+      writer.ensureHeaders(statusCode, filterResponseHeaders(upstreamRes.headers, false));
+      await pipeStreamSafely(upstreamRes, clientRes);
       return;
     }
 
     // Non-streaming JSON response
     if (!contentType.includes('text/event-stream')) {
-      const rawBuf = await readFullResponse(upstreamRes);
+      const { buf: rawBuf, complete } = await readFullResponse(upstreamRes, clientRes);
+      if (!complete) {
+        if (!writer.headersSent) {
+          writer.ensureHeaders(502, { 'content-type': 'application/json' });
+          writer.end(JSON.stringify({ error: 'Upstream response terminated before completion' }));
+        } else {
+          writer.destroy();
+        }
+        return;
+      }
+
       let parsedResp: Record<string, unknown> | undefined;
       try {
         parsedResp = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
@@ -342,61 +475,60 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
         // Non-JSON payload; pass through verbatim
       }
 
-      if (!parsedResp || !Array.isArray(parsedResp.content)) {
-        clientRes.writeHead(statusCode, filterResponseHeaders(upstreamRes.headers, false));
-        clientRes.end(rawBuf);
+      if (!parsedResp || parsedResp.type === 'error' || !Array.isArray(parsedResp.content)) {
+        if (!writer.headersSent) {
+          writer.ensureHeaders(statusCode, filterResponseHeaders(upstreamRes.headers, false));
+          writer.end(rawBuf);
+        } else {
+          writer.write(
+            formatSseEvent(
+              { type: 'error', error: { type: 'api_error', message: 'Unexpected non-SSE upstream response' } },
+              'error',
+            ),
+          );
+          writer.end();
+        }
         return;
       }
 
-      const usage = extractUsageAnthropic(parsedResp);
-      if (usage) {
-        engine.cache.recordUsage(sessionId, usage, mat.prefixHash);
-      }
+      safeRecordUsage(parsedResp, mat.prefixHash);
 
       const contentBlocks = parsedResp.content as Array<Record<string, unknown>>;
       const loomCalls = contentBlocks.filter(
         (b): b is Record<string, unknown> & AnthropicToolUseBlock =>
-          isToolUseBlock(b) && Boolean(resolveLoomToolName(b.name)),
+          isToolUseBlock(b) && Boolean(resolveLoomToolName(b.name, hostToolNames)),
       );
       const hostCalls = contentBlocks.filter(
         (b): b is Record<string, unknown> & AnthropicToolUseBlock =>
-          isToolUseBlock(b) && !resolveLoomToolName(b.name),
+          isToolUseBlock(b) && !resolveLoomToolName(b.name, hostToolNames),
       );
 
       if (loomCalls.length === 0) {
-        clientRes.writeHead(statusCode, filterResponseHeaders(upstreamRes.headers, false));
-        clientRes.end(rawBuf);
+        writer.ensureHeaders(statusCode, filterResponseHeaders(upstreamRes.headers, false));
+        writer.end(rawBuf);
         return;
       }
 
       const loomResults = executeLoomCalls(loomCalls);
 
-      // Pure ctx_* turn -> loop upstream transparently
+      // Pure ctx_* turn -> record internal turn and loop upstream without mutating baseCanonical
       if (hostCalls.length === 0 && loop < MAX_TOOL_LOOPS) {
-        const nextMessages: Array<{ role: string; content: string | Array<Record<string, unknown>> }> = Array.isArray(
-          encodedPayload.messages,
-        )
-          ? [...encodedPayload.messages]
-          : [];
-        nextMessages.push({ role: 'assistant', content: contentBlocks });
-        nextMessages.push({
-          role: 'user',
-          content: loomResults.map((r) => ({
+        internalTurns.push({
+          assistantBlocks: contentBlocks,
+          toolResultBlocks: loomResults.map((r) => ({
             type: 'tool_result',
             tool_use_id: r.id,
             content: r.output,
             ...(r.isError ? { is_error: true } : {}),
           })),
         });
-        currentPayload = { ...encodedPayload, messages: nextMessages };
-        canonical = decodeAnthropicMessages(currentPayload);
         continue;
       }
 
       // Mixed turn (or MAX_TOOL_LOOPS reached): queue notes and strip ctx_* blocks from response
       queuePendingNotes(loomResults);
       const filteredContent = contentBlocks.filter(
-        (b) => !(isToolUseBlock(b) && Boolean(resolveLoomToolName(b.name))),
+        (b) => !(isToolUseBlock(b) && Boolean(resolveLoomToolName(b.name, hostToolNames))),
       );
       if (filteredContent.length === 0) {
         filteredContent.push({
@@ -412,69 +544,68 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
       const outBuf = Buffer.from(JSON.stringify(outJson), 'utf8');
       const headers = filterResponseHeaders(upstreamRes.headers, true);
       headers['content-length'] = String(outBuf.length);
-      clientRes.writeHead(statusCode, headers);
-      clientRes.end(outBuf);
+      writer.ensureHeaders(statusCode, headers);
+      writer.end(outBuf);
       return;
     }
 
     // Streaming SSE response
-    const streamResult = await consumeAnthropicSseStream(upstreamRes, clientRes, (startMsg, deltaUsage) => {
-      const usage = extractUsageAnthropic({
-        ...(startMsg ? { message: startMsg } : {}),
-        ...(deltaUsage ? { usage: deltaUsage } : {}),
-      });
-      if (usage) {
-        engine.cache.recordUsage(sessionId, usage, mat.prefixHash);
-      }
-    });
+    const streamResult = await consumeAnthropicSseStream(
+      upstreamRes,
+      clientRes,
+      writer,
+      hostToolNames,
+      keepaliveIntervalMs,
+      (startMsg, deltaUsage) => {
+        safeRecordUsage(
+          {
+            ...(startMsg ? { message: startMsg } : {}),
+            ...(deltaUsage ? { usage: deltaUsage } : {}),
+          },
+          mat.prefixHash,
+        );
+      },
+    );
 
     if (streamResult.mode === 'streamed') {
-      // If any ctx_* blocks arrived late during passthrough, execute locally and queue notes
-      if (streamResult.lateLoomCalls.length > 0) {
+      // Only execute late ctx_* blocks if stream completed cleanly with no error or premature abort
+      if (!streamResult.aborted && !streamResult.sawError && streamResult.lateLoomCalls.length > 0) {
         const loomResults = executeLoomCalls(streamResult.lateLoomCalls);
         queuePendingNotes(loomResults);
       }
       return;
     }
 
-    // Intercepted while buffering: inspect reconstructed blocks
+    // Intercepted while buffering on a healthy stream: inspect reconstructed blocks
     const { respHeaders, bufferedEvents, reconstructedBlocks } = streamResult;
     const loomCalls = reconstructedBlocks.filter(
       (b): b is Record<string, unknown> & AnthropicToolUseBlock =>
-        isToolUseBlock(b) && Boolean(resolveLoomToolName(b.name)),
+        isToolUseBlock(b) && Boolean(resolveLoomToolName(b.name, hostToolNames)),
     );
     const hostCalls = reconstructedBlocks.filter(
       (b): b is Record<string, unknown> & AnthropicToolUseBlock =>
-        isToolUseBlock(b) && !resolveLoomToolName(b.name),
+        isToolUseBlock(b) && !resolveLoomToolName(b.name, hostToolNames),
     );
 
     const loomResults = executeLoomCalls(loomCalls);
 
-    // Pure ctx_* turn -> loop upstream transparently
+    // Pure ctx_* turn -> record internal turn and loop upstream without mutating baseCanonical
     if (hostCalls.length === 0 && loop < MAX_TOOL_LOOPS) {
-      const nextMessages: Array<{ role: string; content: string | Array<Record<string, unknown>> }> = Array.isArray(
-        encodedPayload.messages,
-      )
-        ? [...encodedPayload.messages]
-        : [];
-      nextMessages.push({ role: 'assistant', content: reconstructedBlocks });
-      nextMessages.push({
-        role: 'user',
-        content: loomResults.map((r) => ({
+      internalTurns.push({
+        assistantBlocks: reconstructedBlocks,
+        toolResultBlocks: loomResults.map((r) => ({
           type: 'tool_result',
           tool_use_id: r.id,
           content: r.output,
           ...(r.isError ? { is_error: true } : {}),
         })),
       });
-      currentPayload = { ...encodedPayload, messages: nextMessages };
-      canonical = decodeAnthropicMessages(currentPayload);
       continue;
     }
 
     // Mixed turn (host tool + ctx_*) or MAX_TOOL_LOOPS reached -> queue notes and emit stripped SSE
     queuePendingNotes(loomResults);
-    emitFilteredAnthropicSse(clientRes, statusCode, respHeaders, bufferedEvents);
+    emitFilteredAnthropicSse(writer, statusCode, respHeaders, bufferedEvents, hostToolNames);
     return;
   }
 }
@@ -483,9 +614,11 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
  * Stateful SSE emitter that suppresses `ctx_*` content_block_* frames, renumbers remaining
  * content block indices sequentially starting from 0, and normalizes `message_delta.delta.stop_reason`
  * from `'tool_use'` to `'end_turn'` when no host tool blocks were emitted.
+ *
+ * Uses the shared `SafeResponseWriter` instead of a local `headersWritten` boolean so it
+ * can never collide with keepalive heartbeats or prior tool loops.
  */
 class AnthropicSseFilterEmitter {
-  private headersWritten = false;
   private suppressedIndices = new Set<number>();
   private indexMap = new Map<number, number>();
   private nextOutIndex = 0;
@@ -495,21 +628,22 @@ class AnthropicSseFilterEmitter {
   private lateLoomOrder: number[] = [];
 
   constructor(
-    private readonly clientRes: http.ServerResponse,
+    private readonly writer: SafeResponseWriter,
     private readonly statusCode: number,
     private readonly respHeaders: http.OutgoingHttpHeaders,
+    private readonly hostToolNames: ReadonlySet<string>,
+    private readonly onWriteResult?: (ok: boolean) => void,
   ) {}
 
-  private ensureHeaders(): void {
-    if (this.headersWritten) return;
-    this.headersWritten = true;
-    this.clientRes.writeHead(this.statusCode, this.respHeaders);
+  private writeFrame(frame: string): void {
+    if (!this.writer.ensureHeaders(this.statusCode, this.respHeaders)) return;
+    const ok = this.writer.write(frame);
+    this.onWriteResult?.(ok);
   }
 
   emit(ev: ParsedAnthropicSseEvent): void {
     if (!ev.json) {
-      this.ensureHeaders();
-      this.clientRes.write(ev.rawBlock);
+      this.writeFrame(ev.rawBlock);
       return;
     }
 
@@ -518,7 +652,7 @@ class AnthropicSseFilterEmitter {
     if (type === 'content_block_start') {
       const rawIdx = typeof ev.json.index === 'number' ? ev.json.index : -1;
       const cb = ev.json.content_block as Record<string, unknown> | undefined;
-      if (cb?.type === 'tool_use' && typeof cb.name === 'string' && resolveLoomToolName(cb.name)) {
+      if (cb?.type === 'tool_use' && typeof cb.name === 'string' && resolveLoomToolName(cb.name, this.hostToolNames)) {
         this.suppressedIndices.add(rawIdx);
         this.lateLoomAccumulators.set(rawIdx, createAccumulator(rawIdx, cb));
         this.lateLoomOrder.push(rawIdx);
@@ -531,12 +665,11 @@ class AnthropicSseFilterEmitter {
       const mappedIdx = this.nextOutIndex++;
       this.emittedBlockCount++;
       this.indexMap.set(rawIdx, mappedIdx);
-      this.ensureHeaders();
 
       if (mappedIdx === rawIdx && this.suppressedIndices.size === 0) {
-        this.clientRes.write(ev.rawBlock);
+        this.writeFrame(ev.rawBlock);
       } else {
-        this.clientRes.write(formatSseEvent({ ...ev.json, index: mappedIdx }, ev.eventName));
+        this.writeFrame(formatSseEvent({ ...ev.json, index: mappedIdx }, ev.eventName));
       }
       return;
     }
@@ -550,11 +683,10 @@ class AnthropicSseFilterEmitter {
         return;
       }
       const mappedIdx = this.indexMap.get(rawIdx) ?? rawIdx;
-      this.ensureHeaders();
       if (mappedIdx === rawIdx) {
-        this.clientRes.write(ev.rawBlock);
+        this.writeFrame(ev.rawBlock);
       } else {
-        this.clientRes.write(formatSseEvent({ ...ev.json, index: mappedIdx }, ev.eventName));
+        this.writeFrame(formatSseEvent({ ...ev.json, index: mappedIdx }, ev.eventName));
       }
       return;
     }
@@ -562,59 +694,62 @@ class AnthropicSseFilterEmitter {
     if (type === 'content_block_stop') {
       const rawIdx = typeof ev.json.index === 'number' ? ev.json.index : -1;
       if (this.suppressedIndices.has(rawIdx)) {
+        const acc = this.lateLoomAccumulators.get(rawIdx);
+        if (acc) acc.stopped = true;
         return;
       }
       const mappedIdx = this.indexMap.get(rawIdx) ?? rawIdx;
-      this.ensureHeaders();
       if (mappedIdx === rawIdx) {
-        this.clientRes.write(ev.rawBlock);
+        this.writeFrame(ev.rawBlock);
       } else {
-        this.clientRes.write(formatSseEvent({ ...ev.json, index: mappedIdx }, ev.eventName));
+        this.writeFrame(formatSseEvent({ ...ev.json, index: mappedIdx }, ev.eventName));
       }
       return;
     }
 
     if (type === 'message_delta') {
-      this.ensureHeaders();
       // Guard against emitting a 0-block assistant turn (e.g. MAX_TOOL_LOOPS hit on pure ctx_* turn)
       if (this.suppressedIndices.size > 0 && this.emittedBlockCount === 0) {
         const idx = this.nextOutIndex++;
         this.emittedBlockCount++;
         const fallbackText = '[Context Loom tool loop completed; results queued for next turn.]';
-        this.clientRes.write(
-          formatSseEvent({ type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } }, 'content_block_start'),
+        this.writeFrame(
+          formatSseEvent(
+            { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } },
+            'content_block_start',
+          ),
         );
-        this.clientRes.write(
+        this.writeFrame(
           formatSseEvent(
             { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: fallbackText } },
             'content_block_delta',
           ),
         );
-        this.clientRes.write(formatSseEvent({ type: 'content_block_stop', index: idx }, 'content_block_stop'));
+        this.writeFrame(formatSseEvent({ type: 'content_block_stop', index: idx }, 'content_block_stop'));
       }
 
       if (this.suppressedIndices.size > 0 && this.emittedHostToolCount === 0) {
         const delta = ev.json.delta as Record<string, unknown> | undefined;
         if (delta && delta.stop_reason === 'tool_use') {
-          this.clientRes.write(
+          this.writeFrame(
             formatSseEvent({ ...ev.json, delta: { ...delta, stop_reason: 'end_turn' } }, ev.eventName),
           );
           return;
         }
       }
-      this.clientRes.write(ev.rawBlock);
+      this.writeFrame(ev.rawBlock);
       return;
     }
 
-    this.ensureHeaders();
-    this.clientRes.write(ev.rawBlock);
+    this.writeFrame(ev.rawBlock);
   }
 
+  /** Return ONLY late loom calls whose `content_block_stop` was received. */
   getLateLoomCalls(): Array<Record<string, unknown> & AnthropicToolUseBlock> {
     const out: Array<Record<string, unknown> & AnthropicToolUseBlock> = [];
     for (const idx of this.lateLoomOrder) {
       const acc = this.lateLoomAccumulators.get(idx);
-      if (!acc) continue;
+      if (!acc || !acc.stopped) continue;
       const finalized = finalizeBlock(acc);
       if (isToolUseBlock(finalized)) out.push(finalized);
     }
@@ -622,20 +757,20 @@ class AnthropicSseFilterEmitter {
   }
 
   finish(): void {
-    this.ensureHeaders();
-    if (!this.clientRes.writableEnded) {
-      this.clientRes.end();
+    if (this.writer.ensureHeaders(this.statusCode, this.respHeaders)) {
+      this.writer.end();
     }
   }
 }
 
 function emitFilteredAnthropicSse(
-  clientRes: http.ServerResponse,
+  writer: SafeResponseWriter,
   statusCode: number,
   respHeaders: http.OutgoingHttpHeaders,
   bufferedEvents: ParsedAnthropicSseEvent[],
+  hostToolNames: ReadonlySet<string>,
 ): void {
-  const emitter = new AnthropicSseFilterEmitter(clientRes, statusCode, respHeaders);
+  const emitter = new AnthropicSseFilterEmitter(writer, statusCode, respHeaders, hostToolNames);
   for (const ev of bufferedEvents) {
     emitter.emit(ev);
   }
@@ -646,6 +781,8 @@ type AnthropicStreamOutcome =
   | {
       mode: 'streamed';
       lateLoomCalls: Array<Record<string, unknown> & AnthropicToolUseBlock>;
+      aborted: boolean;
+      sawError: boolean;
     }
   | {
       mode: 'intercepted';
@@ -657,16 +794,25 @@ type AnthropicStreamOutcome =
 function consumeAnthropicSseStream(
   upstreamRes: http.IncomingMessage,
   clientRes: http.ServerResponse,
+  writer: SafeResponseWriter,
+  hostToolNames: ReadonlySet<string>,
+  keepaliveIntervalMs: number,
   onUsage: (startMessage?: Record<string, unknown>, deltaUsage?: Record<string, unknown>) => void,
 ): Promise<AnthropicStreamOutcome> {
   return new Promise((resolve) => {
     const statusCode = upstreamRes.statusCode ?? 200;
     const respHeaders = filterResponseHeaders(upstreamRes.headers, true);
+    const decoder = new StringDecoder('utf8');
 
     let state: 'buffering' | 'passthrough' | 'intercepting' = 'buffering';
     let sseBuf = '';
     const bufferedEvents: ParsedAnthropicSseEvent[] = [];
     let bufferedTextChars = 0;
+    let sawStreamError = false;
+    let sawMessageStop = false;
+    let finalStopReason: string | undefined;
+    let clientAborted = false;
+    let pausedForDrain = false;
 
     const blocks = new Map<number, BlockAccumulator>();
     const blockOrder: number[] = [];
@@ -674,7 +820,26 @@ function consumeAnthropicSseStream(
     let startMessage: Record<string, unknown> | undefined;
     let latestDeltaUsage: Record<string, unknown> | undefined;
 
-    const emitter = new AnthropicSseFilterEmitter(clientRes, statusCode, respHeaders);
+    const onDrain = () => {
+      pausedForDrain = false;
+      if (!settled && !upstreamRes.destroyed) {
+        upstreamRes.resume();
+      }
+    };
+
+    const emitter = new AnthropicSseFilterEmitter(
+      writer,
+      statusCode,
+      respHeaders,
+      hostToolNames,
+      (ok) => {
+        if (!ok && !pausedForDrain && !upstreamRes.destroyed) {
+          pausedForDrain = true;
+          upstreamRes.pause();
+          clientRes.once('drain', onDrain);
+        }
+      },
+    );
 
     const switchToPassthrough = () => {
       if (state === 'passthrough') return;
@@ -688,6 +853,24 @@ function consumeAnthropicSseStream(
     const handleEvent = (ev: ParsedAnthropicSseEvent) => {
       const json = ev.json;
       const type = json ? String(json.type ?? '') : '';
+
+      if (ev.eventName === 'error' || type === 'error') {
+        sawStreamError = true;
+        if (state !== 'passthrough') {
+          switchToPassthrough();
+        }
+        emitter.emit(ev);
+        return;
+      }
+
+      if (type === 'message_stop') {
+        sawMessageStop = true;
+      } else if (type === 'message_delta') {
+        const delta = json?.delta as Record<string, unknown> | undefined;
+        if (typeof delta?.stop_reason === 'string' && delta.stop_reason.length > 0) {
+          finalStopReason = delta.stop_reason;
+        }
+      }
 
       // Track usage across the stream so we record 1 combined event at end
       if (type === 'message_start' && json?.message && typeof json.message === 'object') {
@@ -714,7 +897,7 @@ function consumeAnthropicSseStream(
           const cbType = String(cb.type ?? '');
           if (cbType === 'tool_use') {
             const toolName = String(cb.name ?? '');
-            if (resolveLoomToolName(toolName)) {
+            if (resolveLoomToolName(toolName, hostToolNames)) {
               state = 'intercepting';
             } else {
               // First tool_use is a host tool -> immediately flush & stream live
@@ -750,26 +933,37 @@ function consumeAnthropicSseStream(
         }
         return;
       }
+
+      if (type === 'content_block_stop' && json) {
+        const idx = typeof json.index === 'number' ? json.index : -1;
+        const acc = blocks.get(idx);
+        if (acc) {
+          acc.stopped = true;
+        }
+      }
     };
 
     let settled = false;
     const keepaliveTimer = setInterval(() => {
-      if (settled || clientRes.writableEnded || state === 'passthrough') return;
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(upstreamRes.statusCode ?? 200, respHeaders);
+      if (settled || writer.ended || state === 'passthrough') return;
+      if (writer.ensureHeaders(statusCode, respHeaders)) {
+        writer.write(': keepalive\n\n');
       }
-      clientRes.write(': keepalive\n\n');
-    }, 15_000);
+    }, keepaliveIntervalMs);
     keepaliveTimer.unref?.();
 
     const cleanup = () => {
       clearInterval(keepaliveTimer);
       clientRes.removeListener('close', onClientClose);
+      clientRes.removeListener('drain', onDrain);
     };
 
     const onClientClose = () => {
-      if (!clientRes.writableEnded && !upstreamRes.complete) {
-        upstreamRes.destroy();
+      if (!clientRes.writableEnded) {
+        clientAborted = true;
+        if (!upstreamRes.complete && !upstreamRes.destroyed) {
+          upstreamRes.destroy();
+        }
       }
     };
     clientRes.once('close', onClientClose);
@@ -779,7 +973,11 @@ function consumeAnthropicSseStream(
       settled = true;
       cleanup();
       if (startMessage || latestDeltaUsage) {
-        onUsage(startMessage, latestDeltaUsage);
+        try {
+          onUsage(startMessage, latestDeltaUsage);
+        } catch {
+          // Ignore telemetry errors on abort
+        }
       }
       if (state === 'buffering') {
         switchToPassthrough();
@@ -787,12 +985,14 @@ function consumeAnthropicSseStream(
       emitter.finish();
       resolve({
         mode: 'streamed',
-        lateLoomCalls: emitter.getLateLoomCalls(),
+        lateLoomCalls: [],
+        aborted: true,
+        sawError: sawStreamError,
       });
     };
 
     upstreamRes.on('data', (chunk: Buffer) => {
-      sseBuf += chunk.toString('utf8');
+      sseBuf += decoder.write(chunk);
       const { events, rest } = splitCompleteSseEvents(sseBuf);
       sseBuf = rest;
       for (const ev of events) {
@@ -805,25 +1005,52 @@ function consumeAnthropicSseStream(
       settled = true;
       cleanup();
 
+      sseBuf += decoder.end();
       if (sseBuf.trim()) {
         const { events } = splitCompleteSseEvents(`${sseBuf}\n\n`);
         for (const ev of events) handleEvent(ev);
       }
 
       if (startMessage || latestDeltaUsage) {
-        onUsage(startMessage, latestDeltaUsage);
+        try {
+          onUsage(startMessage, latestDeltaUsage);
+        } catch {
+          // Ignore telemetry errors on stream end
+        }
       }
 
+      const streamHealthy = !sawStreamError && !clientAborted && upstreamRes.complete !== false;
+      // Require BOTH explicit message_stop AND valid tool_use stop_reason (reject max_tokens, missing message_stop, etc.)
+      const completedToolTurn = streamHealthy && sawMessageStop && finalStopReason === 'tool_use';
+
       if (state === 'intercepting') {
-        const reconstructedBlocks = blockOrder
+        const allToolUseStopped = blockOrder
           .map((idx) => blocks.get(idx))
-          .filter((acc): acc is BlockAccumulator => Boolean(acc))
-          .map(finalizeBlock);
+          .filter((acc): acc is BlockAccumulator => Boolean(acc && acc.type === 'tool_use'))
+          .every((acc) => acc.stopped);
+
+        if (completedToolTurn && allToolUseStopped) {
+          const reconstructedBlocks = blockOrder
+            .map((idx) => blocks.get(idx))
+            .filter((acc): acc is BlockAccumulator => Boolean(acc))
+            .map(finalizeBlock);
+          resolve({
+            mode: 'intercepted',
+            respHeaders,
+            bufferedEvents,
+            reconstructedBlocks,
+          });
+          return;
+        }
+
+        // Stream errored, hit max_tokens, lacked message_stop, or had incomplete tool_use -> never execute or loop!
+        switchToPassthrough();
+        emitter.finish();
         resolve({
-          mode: 'intercepted',
-          respHeaders,
-          bufferedEvents,
-          reconstructedBlocks,
+          mode: 'streamed',
+          lateLoomCalls: [],
+          aborted: true,
+          sawError: sawStreamError,
         });
         return;
       }
@@ -834,11 +1061,14 @@ function consumeAnthropicSseStream(
       emitter.finish();
       resolve({
         mode: 'streamed',
-        lateLoomCalls: emitter.getLateLoomCalls(),
+        lateLoomCalls: completedToolTurn ? emitter.getLateLoomCalls() : [],
+        aborted: !streamHealthy,
+        sawError: sawStreamError,
       });
     });
 
     upstreamRes.on('error', finishAborted);
+    upstreamRes.once('aborted', finishAborted);
     upstreamRes.once('close', finishAborted);
   });
 }

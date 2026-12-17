@@ -58,8 +58,11 @@ export function classifyMessage(msg: CanonicalMessage): MessageKind {
   const hasToolResult = msg.parts.some((p) => p.type === 'tool_result');
   const hasToolCall = msg.parts.some((p) => p.type === 'tool_call');
   const hasNonToolText = msg.parts.some((p) => p.type === 'text' && p.text.trim().length > 0);
+  const hasUserAttachment = msg.parts.some(
+    (p) => p.type === 'image' || (p.type === 'text' && Boolean(p.rawVendor) && p.rawVendor?.type !== 'text'),
+  );
 
-  if (msg.role === 'tool' || (msg.role === 'user' && hasToolResult && !hasNonToolText)) {
+  if ((msg.role === 'tool' || msg.role === 'user') && hasToolResult && !hasNonToolText && !hasUserAttachment) {
     return 'tool_observation';
   }
 
@@ -72,7 +75,7 @@ export function classifyMessage(msg: CanonicalMessage): MessageKind {
 
   const text = getMessagePlainText(msg);
   if (!text) {
-    return hasToolResult ? 'tool_observation' : 'human_intent';
+    return hasToolResult && !hasUserAttachment ? 'tool_observation' : 'human_intent';
   }
 
   if (FOLDED_BLOCK_PATTERNS.some((re) => re.test(text))) {
@@ -88,10 +91,15 @@ export function classifyMessage(msg: CanonicalMessage): MessageKind {
   const matchedEnvelope = PLATFORM_ENVELOPE_PATTERNS.some((re) => re.test(text));
   if (matchedEnvelope) {
     const cleaned = extractCleanHumanIntent(text);
-    if (cleaned.length >= 2) {
+    if (cleaned.length >= 1 || hasUserAttachment) {
       return 'human_intent';
     }
-    return 'platform_envelope';
+    return hasToolResult ? 'tool_observation' : 'platform_envelope';
+  }
+
+  if (hasToolResult) {
+    const cleaned = extractCleanHumanIntent(text);
+    return cleaned.length >= 1 || hasUserAttachment ? 'human_intent' : 'tool_observation';
   }
 
   return 'human_intent';

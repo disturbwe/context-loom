@@ -1,39 +1,28 @@
 import type http from 'node:http';
+import { StringDecoder } from 'node:string_decoder';
 import {
   ContextLoomEngine,
   executeLoomTool,
   getLoomToolSchemas,
   type CanonicalMessage,
+  type ContextLoomConfig,
 } from '@context-loom/core';
 import {
-  decodeGeminiContents,
   encodeGeminiContents,
   extractUsageGemini,
   injectToolsGemini,
 } from '@context-loom/codecs';
+import {
+  createSafeResponseWriter,
+  extractGeminiHostToolNames,
+  filterResponseHeaders,
+  lruSet,
+  pipeStreamSafely,
+  resolveLoomToolName,
+  type SafeResponseWriter,
+} from './stream_utils.js';
 
-const LOOM_TOOL_NAMES = new Set([
-  'ctx_status',
-  'ctx_fold',
-  'ctx_search',
-  'ctx_restore',
-  'ctx_ledger',
-  'ctx_cache',
-]);
-
-/** Seamless compatibility aliases so in-flight AGY sessions never throw unknown-tool after cutover. */
-const LEGACY_TOOL_ALIASES: Record<string, string> = {
-  acp_status: 'ctx_status',
-  compress: 'ctx_fold',
-  search_context: 'ctx_search',
-  decompress: 'ctx_restore',
-  acp_cache: 'ctx_cache',
-};
-
-export function resolveLoomToolName(name: string): string | null {
-  if (LOOM_TOOL_NAMES.has(name)) return name;
-  return LEGACY_TOOL_ALIASES[name] ?? null;
-}
+export { resolveLoomToolName };
 
 const GEMINI_SYSTEM_GUIDANCE = [
   'Context management is handled by Context Loom (SQLite FTS5 archive).',
@@ -72,7 +61,12 @@ interface GeminiFunctionCallPart {
 
 interface ParsedSseEvent {
   rawBlock: string;
+  eventName?: string;
   json?: Record<string, unknown>;
+}
+
+interface ThoughtSignatureCarrier {
+  value?: string;
 }
 
 function splitCompleteSseEvents(buffer: string): { events: ParsedSseEvent[]; rest: string } {
@@ -86,14 +80,19 @@ function splitCompleteSseEvents(buffer: string): { events: ParsedSseEvent[]; res
     const rawBlock = remaining.slice(0, sepIdx + sepLen);
     remaining = remaining.slice(sepIdx + sepLen);
 
-    const dataLines = rawBlock
-      .split(/\r?\n/)
-      .filter((l) => l.startsWith('data:'))
-      .map((l) => l.slice(5).trim());
+    let eventName: string | undefined;
+    const dataLines: string[] = [];
+    for (const line of rawBlock.split(/\r?\n/)) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
 
     let json: Record<string, unknown> | undefined;
     if (dataLines.length > 0) {
-      const joined = dataLines.join('\n');
+      const joined = dataLines.join('\n').trim();
       if (joined && joined !== '[DONE]') {
         try {
           json = JSON.parse(joined) as Record<string, unknown>;
@@ -102,10 +101,21 @@ function splitCompleteSseEvents(buffer: string): { events: ParsedSseEvent[]; res
         }
       }
     }
-    events.push({ rawBlock, json });
+    events.push({ rawBlock, eventName, json });
   }
 
   return { events, rest: remaining };
+}
+
+function isGeminiErrorEvent(ev: ParsedSseEvent): boolean {
+  if (ev.eventName === 'error') return true;
+  if (!ev.json) return false;
+  if (ev.json.error !== undefined) return true;
+  const resp = ev.json.response;
+  if (resp && typeof resp === 'object' && (resp as Record<string, unknown>).error !== undefined) {
+    return true;
+  }
+  return false;
 }
 
 function extractPartsFromGeminiEvent(json?: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -116,21 +126,117 @@ function extractPartsFromGeminiEvent(json?: Record<string, unknown>): Array<Reco
   return Array.isArray(content?.parts) ? content.parts : [];
 }
 
-function stripLoomCallsFromEvent(ev: ParsedSseEvent): string {
-  if (!ev.json) return ev.rawBlock;
-  const cloned = JSON.parse(JSON.stringify(ev.json)) as Record<string, unknown>;
-  const root = (cloned.response && typeof cloned.response === 'object' ? cloned.response : cloned) as Record<string, unknown>;
-  const candidates = Array.isArray(root.candidates) ? (root.candidates as Array<Record<string, unknown>>) : [];
-  const content = candidates[0]?.content as { parts?: Array<Record<string, unknown>> } | undefined;
-  if (!content || !Array.isArray(content.parts)) return ev.rawBlock;
+function isLoomFunctionCallPart(
+  part: Record<string, unknown>,
+  hostToolNames: ReadonlySet<string>,
+): part is Record<string, unknown> & GeminiFunctionCallPart {
+  const fc = part.functionCall as { name?: unknown } | undefined;
+  return Boolean(fc && typeof fc.name === 'string' && resolveLoomToolName(fc.name, hostToolNames));
+}
 
-  const filtered = content.parts.filter((p) => {
-    const fc = p.functionCall as { name?: string } | undefined;
-    return !(fc?.name && resolveLoomToolName(fc.name));
-  });
-  if (filtered.length === content.parts.length) return ev.rawBlock;
-  content.parts = filtered;
-  return `data: ${JSON.stringify(cloned)}\n\n`;
+/**
+ * Strip Context Loom `functionCall` parts from a Gemini SSE event while preserving
+ * any `thoughtSignature` onto the first remaining host `functionCall` part (including
+ * across adjacent chunks via `sigCarrier`). Returns `null` if stripping removed all
+ * parts and the event carries no `finishReason`, `usageMetadata`, or `error`.
+ */
+function stripLoomCallsFromEvent(
+  ev: ParsedSseEvent,
+  hostToolNames: ReadonlySet<string>,
+  sigCarrier: ThoughtSignatureCarrier,
+): { serialized: string | null; hasVisibleContent: boolean } {
+  if (!ev.json) {
+    return { serialized: ev.rawBlock, hasVisibleContent: false };
+  }
+
+  const cloned = structuredClone(ev.json) as Record<string, unknown>;
+  const root = (
+    cloned.response && typeof cloned.response === 'object' ? cloned.response : cloned
+  ) as Record<string, unknown>;
+  const candidates = Array.isArray(root.candidates) ? (root.candidates as Array<Record<string, unknown>>) : [];
+  if (candidates.length === 0) {
+    return { serialized: ev.rawBlock, hasVisibleContent: false };
+  }
+
+  let removedAny = false;
+  let mutatedAny = false;
+  let anyCandidateHasMetadata = Boolean(root.usageMetadata || root.error || cloned.error);
+  let anyCandidateKeptContent = false;
+  let hasVisibleContent = false;
+
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== 'object') continue;
+    if (cand.finishReason !== undefined) {
+      anyCandidateHasMetadata = true;
+    }
+    const content = cand.content as { parts?: Array<Record<string, unknown>> } | undefined;
+    if (!content || !Array.isArray(content.parts)) continue;
+
+    const filtered: Array<Record<string, unknown>> = [];
+    for (const part of content.parts) {
+      if (isLoomFunctionCallPart(part, hostToolNames)) {
+        removedAny = true;
+        if (typeof part.thoughtSignature === 'string' && part.thoughtSignature && !sigCarrier.value) {
+          sigCarrier.value = part.thoughtSignature;
+        }
+        continue;
+      }
+      filtered.push(part);
+    }
+
+    if (sigCarrier.value) {
+      for (const part of filtered) {
+        if (part.functionCall && typeof part.functionCall === 'object') {
+          if (typeof part.thoughtSignature !== 'string' || !part.thoughtSignature) {
+            part.thoughtSignature = sigCarrier.value;
+            mutatedAny = true;
+          }
+          sigCarrier.value = undefined;
+          break;
+        }
+      }
+    }
+
+    for (const part of filtered) {
+      if ((typeof part.text === 'string' && part.text.length > 0 && !part.thought) || Boolean(part.functionCall)) {
+        hasVisibleContent = true;
+      }
+    }
+
+    if (filtered.length > 0) {
+      anyCandidateKeptContent = true;
+      content.parts = filtered;
+    } else if (removedAny) {
+      delete cand.content;
+    }
+  }
+
+  if (!removedAny && !mutatedAny) {
+    return { serialized: ev.rawBlock, hasVisibleContent };
+  }
+
+  if (!anyCandidateKeptContent && !anyCandidateHasMetadata) {
+    return { serialized: null, hasVisibleContent: false };
+  }
+
+  return {
+    serialized: `data: ${JSON.stringify(cloned)}\n\n`,
+    hasVisibleContent,
+  };
+}
+
+function appendGeminiInternalTurn(
+  contents: Array<Record<string, unknown>>,
+  role: 'model' | 'user',
+  parts: Array<Record<string, unknown>>,
+): void {
+  if (parts.length === 0) return;
+  const prev = contents[contents.length - 1];
+  if (prev && prev.role === role && Array.isArray(prev.parts)) {
+    prev.parts = [...(prev.parts as Array<Record<string, unknown>>), ...parts];
+  } else {
+    contents.push({ role, parts });
+  }
 }
 
 export interface GeminiLoopContext {
@@ -138,6 +244,7 @@ export interface GeminiLoopContext {
   sessionId: string;
   model?: string;
   contextWindow: number;
+  configOverride?: Partial<ContextLoomConfig>;
   wrapped: boolean;
   outerEnvelope: Record<string, unknown>;
   initialInner: Record<string, unknown>;
@@ -146,28 +253,76 @@ export interface GeminiLoopContext {
   sendUpstream: (bodyBuf: Buffer) => Promise<http.IncomingMessage | null>;
   clientRes: http.ServerResponse;
   onStats: (delta: { tokensSaved: number; sanitizerRepairs: number; toolLoops: number }) => void;
+  keepaliveIntervalMs?: number;
 }
 
 const MAX_TOOL_LOOPS = 4;
+const MAX_NON_SSE_CAPTURE_BYTES = 512 * 1024;
 
 /**
  * Full Gemini CloudCode v1internal SSE streaming + server-side Context Loom tool loop.
  * - Normal text and host tool turns stream with 0ms added latency (thought chunks buffered only until first non-thought part).
  * - Pure ctx_* tool turns execute locally inside the proxy and seamlessly loop upstream (with immediate ctx_fold effect!).
- * - Mixed turns (ctx_* + host tool) execute ctx_* locally, queue results for the next user turn, and strip ctx_* from the forwarded SSE.
+ * - Mixed turns (ctx_* + host tool) and late ctx_* calls after passthrough execute ctx_* locally (only on healthy stream end),
+ *   queue results for the next user/tool turn, and strip ctx_* from the forwarded SSE while preserving thoughtSignature.
  */
 export async function handleGeminiWithToolLoop(ctx: GeminiLoopContext): Promise<void> {
   const { engine, sessionId, wrapped, outerEnvelope, pendingNotes, clientRes } = ctx;
-  let currentInner = ctx.initialInner;
-  let canonical = ctx.initialCanonical;
-  let toolLoops = 0;
+  const writer = createSafeResponseWriter(clientRes);
+  const baseCanonical = ctx.initialCanonical;
+  const hostToolNames = extractGeminiHostToolNames(ctx.initialInner);
+  const keepaliveIntervalMs = ctx.keepaliveIntervalMs ?? 15_000;
+
+  const internalTurns: Array<{
+    modelParts: Array<Record<string, unknown>>;
+    responseParts: Array<Record<string, unknown>>;
+  }> = [];
+
+  let attachedTailNotes: string[] = [];
+
+  const executeLoomCalls = (
+    calls: GeminiFunctionCallPart[],
+  ): Array<{ id?: string; name: string; output: string; isError: boolean }> => {
+    const out: Array<{ id?: string; name: string; output: string; isError: boolean }> = [];
+    for (const call of calls) {
+      const canonicalName = resolveLoomToolName(call.functionCall.name, hostToolNames) ?? call.functionCall.name;
+      const mappedArgs = mapLegacyArgs(canonicalName, call.functionCall.args ?? {});
+      const res = executeLoomTool(engine, sessionId, baseCanonical, canonicalName, mappedArgs);
+      out.push({
+        id: call.functionCall.id,
+        name: call.functionCall.name,
+        output: res.text,
+        isError: Boolean(res.isError),
+      });
+    }
+    return out;
+  };
+
+  const queuePendingNotes = (results: Array<{ name: string; output: string }>): void => {
+    if (results.length === 0) return;
+    const notes = results.map((r) => `(${r.name}): ${r.output}`);
+    const prev = pendingNotes.get(sessionId) ?? [];
+    lruSet(pendingNotes, sessionId, [...prev, ...notes]);
+  };
+
+  const safeRecordUsage = (json: Record<string, unknown>, prefixHash: string): void => {
+    try {
+      const usage = extractUsageGemini(json);
+      if (usage) {
+        engine.cache.recordUsage(sessionId, usage, prefixHash);
+      }
+    } catch {
+      // Never fail an SSE stream on transient SQLite/telemetry errors
+    }
+  };
 
   for (let loop = 0; loop <= MAX_TOOL_LOOPS; loop++) {
-    // 1. Materialize current conversation (applies any newly committed ctx_fold immediately!)
-    const mat = engine.materialize(sessionId, canonical, {
+    // 1. Materialize against the original host timeline (stable seq + immediate ctx_fold effect)
+    const mat = engine.materialize(sessionId, baseCanonical, {
       agent: 'gemini_cloudcode',
       model: ctx.model,
       contextWindowOverride: ctx.contextWindow,
+      configOverride: ctx.configOverride,
     });
     ctx.onStats({
       tokensSaved: loop === 0 ? mat.tokensSaved : 0,
@@ -175,127 +330,195 @@ export async function handleGeminiWithToolLoop(ctx: GeminiLoopContext): Promise<
       toolLoops: loop > 0 ? 1 : 0,
     });
 
-    // Attach queued mixed-tool results or hard-watermark tail advisory cleanly to last user message (0 prefix churn!)
+    // Attach queued mixed-tool results or watermark advisory cleanly to tail user/tool turn (0 prefix churn)
     const outMessages = [...mat.messages];
-    const extraTailNotes: string[] = [];
-    const queued = pendingNotes.get(sessionId);
-    if (queued && queued.length > 0) {
-      extraTailNotes.push(`[ContextLoom parallel tool results]\n${queued.join('\n\n')}`);
-      pendingNotes.delete(sessionId);
+    if (loop === 0) {
+      const candidateNotes: string[] = [];
+      const queued = pendingNotes.get(sessionId);
+      let hasQueuedNotes = false;
+      if (queued && queued.length > 0) {
+        candidateNotes.push(`[ContextLoom parallel tool results]\n${queued.join('\n\n')}`);
+        hasQueuedNotes = true;
+      }
+      if (mat.advisory) {
+        candidateNotes.push(`[ContextLoom Note: ${mat.advisory}]`);
+      }
+
+      if (candidateNotes.length > 0 && outMessages.length > 0) {
+        const lastIdx = outMessages.length - 1;
+        const tail = outMessages[lastIdx]!;
+        // Gemini functionResponse turns decode as role='tool' and serialize as role='user' on wire
+        if (tail.role === 'user' || tail.role === 'tool') {
+          attachedTailNotes = candidateNotes;
+          if (hasQueuedNotes) {
+            pendingNotes.delete(sessionId);
+          }
+        }
+      }
     }
-    if (mat.advisory && loop === 0) {
-      extraTailNotes.push(`[ContextLoom Note: ${mat.advisory}]`);
-    }
-    if (extraTailNotes.length > 0 && outMessages.length > 0) {
+
+    if (attachedTailNotes.length > 0 && outMessages.length > 0) {
       const lastIdx = outMessages.length - 1;
       const tail = outMessages[lastIdx]!;
-      if (tail.role === 'user') {
+      if (tail.role === 'user' || tail.role === 'tool') {
         outMessages[lastIdx] = {
           ...tail,
-          parts: [...tail.parts, { type: 'text', text: `\n\n${extraTailNotes.join('\n\n')}` }],
+          parts: [...tail.parts, { type: 'text', text: `\n\n${attachedTailNotes.join('\n\n')}` }],
           rawVendor: undefined,
         };
       }
     }
 
-    let encodedInner = encodeGeminiContents(currentInner, outMessages);
+    let encodedInner = encodeGeminiContents(ctx.initialInner, outMessages);
+    if (internalTurns.length > 0) {
+      const nextContents = Array.isArray(encodedInner.contents)
+        ? (encodedInner.contents as Array<Record<string, unknown>>).map((c) => ({ ...c }))
+        : [];
+      for (const turn of internalTurns) {
+        appendGeminiInternalTurn(nextContents, 'model', turn.modelParts);
+        appendGeminiInternalTurn(nextContents, 'user', turn.responseParts);
+      }
+      encodedInner = { ...encodedInner, contents: nextContents };
+    }
     encodedInner = appendGeminiSystemGuidance(encodedInner);
     encodedInner = injectToolsGemini(encodedInner, getLoomToolSchemas());
 
     const payloadObj = wrapped ? { ...outerEnvelope, request: encodedInner } : encodedInner;
     const upstreamRes = await ctx.sendUpstream(Buffer.from(JSON.stringify(payloadObj), 'utf8'));
     if (!upstreamRes) {
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(502, { 'content-type': 'application/json' });
-        clientRes.end(JSON.stringify({ error: 'ContextLoom upstream unavailable after retries' }));
-      } else if (!clientRes.writableEnded) {
-        clientRes.end();
+      if (!writer.headersSent) {
+        writer.ensureHeaders(502, { 'content-type': 'application/json' });
+        writer.end(JSON.stringify({ error: 'ContextLoom upstream unavailable after retries' }));
+      } else {
+        writer.write(
+          `data: ${JSON.stringify({ error: { code: 502, message: 'ContextLoom upstream unavailable after retries' } })}\n\n`,
+        );
+        writer.end();
       }
       return;
     }
 
     const status = upstreamRes.statusCode ?? 200;
-    const ct = String(upstreamRes.headers['content-type'] ?? '');
+    const ct = String(upstreamRes.headers['content-type'] ?? '').toLowerCase();
     const isSse = ct.includes('text/event-stream');
 
-    // Non-2xx or non-SSE responses pass straight through untouched
+    // Non-2xx or non-SSE responses forward safely with premature-close/error handling
     if (status < 200 || status >= 300 || !isSse) {
-      const respHeaders: Record<string, string | string[]> = {};
-      for (const [k, v] of Object.entries(upstreamRes.headers)) {
-        if (!v || k.toLowerCase() === 'transfer-encoding') continue;
-        respHeaders[k] = v;
+      if (writer.headersSent) {
+        // Earlier loop keepalive already sent SSE 200 headers -> emit in-band SSE error instead of double writeHead
+        upstreamRes.resume();
+        writer.write(
+          `data: ${JSON.stringify({ error: { code: status, message: `Upstream returned HTTP ${status}` } })}\n\n`,
+        );
+        writer.end();
+        return;
       }
-      clientRes.writeHead(status, respHeaders);
-      upstreamRes.pipe(clientRes);
+
+      writer.ensureHeaders(status, filterResponseHeaders(upstreamRes.headers, false));
+      if (!isSse && status >= 200 && status < 300) {
+        const captured: Buffer[] = [];
+        let capturedBytes = 0;
+        let overflowed = false;
+        await pipeStreamSafely(upstreamRes, clientRes, {
+          onChunk: (chunk) => {
+            if (overflowed) return;
+            if (capturedBytes + chunk.length > MAX_NON_SSE_CAPTURE_BYTES) {
+              overflowed = true;
+              captured.length = 0;
+              return;
+            }
+            captured.push(chunk);
+            capturedBytes += chunk.length;
+          },
+          onComplete: () => {
+            if (overflowed || captured.length === 0) return;
+            try {
+              const parsed = JSON.parse(Buffer.concat(captured).toString('utf8')) as Record<string, unknown>;
+              safeRecordUsage(parsed, mat.prefixHash);
+            } catch {
+              // Ignore non-JSON bodies
+            }
+          },
+        });
+      } else {
+        await pipeStreamSafely(upstreamRes, clientRes);
+      }
       return;
     }
 
     // Stream SSE with zero-latency gate
-    const decision = await consumeSseTurn(upstreamRes, clientRes, (json) => {
-      const usage = extractUsageGemini(json);
-      if (usage) engine.cache.recordUsage(sessionId, usage, mat.prefixHash);
-    });
+    const decision = await consumeSseTurn(
+      upstreamRes,
+      clientRes,
+      writer,
+      hostToolNames,
+      keepaliveIntervalMs,
+      (json) => safeRecordUsage(json, mat.prefixHash),
+    );
 
     if (decision.mode === 'streamed') {
+      if (!decision.aborted && !decision.sawError && decision.lateLoomCalls.length > 0) {
+        const lateResults = executeLoomCalls(decision.lateLoomCalls);
+        queuePendingNotes(lateResults);
+      }
       return;
     }
 
-    // Intercepted one or more ctx_* function calls!
+    // Intercepted one or more ctx_* function calls on a healthy stream!
     const loomCalls: GeminiFunctionCallPart[] = [];
     const hostCalls: GeminiFunctionCallPart[] = [];
     for (const part of decision.allModelParts) {
       const fc = part.functionCall as { id?: string; name?: string; args?: Record<string, unknown> } | undefined;
       if (!fc?.name) continue;
-      if (resolveLoomToolName(fc.name)) {
+      if (resolveLoomToolName(fc.name, hostToolNames)) {
         loomCalls.push(part as unknown as GeminiFunctionCallPart);
       } else {
         hostCalls.push(part as unknown as GeminiFunctionCallPart);
       }
     }
 
-    // Execute all intercepted Context Loom tools locally right now
-    const loomResults: Array<{ id?: string; name: string; output: string; isError: boolean }> = [];
-    for (const call of loomCalls) {
-      const canonicalName = resolveLoomToolName(call.functionCall.name)!;
-      const mappedArgs = mapLegacyArgs(canonicalName, call.functionCall.args ?? {});
-      const res = executeLoomTool(engine, sessionId, canonical, canonicalName, mappedArgs);
-      loomResults.push({
-        id: call.functionCall.id,
-        name: call.functionCall.name,
-        output: res.text,
-        isError: Boolean(res.isError),
-      });
-    }
+    const loomResults = executeLoomCalls(loomCalls);
 
-    // Subcase B: Mixed turn (ctx_* + host tool) OR hit max loops -> strip ctx_*, queue notes, flush clean SSE to AGY
+    // Subcase B: Mixed turn (ctx_* + host tool) OR hit max loops -> strip ctx_*, queue notes, flush clean SSE
     if (hostCalls.length > 0 || loop >= MAX_TOOL_LOOPS) {
-      const notes = loomResults.map((r) => `(${r.name}): ${r.output}`);
-      const prev = pendingNotes.get(sessionId) ?? [];
-      pendingNotes.set(sessionId, [...prev, ...notes]);
+      queuePendingNotes(loomResults);
 
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(status, decision.respHeaders);
-      }
+      writer.ensureHeaders(status, decision.respHeaders);
+      const sigCarrier: ThoughtSignatureCarrier = {};
+      let emittedVisibleContent = false;
       for (const ev of decision.bufferedEvents) {
-        clientRes.write(stripLoomCallsFromEvent(ev));
+        const { serialized, hasVisibleContent } = stripLoomCallsFromEvent(ev, hostToolNames, sigCarrier);
+        if (hasVisibleContent) emittedVisibleContent = true;
+        if (serialized !== null) {
+          writer.write(serialized);
+        }
       }
-      clientRes.end();
+
+      if (hostCalls.length === 0 && loop >= MAX_TOOL_LOOPS && !emittedVisibleContent) {
+        const summaryLines = loomResults
+          .map((r) => `[${r.name}] ${r.output.slice(0, 600)}`)
+          .join('\n');
+        const fallbackText = `Context Loom tool loop limit reached. Latest results:\n${summaryLines}`;
+        const innerResp = {
+          candidates: [
+            {
+              content: { role: 'model', parts: [{ text: fallbackText }] },
+              finishReason: 'STOP',
+            },
+          ],
+        };
+        const frameObj = wrapped ? { response: innerResp } : innerResp;
+        writer.write(`data: ${JSON.stringify(frameObj)}\n\n`);
+      }
+
+      writer.end();
       return;
     }
 
-    // Subcase A: Pure ctx_* turn -> append model functionCall + user functionResponse and loop upstream!
-    toolLoops++;
-    const nextContents = Array.isArray(encodedInner.contents)
-      ? [...(encodedInner.contents as Array<Record<string, unknown>>)]
-      : [];
-
-    nextContents.push({
-      role: 'model',
-      parts: decision.allModelParts,
-    });
-    nextContents.push({
-      role: 'user',
-      parts: loomResults.map((r) => ({
+    // Subcase A: Pure ctx_* turn -> record internal turn & loop upstream without mutating baseCanonical!
+    internalTurns.push({
+      modelParts: decision.allModelParts,
+      responseParts: loomResults.map((r) => ({
         functionResponse: {
           ...(r.id ? { id: r.id } : {}),
           name: r.name,
@@ -303,17 +526,19 @@ export async function handleGeminiWithToolLoop(ctx: GeminiLoopContext): Promise<
         },
       })),
     });
-
-    currentInner = { ...encodedInner, contents: nextContents };
-    canonical = decodeGeminiContents(currentInner);
   }
 }
 
 type SseTurnDecision =
-  | { mode: 'streamed' }
+  | {
+      mode: 'streamed';
+      lateLoomCalls: GeminiFunctionCallPart[];
+      aborted: boolean;
+      sawError: boolean;
+    }
   | {
       mode: 'intercepted';
-      respHeaders: Record<string, string | string[]>;
+      respHeaders: http.OutgoingHttpHeaders;
       bufferedEvents: ParsedSseEvent[];
       allModelParts: Array<Record<string, unknown>>;
     };
@@ -321,75 +546,135 @@ type SseTurnDecision =
 function consumeSseTurn(
   upstreamRes: http.IncomingMessage,
   clientRes: http.ServerResponse,
+  writer: SafeResponseWriter,
+  hostToolNames: ReadonlySet<string>,
+  keepaliveIntervalMs: number,
   onUsageJson: (json: Record<string, unknown>) => void,
 ): Promise<SseTurnDecision> {
   return new Promise((resolve) => {
-    const respHeaders: Record<string, string | string[]> = {};
-    for (const [k, v] of Object.entries(upstreamRes.headers)) {
-      if (!v || k.toLowerCase() === 'transfer-encoding') continue;
-      respHeaders[k] = v;
-    }
+    const statusCode = upstreamRes.statusCode ?? 200;
+    const respHeaders = filterResponseHeaders(upstreamRes.headers, true);
+    const decoder = new StringDecoder('utf8');
 
     let state: 'buffering' | 'passthrough' | 'intercepting' = 'buffering';
     let sseBuf = '';
     let settled = false;
+    let sawStreamError = false;
+    let clientAborted = false;
+    let pausedForDrain = false;
+    let lastFinishReason: string | undefined;
     const bufferedEvents: ParsedSseEvent[] = [];
     const allModelParts: Array<Record<string, unknown>> = [];
+    const lateLoomCalls: GeminiFunctionCallPart[] = [];
+    const passthroughSigCarrier: ThoughtSignatureCarrier = {};
     let latestUsageJson: Record<string, unknown> | null = null;
 
-    // Send SSE comment heartbeats every 15s while buffering long thinking turns or tool loops
+    // Send SSE comment heartbeats while buffering long thinking turns or tool loops
     // so clients (e.g. AGY's 5m stream idle timeout) never perceive the stream as dead.
     const keepaliveTimer = setInterval(() => {
-      if (settled || clientRes.writableEnded || state === 'passthrough') return;
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(upstreamRes.statusCode ?? 200, respHeaders);
+      if (settled || writer.ended || state === 'passthrough') return;
+      if (writer.ensureHeaders(statusCode, respHeaders)) {
+        writer.write(': keepalive\n\n');
       }
-      clientRes.write(': keepalive\n\n');
-    }, 15_000);
+    }, keepaliveIntervalMs);
     keepaliveTimer.unref?.();
+
+    const onDrain = () => {
+      pausedForDrain = false;
+      if (!settled && !upstreamRes.destroyed) {
+        upstreamRes.resume();
+      }
+    };
 
     const cleanup = () => {
       clearInterval(keepaliveTimer);
       clientRes.removeListener('close', onClientClose);
+      clientRes.removeListener('drain', onDrain);
     };
 
     const onClientClose = () => {
-      if (!clientRes.writableEnded && !upstreamRes.complete) {
-        upstreamRes.destroy();
+      if (!clientRes.writableEnded) {
+        clientAborted = true;
+        if (!upstreamRes.complete && !upstreamRes.destroyed) {
+          upstreamRes.destroy();
+        }
       }
     };
     clientRes.once('close', onClientClose);
 
-    const flushToClient = () => {
-      if (clientRes.writableEnded) {
+    const writeChunkWithBackpressure = (chunk: string) => {
+      if (writer.ended) return;
+      if (!writer.ensureHeaders(statusCode, respHeaders)) return;
+      const ok = writer.write(chunk);
+      if (!ok && !pausedForDrain && !upstreamRes.destroyed) {
+        pausedForDrain = true;
+        upstreamRes.pause();
+        clientRes.once('drain', onDrain);
+      }
+    };
+
+    const emitPassthroughEvent = (ev: ParsedSseEvent, collectLateLoom: boolean) => {
+      const parts = extractPartsFromGeminiEvent(ev.json);
+      const eventLoomCalls = parts.filter((p) => isLoomFunctionCallPart(p, hostToolNames));
+      if (collectLateLoom && eventLoomCalls.length > 0) {
+        lateLoomCalls.push(...eventLoomCalls);
+      }
+      if (eventLoomCalls.length > 0 || passthroughSigCarrier.value) {
+        const { serialized } = stripLoomCallsFromEvent(ev, hostToolNames, passthroughSigCarrier);
+        if (serialized !== null) {
+          writeChunkWithBackpressure(serialized);
+        }
+      } else {
+        writeChunkWithBackpressure(ev.rawBlock);
+      }
+    };
+
+    const flushToClient = (collectLateLoom: boolean) => {
+      if (writer.ended) {
         bufferedEvents.length = 0;
         return;
       }
-      if (!clientRes.headersSent) {
-        clientRes.writeHead(upstreamRes.statusCode ?? 200, respHeaders);
-      }
       for (const ev of bufferedEvents) {
-        clientRes.write(ev.rawBlock);
+        emitPassthroughEvent(ev, collectLateLoom);
       }
       bufferedEvents.length = 0;
     };
 
     const handleEvent = (ev: ParsedSseEvent) => {
       if (ev.json) {
-        const inner = (ev.json.response && typeof ev.json.response === 'object' ? ev.json.response : ev.json) as Record<string, unknown>;
+        const inner = (
+          ev.json.response && typeof ev.json.response === 'object' ? ev.json.response : ev.json
+        ) as Record<string, unknown>;
         if (inner.usageMetadata) {
           latestUsageJson = ev.json;
         }
+        const candidates = inner.candidates as Array<Record<string, unknown>> | undefined;
+        if (Array.isArray(candidates)) {
+          for (const cand of candidates) {
+            if (typeof cand?.finishReason === 'string' && cand.finishReason.length > 0) {
+              lastFinishReason = cand.finishReason;
+            }
+          }
+        }
       }
+
+      if (isGeminiErrorEvent(ev)) {
+        sawStreamError = true;
+        if (state !== 'passthrough') {
+          state = 'passthrough';
+          flushToClient(false);
+        }
+        writeChunkWithBackpressure(ev.rawBlock);
+        return;
+      }
+
       const parts = extractPartsFromGeminiEvent(ev.json);
       if (parts.length > 0) {
         allModelParts.push(...parts);
       }
 
       if (state === 'passthrough') {
-        if (!clientRes.writableEnded) {
-          clientRes.write(ev.rawBlock);
-        }
+        emitPassthroughEvent(ev, !sawStreamError);
         return;
       }
 
@@ -400,10 +685,7 @@ function consumeSseTurn(
       }
 
       // Currently buffering (only thought-only / metadata chunks seen so far)
-      const hasLoomCall = parts.some((p) => {
-        const fc = p.functionCall as { name?: string } | undefined;
-        return Boolean(fc?.name && resolveLoomToolName(fc.name));
-      });
+      const hasLoomCall = parts.some((p) => isLoomFunctionCallPart(p, hostToolNames));
       if (hasLoomCall) {
         state = 'intercepting';
         return;
@@ -414,7 +696,7 @@ function consumeSseTurn(
       );
       if (hasVisibleOutput) {
         state = 'passthrough';
-        flushToClient();
+        flushToClient(true);
       }
     };
 
@@ -423,15 +705,26 @@ function consumeSseTurn(
       settled = true;
       cleanup();
       if (latestUsageJson) {
-        onUsageJson(latestUsageJson);
+        try {
+          onUsageJson(latestUsageJson);
+        } catch {
+          // Ignore telemetry error on abort
+        }
       }
-      if (state === 'buffering') flushToClient();
-      if (!clientRes.writableEnded) clientRes.end();
-      resolve({ mode: 'streamed' });
+      if (state === 'buffering') {
+        flushToClient(false);
+      }
+      writer.end();
+      resolve({
+        mode: 'streamed',
+        lateLoomCalls: [],
+        aborted: true,
+        sawError: sawStreamError,
+      });
     };
 
     upstreamRes.on('data', (chunk: Buffer) => {
-      sseBuf += chunk.toString('utf8');
+      sseBuf += decoder.write(chunk);
       const { events, rest } = splitCompleteSseEvents(sseBuf);
       sseBuf = rest;
       for (const ev of events) {
@@ -444,30 +737,59 @@ function consumeSseTurn(
       settled = true;
       cleanup();
 
+      sseBuf += decoder.end();
       if (sseBuf.trim()) {
         const { events } = splitCompleteSseEvents(`${sseBuf}\n\n`);
         for (const ev of events) handleEvent(ev);
       }
 
       if (latestUsageJson) {
-        onUsageJson(latestUsageJson);
+        try {
+          onUsageJson(latestUsageJson);
+        } catch {
+          // Ignore telemetry error on stream end
+        }
       }
 
+      const streamHealthy = !sawStreamError && !clientAborted && upstreamRes.complete !== false;
+      // Require an explicit normal terminal frame (finishReason === 'STOP').
+      // Reject missing finishReason, SAFETY, MALFORMED_FUNCTION_CALL, MAX_TOKENS, RECITATION, etc.
+      const completedToolTurn = streamHealthy && lastFinishReason === 'STOP';
+
       if (state === 'intercepting') {
-        resolve({ mode: 'intercepted', respHeaders, bufferedEvents, allModelParts });
+        if (completedToolTurn) {
+          resolve({ mode: 'intercepted', respHeaders, bufferedEvents, allModelParts });
+          return;
+        }
+        // Stream failed, lacked terminal STOP frame, or hit SAFETY/MALFORMED_FUNCTION_CALL/MAX_TOKENS -> never execute/loop!
+        state = 'passthrough';
+        flushToClient(false);
+        writer.end();
+        resolve({
+          mode: 'streamed',
+          lateLoomCalls: [],
+          aborted: true,
+          sawError: sawStreamError,
+        });
         return;
       }
 
       if (state === 'buffering') {
-        flushToClient();
+        flushToClient(completedToolTurn);
       }
-      if (!clientRes.writableEnded) clientRes.end();
-      resolve({ mode: 'streamed' });
+      writer.end();
+      resolve({
+        mode: 'streamed',
+        lateLoomCalls: completedToolTurn ? lateLoomCalls : [],
+        aborted: !streamHealthy,
+        sawError: sawStreamError,
+      });
     });
 
     upstreamRes.on('error', finishAborted);
-    // CRITICAL: In Node 24, premature upstream socket resets emit 'close' without 'end' or 'error'.
-    // Always terminate the client response immediately instead of hanging until the 5m idle timeout!
+    upstreamRes.once('aborted', finishAborted);
+    // CRITICAL: In Node 22/24, premature upstream socket resets emit 'close' without 'end' or 'error'.
+    // Always terminate the client response immediately instead of hanging until idle timeout!
     upstreamRes.once('close', finishAborted);
   });
 }

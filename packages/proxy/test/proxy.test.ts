@@ -4,7 +4,14 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { startLoomProxy, type LoomProxyHandle } from '@context-loom/proxy';
+import {
+  handleAnthropicWithToolLoop,
+  loadProxyConfig,
+  resolveModelEngineConfig,
+  startLoomProxy,
+  type LoomProxyHandle,
+} from '@context-loom/proxy';
+import { ContextLoomEngine, createLoomStore } from '@context-loom/core';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -178,7 +185,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
           `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'checking context' }] } }] } })}\n\n`,
         );
         res.write(
-          `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_loom_1', name: 'ctx_status', args: {} } }] } }] } })}\n\n`,
+          `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_loom_1', name: 'ctx_status', args: {} } }] }, finishReason: 'STOP' }] } })}\n\n`,
         );
         res.end();
         return;
@@ -199,7 +206,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
 
       // Turn 3: mixed parallel call (ctx_cache + host read_file) -> proxy must strip ctx_cache and forward ONLY read_file
       res.write(
-        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_m1', name: 'ctx_cache', args: {} } }, { functionCall: { id: 'fc_host', name: 'read_file', args: { Path: '/tmp/x' } } }] } }] } })}\n\n`,
+        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_m1', name: 'ctx_cache', args: {} } }, { functionCall: { id: 'fc_host', name: 'read_file', args: { Path: '/tmp/x' } } }] }, finishReason: 'STOP' }] } })}\n\n`,
       );
       res.end();
     });
@@ -815,5 +822,972 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     const elapsedMs = Date.now() - startedAt;
     expect(text).toContain('partial chunk before reset');
     expect(elapsedMs).toBeLessThan(2_000);
+  });
+
+  it('P0-02: Anthropic keepalive before normal text / host tool never throws ERR_HTTP_HEADERS_SENT', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p0-02-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const store = await createLoomStore(tmpDir);
+    cleanups.push(() => store.close());
+    const engine = new ContextLoomEngine(store);
+
+    // Real upstream that pauses 60ms after headers so the 20ms keepalive fires while buffering
+    const upstream = await startMockUpstream((_req, _body, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ka', usage: { input_tokens: 100, output_tokens: 1 } } })}\n\n`,
+      );
+      setTimeout(() => {
+        res.write(
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_bash_ka', name: 'Bash', input: {} } })}\n\n`,
+        );
+        res.write(
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"echo ok"}' } })}\n\n`,
+        );
+        res.write(
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        );
+        res.write(
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 15 } })}\n\n`,
+        );
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+        res.end();
+      }, 65);
+    });
+
+    // Harness HTTP server running handleAnthropicWithToolLoop with 20ms keepalive
+    let handlerError: unknown = null;
+    const harness = http.createServer((_req, res) => {
+      void handleAnthropicWithToolLoop({
+        engine,
+        sessionId: 'sess_keepalive_test',
+        model: 'claude-sonnet-4-6',
+        contextWindow: 200_000,
+        initialPayload: {
+          model: 'claude-sonnet-4-6',
+          stream: true,
+          messages: [{ role: 'user', content: 'run bash' }],
+          tools: [{ name: 'Bash', description: 'shell', input_schema: { type: 'object' } }],
+        },
+        initialCanonical: [{ id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'run bash' }] }],
+        pendingNotes: new Map(),
+        keepaliveIntervalMs: 20,
+        sendUpstream: (bodyBuf) =>
+          new Promise((resolve, reject) => {
+            const u = new URL(`${upstream.url}/v1/messages`);
+            const reqOut = http.request(
+              {
+                hostname: u.hostname,
+                port: u.port,
+                path: u.pathname,
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'content-length': bodyBuf.length },
+              },
+              (upRes) => resolve(upRes),
+            );
+            reqOut.on('error', reject);
+            reqOut.end(bodyBuf);
+          }),
+        clientRes: res,
+        onStats: () => {},
+      }).catch((err) => {
+        handlerError = err;
+      });
+    });
+
+    await new Promise<void>((r) => harness.listen(0, '127.0.0.1', () => r()));
+    cleanups.push(() => new Promise<void>((r) => harness.close(() => r())));
+    const harnessPort = (harness.address() as AddressInfo).port;
+
+    const resp = await fetch(`http://127.0.0.1:${harnessPort}/v1/messages`, { method: 'POST' });
+    const bodyText = await resp.text();
+
+    expect(handlerError).toBeNull();
+    expect(resp.status).toBe(200);
+    expect(bodyText).toContain(': keepalive');
+    expect(bodyText).toContain('toolu_bash_ka');
+    expect(bodyText).toContain('message_stop');
+  });
+
+  it('P0-03: terminates promptly when upstream 503 error body or Gemini non-SSE JSON closes abruptly mid-stream', async () => {
+    const upstream = await startMockUpstream((req, _body, res) => {
+      if ((req.url ?? '').includes('/v1/messages')) {
+        // Anthropic 503 error body cut off mid-stream with mismatched Content-Length
+        res.writeHead(503, { 'content-type': 'application/json', 'content-length': '500' });
+        res.write('{"error":"partial upstream');
+        setTimeout(() => res.socket?.destroy(), 25);
+        return;
+      }
+      // Gemini non-SSE JSON response cut off mid-stream with mismatched Content-Length
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '800' });
+      res.write('{"response":{"candidates":[{"content":{"parts":[{"text":"cut');
+      setTimeout(() => res.socket?.destroy(), 25);
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p0-03-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+      maxPreFirstByteRetries: 0,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    // 1. Anthropic 503 abrupt abort must finish promptly (< 1s)
+    const t1 = Date.now();
+    const r503 = await fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    expect(r503.status).toBe(503);
+    await r503.text().catch(() => 'aborted');
+    expect(Date.now() - t1).toBeLessThan(1_000);
+
+    // 2. Gemini non-SSE JSON abrupt abort must finish promptly (< 1s)
+    const t2 = Date.now();
+    const rGemJson = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon-high',
+        request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      }),
+    });
+    expect(rGemJson.status).toBe(200);
+    await rGemJson.text().catch(() => 'aborted');
+    expect(Date.now() - t2).toBeLessThan(1_000);
+  });
+
+  it('P1-10: decodes multi-byte UTF-8 Chinese text split across TCP chunks cleanly in both Gemini and Anthropic SSE', async () => {
+    const targetPhrase = '你好世界';
+    const upstream = await startMockUpstream((req, _body, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const ssePayload = (req.url ?? '').includes('/v1/messages')
+        ? [
+            `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_utf8', usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`,
+            `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: targetPhrase } })}\n\n`,
+            `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+            `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } })}\n\n`,
+            `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+          ].join('')
+        : `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ text: targetPhrase }] }, finishReason: 'STOP' }] } })}\n\n`;
+
+      const fullBuf = Buffer.from(ssePayload, 'utf8');
+      const chineseBytes = Buffer.from(targetPhrase, 'utf8');
+      const idx = fullBuf.indexOf(chineseBytes);
+      // Split right inside the first 3-byte UTF-8 character (`你` = E4 BD A0)
+      const splitPoint = idx + 1;
+      res.write(fullBuf.subarray(0, splitPoint));
+      setTimeout(() => {
+        res.write(fullBuf.subarray(splitPoint));
+        res.end();
+      }, 10);
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p1-10-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    // Anthropic SSE split UTF-8
+    const rAnth = await fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        stream: true,
+        messages: [{ role: 'user', content: 'Say hello in Chinese' }],
+      }),
+    });
+    const anthText = await rAnth.text();
+    expect(anthText).toContain(targetPhrase);
+    expect(anthText).not.toContain('\uFFFD');
+
+    // Gemini SSE split UTF-8
+    const rGem = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon-high',
+        request: { contents: [{ role: 'user', parts: [{ text: 'Say hello in Chinese' }] }] },
+      }),
+    });
+    const gemText = await rGem.text();
+    expect(gemText).toContain(targetPhrase);
+    expect(gemText).not.toContain('\uFFFD');
+  });
+
+  it('P1-03: internal ctx_status -> ctx_fold loop uses stable original host seq even when earlier blocks were merged', async () => {
+    let anthCalls = 0;
+    let anthLoop3Body: Record<string, unknown> | null = null;
+
+    const sendAnthropicSse = (
+      res: http.ServerResponse,
+      events: Array<{ event: string; data: Record<string, unknown> }>,
+    ) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const ev of events) {
+        res.write(`event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`);
+      }
+      res.end();
+    };
+
+    const upstream = await startMockUpstream((_req, body, res) => {
+      anthCalls++;
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+
+      if (anthCalls === 1) {
+        // Loop 0: call ctx_status
+        sendAnthropicSse(res, [
+          { event: 'message_start', data: { type: 'message_start', message: { id: 'm1', usage: { input_tokens: 100, output_tokens: 1 } } } },
+          { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_st', name: 'ctx_status', input: {} } } },
+          { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"verbose":true}' } } },
+          { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+          { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 10 } } },
+          { event: 'message_stop', data: { type: 'message_stop' } },
+        ]);
+        return;
+      }
+
+      if (anthCalls === 2) {
+        // Loop 1: fold exact original seq 4-4 ("TARGET_SEQ_4_MARKER")
+        sendAnthropicSse(res, [
+          { event: 'message_start', data: { type: 'message_start', message: { id: 'm2', usage: { input_tokens: 100, output_tokens: 1 } } } },
+          { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_fd', name: 'ctx_fold', input: {} } } },
+          {
+            event: 'content_block_delta',
+            data: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {
+                type: 'input_json_delta',
+                partial_json: JSON.stringify({
+                  ranges: [{ startSeq: 4, endSeq: 4, topic: 'Folded Target 4', summary: 'Compressed seq 4 accurately.' }],
+                }),
+              },
+            },
+          },
+          { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+          { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 15 } } },
+          { event: 'message_stop', data: { type: 'message_stop' } },
+        ]);
+        return;
+      }
+
+      anthLoop3Body = parsed;
+      sendAnthropicSse(res, [
+        { event: 'message_start', data: { type: 'message_start', message: { id: 'm3', usage: { input_tokens: 80, output_tokens: 1 } } } },
+        { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+        { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Done folding seq 4!' } } },
+        { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+        { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 10 } } },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ]);
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p1-03-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    const sid = 'sess_seq_drift_check';
+    // Pre-fold seq 1-2 so encodeAnthropicMessages merges folded block (user) + seq 3 (user),
+    // reducing outbound wire message count vs original 7 raw messages!
+    const rawTimeline = [
+      { id: 'm1', seq: 1, role: 'user' as const, parts: [{ type: 'text' as const, text: 'MSG_1_OLD' }] },
+      { id: 'm2', seq: 2, role: 'assistant' as const, parts: [{ type: 'text' as const, text: 'MSG_2_OLD' }] },
+      { id: 'm3', seq: 3, role: 'user' as const, parts: [{ type: 'text' as const, text: 'MSG_3_KEEP' }] },
+      { id: 'm4', seq: 4, role: 'assistant' as const, parts: [{ type: 'text' as const, text: 'TARGET_SEQ_4_MARKER' }] },
+      { id: 'm5', seq: 5, role: 'user' as const, parts: [{ type: 'text' as const, text: 'MSG_5_KEEP' }] },
+      { id: 'm6', seq: 6, role: 'assistant' as const, parts: [{ type: 'text' as const, text: 'MSG_6_KEEP' }] },
+      { id: 'm7', seq: 7, role: 'user' as const, parts: [{ type: 'text' as const, text: 'Please fold seq 4' }] },
+    ];
+    proxy.engine.fold(sid, rawTimeline, [{ startSeq: 1, endSeq: 2, topic: 'Earlier 1-2', summary: 'Earlier work' }]);
+
+    const resp = await fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': sid },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        stream: true,
+        messages: rawTimeline.map((m) => ({
+          role: m.role,
+          content: [{ type: 'text', text: (m.parts[0] as { text: string }).text }],
+        })),
+      }),
+    });
+
+    expect(resp.status).toBe(200);
+    const sse = await resp.text();
+    expect(sse).toContain('Done folding seq 4!');
+    expect(anthCalls).toBe(3);
+
+    // Verify SQLite folded block 4-4 archived TARGET_SEQ_4_MARKER (and NOT MSG_5_KEEP or MSG_6_KEEP!)
+    const blocks = proxy.engine.store.listBlocks(sid);
+    const blk4 = blocks.find((b) => b.topic === 'Folded Target 4');
+    expect(blk4).toBeTruthy();
+    expect(blk4!.originalMessagesJson).toContain('TARGET_SEQ_4_MARKER');
+    expect(blk4!.originalMessagesJson).not.toContain('MSG_5_KEEP');
+    expect(blk4!.originalMessagesJson).not.toContain('MSG_6_KEEP');
+
+    // Verify Loop 3 outbound messages replaced TARGET_SEQ_4_MARKER with the summary while keeping MSG_5_KEEP & MSG_6_KEEP
+    const loop3Str = JSON.stringify(anthLoop3Body!.messages);
+    expect(loop3Str).toContain('Folded Target 4');
+    expect(loop3Str).not.toContain('TARGET_SEQ_4_MARKER');
+    expect(loop3Str).toContain('MSG_5_KEEP');
+    expect(loop3Str).toContain('MSG_6_KEEP');
+  });
+
+  it('P1-08 & P1-09: Gemini strips late ctx_status after visible text, preserves thoughtSignature on mixed turn, and delivers pendingNotes on functionResponse-only tail', async () => {
+    let callCount = 0;
+    let turn2Body: Record<string, unknown> | null = null;
+    let turn3Body: Record<string, unknown> | null = null;
+
+    const upstream = await startMockUpstream((_req, body, res) => {
+      callCount++;
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+
+      if (callCount === 1) {
+        // Turn 1: visible text enters passthrough FIRST, THEN late ctx_status arrives in chunk 2!
+        res.write(
+          `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ text: 'Working on it...' }] } }] } })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_late_st', name: 'ctx_status', args: {} } }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 15 } } })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+
+      if (callCount === 2) {
+        // Turn 2 (functionResponse-only tail!): receives queued pendingNotes from Turn 1,
+        // and emits mixed turn where ctx_cache carries thoughtSignature BEFORE host read_file!
+        turn2Body = parsed;
+        res.write(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [
+                {
+                  content: {
+                    role: 'model',
+                    parts: [
+                      { functionCall: { id: 'fc_mix_loom', name: 'ctx_cache', args: {} }, thoughtSignature: 'SIG_CARRY_ME' },
+                      { functionCall: { id: 'fc_mix_host', name: 'read_file', args: { Path: '/tmp/a.ts' } } },
+                    ],
+                  },
+                  finishReason: 'STOP',
+                },
+              ],
+            },
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+
+      turn3Body = parsed;
+      res.write(
+        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ text: 'All good!' }] }, finishReason: 'STOP' }] } })}\n\n`,
+      );
+      res.end();
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p1-08-09-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    // Turn 1: visible text + late ctx_status -> ctx_status MUST be stripped and queued!
+    const r1 = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'gem_late_sess' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon-high',
+        request: {
+          contents: [{ role: 'user', parts: [{ text: 'Start task' }] }],
+          tools: [{ functionDeclarations: [{ name: 'read_file', description: 'read' }] }],
+        },
+      }),
+    });
+    const text1 = await r1.text();
+    expect(r1.status).toBe(200);
+    expect(text1).toContain('Working on it...');
+    expect(text1).not.toContain('ctx_status'); // Never leaked to AGY!
+
+    // Turn 2: tail message is functionResponse-only (`role: 'tool'` in canonical!) -> pendingNotes MUST attach!
+    const r2 = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'gem_late_sess' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon-high',
+        request: {
+          contents: [
+            { role: 'user', parts: [{ text: 'Start task' }] },
+            { role: 'model', parts: [{ functionCall: { id: 'fc_prev', name: 'read_file', args: { Path: '/tmp/0' } } }] },
+            { role: 'user', parts: [{ functionResponse: { id: 'fc_prev', name: 'read_file', response: { output: 'file data' } } }] },
+          ],
+          tools: [{ functionDeclarations: [{ name: 'read_file', description: 'read' }] }],
+        },
+      }),
+    });
+    const text2 = await r2.text();
+    expect(r2.status).toBe(200);
+    // Verify Turn 2 upstream received the queued ctx_status note attached onto the functionResponse tail!
+    expect(JSON.stringify(turn2Body!.request)).toContain('[ContextLoom parallel tool results]');
+    expect(JSON.stringify(turn2Body!.request)).toContain('ContextLoom Status');
+    // Verify Turn 2 stripped ctx_cache AND carried thoughtSignature onto read_file!
+    expect(text2).not.toContain('ctx_cache');
+    expect(text2).toContain('read_file');
+    expect(text2).toContain('SIG_CARRY_ME');
+
+    // Turn 3: functionResponse-only tail receives queued ctx_cache note from Turn 2
+    const r3 = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'gem_late_sess' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon-high',
+        request: {
+          contents: [
+            { role: 'user', parts: [{ text: 'Start task' }] },
+            { role: 'model', parts: [{ functionCall: { id: 'fc_mix_host', name: 'read_file', args: { Path: '/tmp/a.ts' } }, thoughtSignature: 'SIG_CARRY_ME' }] },
+            { role: 'user', parts: [{ functionResponse: { id: 'fc_mix_host', name: 'read_file', response: { output: 'a.ts contents' } } }] },
+          ],
+        },
+      }),
+    });
+    expect(r3.status).toBe(200);
+    await r3.text();
+    expect(JSON.stringify(turn3Body!.request)).toContain('ctx_cache');
+  });
+
+  it('P1-11: does NOT execute or persist ctx_ledger mutations when Anthropic SSE emits an error event', async () => {
+    let calls = 0;
+    const upstream = await startMockUpstream((_req, _body, res) => {
+      calls++;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_err', usage: { input_tokens: 100, output_tokens: 1 } } })}\n\n`,
+      );
+      res.write(
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_led', name: 'ctx_ledger', input: {} } })}\n\n`,
+      );
+      res.write(
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"action":"add","kind":"objective","text":"SHOULD_NOT_PERSIST"}' } })}\n\n`,
+      );
+      res.write(
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      );
+      res.write(
+        `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } })}\n\n`,
+      );
+      res.end();
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p1-11-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    const resp = await fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'sess_err_guard' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        stream: true,
+        messages: [{ role: 'user', content: 'Do task' }],
+      }),
+    });
+    const text = await resp.text();
+    expect(calls).toBe(1); // Must NOT loop upstream again after stream error!
+    expect(text).toContain('overloaded_error');
+    const ledgerItems = proxy.engine.store.listLedger('sess_err_guard');
+    expect(ledgerItems.some((item) => item.text.includes('SHOULD_NOT_PERSIST'))).toBe(false);
+  });
+
+  it('P1-12: Anthropic non-streaming upstream POST error mid-response is NOT replayed a second time', async () => {
+    let postCount = 0;
+    const upstream = await startMockUpstream((_req, _body, res) => {
+      postCount++;
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '600' });
+      res.write('{"id":"msg_half","content":[');
+      setTimeout(() => res.socket?.destroy(), 20);
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p1-12-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+      maxPreFirstByteRetries: 0,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    const resp = await fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        stream: false,
+        messages: [{ role: 'user', content: 'Single shot' }],
+      }),
+    });
+
+    expect(resp.status).toBe(502);
+    await resp.text();
+    expect(postCount).toBe(1); // Strictly sent ONCE — never replayed!
+  });
+
+  it('P1-15, P1-16, P1-13 & P2-01: /v1/embeddings passes through untouched, non-loop endpoints get no ctx_* tools, previous_response_id preserves function_call_output, and OpenAI Chat usage is recorded accurately', async () => {
+    const received: Array<{ path: string; raw: string }> = [];
+
+    const upstream = await startMockUpstream((req, body, res) => {
+      const p = req.url ?? '';
+      received.push({ path: p, raw: body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (p.includes('/embeddings')) {
+        res.end(JSON.stringify({ data: [{ embedding: [0.1, 0.2] }] }));
+        return;
+      }
+      if (p.includes('/chat/completions')) {
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl_1',
+            choices: [{ message: { role: 'assistant', content: 'ok' } }],
+            usage: { prompt_tokens: 10000, completion_tokens: 250, prompt_tokens_details: { cached_tokens: 8000 } },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ id: 'resp_ok' }));
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p1-15-16-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    // 1. /v1/embeddings MUST pass through verbatim (not rewritten or cleared!)
+    const embPayload = JSON.stringify({ model: 'text-embedding-3-small', input: ['hello', 'world'] });
+    const rEmb = await fetch(`${proxy.url}/v1/embeddings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: embPayload,
+    });
+    expect(rEmb.status).toBe(200);
+    expect(received[0]!.raw).toBe(embPayload);
+
+    // 2. OpenAI Responses with previous_response_id: NO ctx_* tools injected AND function_call_output preserved!
+    const rResp = await fetch(`${proxy.url}/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'codex/gpt-6.3-astra',
+        previous_response_id: 'resp_prev_99',
+        input: [{ type: 'function_call_output', call_id: 'call_prev_1', output: 'tool result from prev turn' }],
+      }),
+    });
+    expect(rResp.status).toBe(200);
+    const forwardedResp = JSON.parse(received[1]!.raw) as Record<string, unknown>;
+    expect(forwardedResp.tools).toBeUndefined();
+    expect(JSON.stringify(forwardedResp.input)).toContain('call_prev_1');
+
+    // 3. OpenAI Chat: NO ctx_* tools injected AND usage parsed accurately (input=2000, cached=8000, output=250)
+    const rChat = await fetch(`${proxy.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'oai_chat_sess' },
+      body: JSON.stringify({
+        model: 'gpt-6.3-astra',
+        messages: [{ role: 'user', content: 'hello chat' }],
+      }),
+    });
+    expect(rChat.status).toBe(200);
+    const forwardedChat = JSON.parse(received[2]!.raw) as Record<string, unknown>;
+    expect(forwardedChat.tools).toBeUndefined();
+    const chatUsage = proxy.engine.cache.getSummary('oai_chat_sess');
+    expect(chatUsage.totalRequests).toBe(1);
+    expect(chatUsage.totalInputTokens).toBe(2000);
+    expect(chatUsage.totalCachedTokens).toBe(8000);
+    expect(chatUsage.totalOutputTokens).toBe(250);
+
+    // 4. Gemini non-SSE generateContent JSON: NO ctx_* tools injected!
+    const rGemNonSse = await fetch(`${proxy.url}/v1internal:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon-high',
+        request: { contents: [{ role: 'user', parts: [{ text: 'non-sse json' }] }] },
+      }),
+    });
+    expect(rGemNonSse.status).toBe(200);
+    const forwardedGem = JSON.parse(received[3]!.raw) as { request: Record<string, unknown> };
+    expect(forwardedGem.request.tools).toBeUndefined();
+  });
+
+  it('P1-17, P2-10, P2-14 & P2-16: CloudCode sessionId isolation, host compress alias protection, full model config override, and malformed target URL returns 400 safely', async () => {
+    const upstream = await startMockUpstream((req, _body, res) => {
+      if ((req.url ?? '').includes('/v1/messages')) {
+        // Model calls host-declared `compress` tool -> must pass through to client, NOT be hijacked as ctx_fold!
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(
+          `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_cmp', usage: { input_tokens: 50, output_tokens: 1 } } })}\n\n`,
+        );
+        res.write(
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_cmp', name: 'compress', input: {} } })}\n\n`,
+        );
+        res.write(
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"file":"a.zip"}' } })}\n\n`,
+        );
+        res.write(
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+        );
+        res.write(
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 10 } })}\n\n`,
+        );
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(
+        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] } })}\n\n`,
+      );
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p1-17-2-16-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    // 1. P1-17: Two CloudCode requests with identical first prompt but distinct request.sessionId get distinct sessions
+    for (const sid of ['cloud_s_alpha', 'cloud_s_beta']) {
+      const r = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gemini-4-neon-high',
+          request: {
+            sessionId: sid,
+            contents: [{ role: 'user', parts: [{ text: 'Exact same first prompt' }] }],
+          },
+        }),
+      });
+      expect(r.status).toBe(200);
+      await r.text();
+    }
+    const statsJson = (await (await fetch(`${proxy.url}/__loom/stats`)).json()) as { sessions: string[] };
+    expect(statsJson.sessions).toContain('gem_cloud_s_alpha');
+    expect(statsJson.sessions).toContain('gem_cloud_s_beta');
+
+    // 2. P2-14: Host-declared `compress` tool is NOT hijacked as ctx_fold
+    const rCmp = await fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        stream: true,
+        messages: [{ role: 'user', content: 'Zip the file' }],
+        tools: [{ name: 'compress', description: 'Zip archive tool', input_schema: { type: 'object' } }],
+      }),
+    });
+    const cmpSse = await rCmp.text();
+    expect(rCmp.status).toBe(200);
+    expect(cmpSse).toContain('"name":"compress"');
+    expect(cmpSse).toContain('tu_cmp');
+
+    // 3. P2-16: Malformed target URL returns HTTP 400 cleanly and server stays alive
+    const rBadUrl = await fetch(`${proxy.url}/loom/http://[::1:bad-url`, { method: 'GET' });
+    expect(rBadUrl.status).toBe(400);
+    const rHealth = await fetch(`${proxy.url}/__loom/health`);
+    expect(rHealth.status).toBe(200);
+
+    // 4. P2-10: resolveModelEngineConfig returns full merged per-model overrides
+    const baseCfg = loadProxyConfig();
+    const gemResolved = resolveModelEngineConfig(baseCfg, 'gemini-4-neon-high');
+    expect(gemResolved.contextWindowTokens).toBe(512_000);
+    expect(gemResolved.softWatermarkRatio).toBe(0.58);
+    expect(gemResolved.epochMinSavingsTokens).toBe(28_000);
+    const claude1m = resolveModelEngineConfig(baseCfg, 'claude-sonnet-4-6', {
+      'anthropic-beta': 'context-1m-2025-08-07',
+    });
+    expect(claude1m.contextWindowTokens).toBe(1_000_000);
+    expect(claude1m.softWatermarkRatio).toBe(0.65);
+  });
+
+  it('P1-09 (MAX_TOOL_LOOPS) & P1-23: Gemini synthesizes non-empty text at loop cap and proxy bounds tracked sessions to 32', async () => {
+    const upstream = await startMockUpstream((req, _body, res) => {
+      if ((req.url ?? '').includes('streamGenerateContent')) {
+        // Always emit pure ctx_status so loop reaches MAX_TOOL_LOOPS
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [
+                {
+                  content: { role: 'model', parts: [{ functionCall: { id: 'fc_loop', name: 'ctx_status', args: {} } }] },
+                  finishReason: 'STOP',
+                },
+              ],
+            },
+          })}\n\n`,
+        );
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'ok' }));
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-p1-09-23-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream.url,
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    // 1. Gemini MAX_TOOL_LOOPS terminal frame must carry non-empty fallback text, not empty parts: []
+    const rCap = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'gem_cap_sess' },
+      body: JSON.stringify({
+        model: 'gemini-4-neon-high',
+        request: { contents: [{ role: 'user', parts: [{ text: 'Loop forever' }] }] },
+      }),
+    });
+    expect(rCap.status).toBe(200);
+    const capText = await rCap.text();
+    expect(capText).toContain('Context Loom tool loop limit reached');
+    expect(capText).not.toContain('"parts":[]');
+    expect(capText).not.toContain('functionCall');
+
+    // 2. P1-23: Sending 40 distinct sessions must keep tracked session count bounded at 32
+    for (let i = 0; i < 40; i++) {
+      const r = await fetch(`${proxy.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-loom-session': `lru_sess_${i}` },
+        body: JSON.stringify({
+          model: 'gpt-6.3-astra',
+          messages: [{ role: 'user', content: `turn ${i}` }],
+        }),
+      });
+      expect(r.status).toBe(200);
+      await r.text();
+    }
+    const statsJson = (await (await fetch(`${proxy.url}/__loom/stats`)).json()) as { sessions: string[] };
+    expect(statsJson.sessions.length).toBe(32);
+    expect(statsJson.sessions).not.toContain('lru_sess_0');
+    expect(statsJson.sessions).toContain('lru_sess_39');
+  });
+
+  it('re-audit regressions: Gemini/Anthropic abnormal finish never executes ctx_ledger (P1-11), OpenAI conversation continuity (P1-13) & upstream session isolation (P1-17)', async () => {
+    let gemCalls = 0;
+    let anthCalls = 0;
+    const receivedOpenAIInputs: unknown[] = [];
+
+    const upstream1 = await startMockUpstream((req, body, res) => {
+      if (req.url?.includes('streamGenerateContent')) {
+        gemCalls++;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        // Emit ctx_ledger call with abnormal finishReason: MALFORMED_FUNCTION_CALL (must NOT execute or loop!)
+        res.write(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [
+                {
+                  content: {
+                    role: 'model',
+                    parts: [{ functionCall: { id: 'fc_bad', name: 'ctx_ledger', args: { action: 'add', kind: 'decision', text: 'SHOULD_NOT_PERSIST_GEM' } } }],
+                  },
+                  finishReason: 'MALFORMED_FUNCTION_CALL',
+                },
+              ],
+            },
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+
+      if (req.url?.endsWith('/v1/messages')) {
+        anthCalls++;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        // Emit ctx_ledger call with stop_reason: max_tokens (must NOT execute or loop!)
+        const events = [
+          { event: 'message_start', data: { type: 'message_start', message: { id: 'm_trunc', type: 'message', role: 'assistant', usage: { input_tokens: 50, output_tokens: 1 } } } },
+          { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_bad', name: 'ctx_ledger', input: {} } } },
+          { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ action: 'add', kind: 'decision', text: 'SHOULD_NOT_PERSIST_ANTH' }) } } },
+          { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+          { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 20 } } },
+          { event: 'message_stop', data: { type: 'message_stop' } },
+        ];
+        for (const ev of events) res.write(`event: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`);
+        res.end();
+        return;
+      }
+
+      if (req.url?.endsWith('/v1/responses')) {
+        const parsed = JSON.parse(body);
+        receivedOpenAIInputs.push(parsed.input);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'resp_conv', output: [] }));
+        return;
+      }
+
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    cleanups.push(() => new Promise<void>((r) => upstream1.server.close(() => r())));
+
+    const upstream2 = await startMockUpstream((_req, _body, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'resp_u2', output: [] }));
+    });
+    cleanups.push(() => new Promise<void>((r) => upstream2.server.close(() => r())));
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-reaudit-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: tmpDir,
+      defaultUpstream: upstream1.url,
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    // 1. P1-11 Gemini abnormal finishReason
+    const rGem = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'sess_gem_abn' },
+      body: JSON.stringify({ model: 'gemini-4-neon-high', request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } }),
+    });
+    await rGem.text();
+    expect(gemCalls).toBe(1);
+    expect(proxy.engine.ledger.list('sess_gem_abn').some((e) => e.text.includes('SHOULD_NOT_PERSIST_GEM'))).toBe(false);
+
+    // 2. P1-11 Anthropic max_tokens stop_reason
+    const rAnth = await fetch(`${proxy.url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-loom-session': 'sess_anth_abn' },
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    await rAnth.text();
+    expect(anthCalls).toBe(1);
+    expect(proxy.engine.ledger.list('sess_anth_abn').some((e) => e.text.includes('SHOULD_NOT_PERSIST_ANTH'))).toBe(false);
+
+    // 3. P1-13 OpenAI Responses with string `conversation` AND object `conversation: { id }` keeps orphan function_call_output
+    for (const conv of ['conv_str_1', { id: 'conv_obj_2' }]) {
+      const rConv = await fetch(`${proxy.url}/v1/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gpt-6.3-astra',
+          conversation: conv,
+          input: [{ type: 'function_call_output', call_id: 'remote_call_1', output: 'remote tool output' }],
+        }),
+      });
+      expect(rConv.status).toBe(200);
+      await rConv.text();
+    }
+    expect(receivedOpenAIInputs.length).toBe(2);
+    expect((receivedOpenAIInputs[0] as Array<Record<string, unknown>>).length).toBe(1);
+    expect((receivedOpenAIInputs[1] as Array<Record<string, unknown>>).length).toBe(1);
+
+    // 4. P1-17 Same first prompt across distinct upstreams gets distinct sessions
+    for (const up of [upstream1.url, upstream2.url]) {
+      const rUp = await fetch(`${proxy.url}/loom/${up}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-6.2-sol', messages: [{ role: 'user', content: 'Same greeting across upstreams' }] }),
+      });
+      expect(rUp.status).toBe(200);
+      await rUp.text();
+    }
+    const statsJson = (await (await fetch(`${proxy.url}/__loom/stats`)).json()) as { sessions: string[] };
+    const convSessions = statsJson.sessions.filter((s) => s.includes('conv_str_1') || s.includes('conv_obj_2'));
+    expect(convSessions.length).toBe(2);
+    const fallbackSessions = statsJson.sessions.filter((s) => s.startsWith('sess_') && !s.includes('abn'));
+    expect(fallbackSessions.length).toBe(2);
   });
 });

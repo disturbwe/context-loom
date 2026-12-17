@@ -36,15 +36,41 @@ export function unwrapGeminiBody(
   return { inner: payload as GeminiRequestBody, wrapped: false };
 }
 
+const SYNTHETIC_CALL_ID_PREFIX = '__loom_syn_';
+
+function isSyntheticCallId(callId: string | undefined): boolean {
+  return Boolean(callId && callId.startsWith(SYNTHETIC_CALL_ID_PREFIX));
+}
+
+function isGeminiResponseError(respVal: unknown): boolean {
+  if (!respVal || typeof respVal !== 'object' || Array.isArray(respVal)) return false;
+  const obj = respVal as Record<string, unknown>;
+  if (!('error' in obj)) return false;
+  return obj.error !== undefined && obj.error !== null && obj.error !== false;
+}
+
+function extractGeminiResponseContent(respVal: unknown): string {
+  if (typeof respVal === 'string') return respVal;
+  if (respVal && typeof respVal === 'object' && !Array.isArray(respVal)) {
+    const obj = respVal as Record<string, unknown>;
+    if (typeof obj.output === 'string') return obj.output;
+    if (typeof obj.result === 'string') return obj.result;
+    if (typeof obj.error === 'string') return obj.error;
+  }
+  return JSON.stringify(respVal ?? {});
+}
+
 /**
  * Decode Gemini / CloudCode `contents[]` into CanonicalMessage[] while preserving
- * `thought: true` + `thoughtSignature` verbatim on both reasoning and functionCall parts.
+ * `thought: true` + `thoughtSignature`, `fileData`, `executableCode`, `functionResponse`
+ * structures verbatim and pairing parallel no-ID functionCalls 1:1 in FIFO order.
  */
 export function decodeGeminiContents(body: GeminiRequestBody): CanonicalMessage[] {
   const contents = Array.isArray(body.contents) ? body.contents : [];
   const out: CanonicalMessage[] = [];
+  const pendingNoIdByName = new Map<string, string[]>();
   let seq = 1;
-  let synthCallIdx = 0;
+  let synCounter = 0;
 
   for (const entry of contents) {
     if (!entry || typeof entry !== 'object') continue;
@@ -71,13 +97,22 @@ export function decodeGeminiContents(body: GeminiRequestBody): CanonicalMessage[
       if (p.functionCall && typeof p.functionCall === 'object') {
         const fc = p.functionCall as Record<string, unknown>;
         const name = String(fc.name ?? 'tool');
-        const callId = typeof fc.id === 'string' ? fc.id : `${name}_${++synthCallIdx}`;
+        const wireId = typeof fc.id === 'string' && fc.id.length > 0 ? fc.id : undefined;
+        let callId: string;
+        if (wireId) {
+          callId = wireId;
+        } else {
+          callId = `${SYNTHETIC_CALL_ID_PREFIX}${++synCounter}_${name}`;
+          const queue = pendingNoIdByName.get(name) ?? [];
+          queue.push(callId);
+          pendingNoIdByName.set(name, queue);
+        }
         parts.push({
           type: 'tool_call',
           callId,
           name,
           argsJson: JSON.stringify(fc.args ?? {}),
-          rawVendor: p, // preserves thoughtSignature if attached on the same part!
+          rawVendor: p, // preserves thoughtSignature and original absence/presence of id
         });
         continue;
       }
@@ -85,19 +120,24 @@ export function decodeGeminiContents(body: GeminiRequestBody): CanonicalMessage[
       if (p.functionResponse && typeof p.functionResponse === 'object') {
         const fr = p.functionResponse as Record<string, unknown>;
         const name = String(fr.name ?? 'tool');
-        const callId = typeof fr.id === 'string' ? fr.id : `${name}_${synthCallIdx}`;
+        const wireId = typeof fr.id === 'string' && fr.id.length > 0 ? fr.id : undefined;
+        let callId: string;
+        if (wireId) {
+          callId = wireId;
+        } else {
+          const queue = pendingNoIdByName.get(name);
+          const matched = queue && queue.length > 0 ? queue.shift() : undefined;
+          callId = matched ?? `${SYNTHETIC_CALL_ID_PREFIX}unmatched_${++synCounter}_${name}`;
+        }
         const respVal = fr.response;
-        const content =
-          typeof respVal === 'string'
-            ? respVal
-            : respVal && typeof respVal === 'object' && typeof (respVal as Record<string, unknown>).output === 'string'
-              ? String((respVal as Record<string, unknown>).output)
-              : JSON.stringify(respVal ?? {});
+        const isError = isGeminiResponseError(respVal);
+        const content = extractGeminiResponseContent(respVal);
         parts.push({
           type: 'tool_result',
           callId,
           name,
           content,
+          isError,
           rawVendor: p,
         });
         continue;
@@ -105,16 +145,29 @@ export function decodeGeminiContents(body: GeminiRequestBody): CanonicalMessage[
 
       if (p.inlineData && typeof p.inlineData === 'object') {
         const idata = p.inlineData as Record<string, unknown>;
-        parts.push({
-          type: 'image',
-          mimeType: String(idata.mimeType ?? 'image/png'),
-          dataBase64: typeof idata.data === 'string' ? idata.data : undefined,
-        });
+        const mimeType = String(idata.mimeType ?? 'image/png');
+        if (mimeType.startsWith('image/')) {
+          parts.push({
+            type: 'image',
+            mimeType,
+            dataBase64: typeof idata.data === 'string' ? idata.data : undefined,
+            rawVendor: p,
+          });
+        } else {
+          // Non-image inlineData (PDF/audio/video): preserve losslessly via rawVendor
+          parts.push({ type: 'text', text: '', rawVendor: p });
+        }
         continue;
       }
 
       if (typeof p.text === 'string') {
-        parts.push({ type: 'text', text: p.text });
+        parts.push({ type: 'text', text: p.text, rawVendor: p });
+        continue;
+      }
+
+      // Lossless passthrough for fileData (PDF/audio/video), executableCode, codeExecutionResult, or future parts
+      if (Object.keys(p).length > 0) {
+        parts.push({ type: 'text', text: '', rawVendor: p });
       }
     }
 
@@ -145,11 +198,24 @@ export function encodeGeminiContents(
 
     for (const p of msg.parts) {
       switch (p.type) {
-        case 'text':
+        case 'text': {
+          const raw = p.rawVendor;
+          if (raw && typeof raw === 'object') {
+            if (typeof raw.text === 'string' && raw.thought !== true) {
+              parts.push(raw.text === p.text ? raw : { ...raw, text: p.text });
+              break;
+            }
+            if (!('text' in raw) && p.text === '') {
+              // Lossless passthrough for fileData / executableCode / codeExecutionResult / unknown parts
+              parts.push(raw);
+              break;
+            }
+          }
           parts.push({ text: p.text });
           break;
+        }
         case 'reasoning':
-          if (p.rawVendor) {
+          if (p.rawVendor && typeof p.rawVendor.text === 'string' && p.rawVendor.text === p.text) {
             parts.push(p.rawVendor);
           } else {
             parts.push({
@@ -169,27 +235,62 @@ export function encodeGeminiContents(
             } catch {
               args = { raw: p.argsJson };
             }
-            parts.push({ functionCall: { id: p.callId, name: p.name, args } });
+            const fc: Record<string, unknown> = { name: p.name, args };
+            if (p.callId && !isSyntheticCallId(p.callId)) {
+              fc.id = p.callId;
+            }
+            parts.push({ functionCall: fc });
           }
           break;
         }
         case 'tool_result': {
-          // If masked or synthesized, emit updated content while preserving id/name shape
+          if (!p.maskedObsId && p.rawVendor) {
+            parts.push(p.rawVendor);
+            break;
+          }
+          // Masked or synthesized tool_result: preserve original functionResponse envelope
+          // (attachments `parts`, extra response keys, scheduling/willContinue, and original id presence/absence).
           const existingFr = (p.rawVendor?.functionResponse as Record<string, unknown> | undefined) ?? {};
-          parts.push({
-            functionResponse: {
-              ...(typeof existingFr.id === 'string' || p.callId ? { id: existingFr.id ?? p.callId } : {}),
-              name: p.name,
-              response: { output: p.content },
-            },
-          });
+          const existingResp =
+            existingFr.response && typeof existingFr.response === 'object'
+              ? { ...(existingFr.response as Record<string, unknown>) }
+              : {};
+          const wireId =
+            typeof existingFr.id === 'string' && existingFr.id.length > 0
+              ? existingFr.id
+              : p.callId && !isSyntheticCallId(p.callId)
+                ? p.callId
+                : undefined;
+          if (p.isError) {
+            delete existingResp.output;
+            existingResp.error = p.content;
+          } else {
+            delete existingResp.error;
+            existingResp.output = p.content;
+          }
+          const nextFr: Record<string, unknown> = {
+            ...existingFr,
+            name: p.name,
+            response: existingResp,
+          };
+          if (wireId) {
+            nextFr.id = wireId;
+          } else {
+            delete nextFr.id;
+          }
+          const outerPart = p.rawVendor ? { ...p.rawVendor, functionResponse: nextFr } : { functionResponse: nextFr };
+          parts.push(outerPart);
           break;
         }
         case 'image':
-          if (p.dataBase64) {
+          if (p.blobRef && !p.dataBase64) {
+            parts.push({ text: `[ContextLoom archived image: ${p.blobRef}]` });
+          } else if (p.rawVendor) {
+            parts.push(p.rawVendor);
+          } else if (p.dataBase64) {
             parts.push({ inlineData: { mimeType: p.mimeType, data: p.dataBase64 } });
-          } else {
-            parts.push({ text: `[ContextLoom archived image: ${p.blobRef ?? p.uri ?? p.mimeType}]` });
+          } else if (p.uri) {
+            parts.push({ fileData: { mimeType: p.mimeType, fileUri: p.uri } });
           }
           break;
       }

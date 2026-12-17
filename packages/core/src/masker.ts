@@ -10,34 +10,145 @@ import type {
   ToolResultPart,
 } from './types.js';
 
-function deterministicObsId(sessionId: string, callId: string, toolName: string, content: string): string {
-  const anchor =
-    callId && !callId.startsWith('p')
-      ? `call:${callId}:${toolName}`
-      : `hash:${toolName}:${createHash('sha256').update(content).digest('hex').slice(0, 16)}`;
-  const hash = createHash('sha256').update(`${sessionId}:${anchor}`).digest('hex').slice(0, 8);
-  return `obs_${hash}`;
+function computeImageSig(images?: readonly ImagePart[]): string {
+  if (!images || images.length === 0) return '';
+  const h = createHash('sha256');
+  h.update(`n:${images.length}\0`);
+  for (const img of images) {
+    h.update(`${img.mimeType || ''}\0${img.uri || ''}\0${img.blobRef || ''}\0`);
+    if (img.dataBase64) {
+      h.update(createHash('sha256').update(img.dataBase64).digest('hex'));
+    }
+    h.update('\0');
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+/**
+ * Content-addressed deterministic observation ID.
+ * Hashes (sessionId, toolName, callTarget, content, isError, imageSig, extraRawSig) so:
+ * - synthetic/reused callIds (e.g. `read_1`) never collide across different tool outputs;
+ * - identical outputs from distinct targets (e.g. `read(foo.txt)` vs `read(bar.txt)`) never share the wrong source path!
+ */
+function deterministicObsId(
+  sessionId: string,
+  toolName: string,
+  content: string,
+  isError?: boolean,
+  images?: readonly ImagePart[],
+  callTarget?: string,
+  rawVendor?: Record<string, unknown>,
+): string {
+  const imageSig = computeImageSig(images);
+  const fr = rawVendor?.functionResponse as Record<string, unknown> | undefined;
+  const extraRawSig =
+    fr &&
+    (Array.isArray(fr.parts) ||
+      (fr.response &&
+        typeof fr.response === 'object' &&
+        Object.keys(fr.response as Record<string, unknown>).some((k) => k !== 'output' && k !== 'error')))
+      ? createHash('sha256').update(JSON.stringify(fr)).digest('hex').slice(0, 12)
+      : '';
+  const h = createHash('sha256');
+  h.update(`${sessionId.length}:${sessionId}\0`);
+  h.update(`${toolName.length}:${toolName}\0`);
+  h.update(`tgt:${callTarget ?? ''}\0`);
+  h.update(`${content.length}:${content}\0`);
+  h.update(`err:${isError ? '1' : '0'}\0`);
+  h.update(`img:${imageSig}\0`);
+  h.update(`ext:${extraRawSig}\0`);
+  return `obs_${h.digest('hex').slice(0, 8)}`;
+}
+
+function formatConciseTarget(raw: string, isPath: boolean): string {
+  const maxLen = 56;
+  if (raw.length <= maxLen) return raw;
+  if (isPath) {
+    const normalized = raw.replace(/\\/g, '/');
+    const segs = normalized.split('/').filter(Boolean);
+    if (segs.length >= 2) {
+      let tail = segs[segs.length - 1]!;
+      for (let idx = segs.length - 2; idx >= 0; idx--) {
+        const candidate = `${segs[idx]}/${tail}`;
+        if (candidate.length + 4 <= maxLen) {
+          tail = candidate;
+        } else {
+          break;
+        }
+      }
+      if (tail.length + 4 <= maxLen) {
+        return `.../${tail}`;
+      }
+      return `${tail.slice(0, maxLen - 1)}…`;
+    }
+  }
+  return `${raw.slice(0, maxLen - 1)}…`;
+}
+
+function extractCallTarget(argsJson: string): string | undefined {
+  if (!argsJson) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(argsJson);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  const pathKeys = new Set(['path', 'file_path', 'filePath', 'Path']);
+  const candidateKeys = [
+    'path',
+    'file_path',
+    'filePath',
+    'Path',
+    'command',
+    'CommandLine',
+    'cmd',
+    'query',
+    'url',
+    'uri',
+    'target',
+  ];
+  for (const key of candidateKeys) {
+    const val = obj[key];
+    if (typeof val !== 'string') continue;
+    const trimmed = val.trim().replace(/\s+/g, ' ');
+    if (!trimmed) continue;
+    return formatConciseTarget(trimmed, pathKeys.has(key));
+  }
+  return undefined;
 }
 
 /**
  * Head + tail preview so command errors / exit summaries at the bottom remain visible
  * in the 1-line stub without requiring an extra ctx_restore round-trip.
  */
-function summarizeObservationLine(toolName: string, content: string, isError?: boolean): string {
+function summarizeObservationLine(
+  toolName: string,
+  content: string,
+  isError?: boolean,
+  callTarget?: string,
+  imageCount = 0,
+): string {
   const nonEmpty = content
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
   const lineCount = content ? content.split('\n').length : 0;
   const statusTag = isError ? 'ERR' : 'OK';
+  const imgSuffix = imageCount > 0 ? `, +${imageCount}img` : '';
+  const targetSuffix = callTarget ? ` (${callTarget})` : '';
 
   if (nonEmpty.length === 0) {
-    return `${toolName}[${statusTag}, 0L]: (empty)`;
+    if (imageCount > 0) {
+      return `${toolName}[${statusTag}, ${imageCount} image${imageCount > 1 ? 's' : ''}]${targetSuffix}`;
+    }
+    return `${toolName}[${statusTag}, 0L]${targetSuffix}: (empty)`;
   }
 
   const head = nonEmpty[0]!.slice(0, 72);
   if (nonEmpty.length <= 2) {
-    return `${toolName}[${statusTag}, ${lineCount}L]: ${nonEmpty.join(' | ').slice(0, 140)}`;
+    return `${toolName}[${statusTag}, ${lineCount}L${imgSuffix}]${targetSuffix}: ${nonEmpty.join(' | ').slice(0, 140)}`;
   }
 
   const lastLine = nonEmpty[nonEmpty.length - 1]!.slice(0, 100);
@@ -48,9 +159,9 @@ function summarizeObservationLine(toolName: string, content: string, isError?: b
       ? `${prevLine.slice(0, remaining)} / ${lastLine}`
       : lastLine;
   if (tail === head) {
-    return `${toolName}[${statusTag}, ${lineCount}L]: ${head}`;
+    return `${toolName}[${statusTag}, ${lineCount}L${imgSuffix}]${targetSuffix}: ${head}`;
   }
-  return `${toolName}[${statusTag}, ${lineCount}L]: ${head} … ${tail}`;
+  return `${toolName}[${statusTag}, ${lineCount}L${imgSuffix}]${targetSuffix}: ${head} … ${tail}`;
 }
 
 function buildMaskStub(obsId: string, summaryLine: string, originalTokens: number, blobPath?: string): string {
@@ -62,6 +173,8 @@ export interface MaskApplyOptions {
   force?: boolean;
   /** Override soft watermark check using current total conversation tokens. */
   currentTotalTokens?: number;
+  /** When true, project stubs & counts in memory without persisting observations or blobs. */
+  dryRun?: boolean;
 }
 
 /**
@@ -86,9 +199,10 @@ export function applyEpochObservationMasking(
 ): { messages: CanonicalMessage[]; result: MaskEpochResult } {
   const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
 
-  // 1. Locate user turns (for stale inline-image offloading) and all tool_result coordinates
+  // 1. Locate user turns (for stale inline-image offloading), tool_call targets, and all tool_result coordinates
   const userIndices: number[] = [];
   const toolResultCoords: Array<{ msgIdx: number; partIdx: number }> = [];
+  const callTargets = new Map<string, string>();
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
@@ -96,7 +210,11 @@ export function applyEpochObservationMasking(
       userIndices.push(i);
     }
     for (let j = 0; j < msg.parts.length; j++) {
-      if (msg.parts[j]!.type === 'tool_result') {
+      const part = msg.parts[j]!;
+      if (part.type === 'tool_call' && part.callId) {
+        const target = extractCallTarget(part.argsJson);
+        if (target) callTargets.set(part.callId, target);
+      } else if (part.type === 'tool_result') {
         toolResultCoords.push({ msgIdx: i, partIdx: j });
       }
     }
@@ -114,8 +232,57 @@ export function applyEpochObservationMasking(
     existingByObsId.set(obs.obsId, obs);
   }
 
-  // 3. Pass A: Identify previously archived observations first so their already-saved raw tokens
-  // NEVER inflate effectiveCurrentTokens or the 12% dynamic cache-breakeven threshold!
+  const buildProtectedToolSet = (count: number): Set<string> => {
+    const protectedSet = new Set<string>();
+    const safeCount = Math.max(0, count);
+    for (let k = Math.max(0, toolResultCoords.length - safeCount); k < toolResultCoords.length; k++) {
+      const c = toolResultCoords[k]!;
+      protectedSet.add(`${c.msgIdx}:${c.partIdx}`);
+    }
+    return protectedSet;
+  };
+
+  // Estimate already-archived savings OUTSIDE the baseline hot window to determine whether we're under hard pressure.
+  const baseProtectedToolSet = buildProtectedToolSet(config.keepRecentToolResults);
+  let preliminaryArchivedSavings = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (msg.protected) continue;
+    for (let j = 0; j < msg.parts.length; j++) {
+      const coord = `${i}:${j}`;
+      if (baseProtectedToolSet.has(coord)) continue;
+      const part = msg.parts[j]!;
+      if (part.type !== 'tool_result' || part.maskedObsId) continue;
+      const obsId = deterministicObsId(sessionId, part.name, part.content, part.isError, part.images);
+      const archived = existingByObsId.get(obsId);
+      if (archived) {
+        preliminaryArchivedSavings += Math.max(0, archived.originalTokens - archived.stubTokens);
+      }
+    }
+  }
+
+  const rawCurrentTokens =
+    options.currentTotalTokens ?? messages.reduce((acc, m) => acc + (m.tokenEstimate ?? estimateMessageTokens(m)), 0);
+  const prelimCurrentTokens = Math.max(0, rawCurrentTokens - preliminaryArchivedSavings);
+  const softThreshold = Math.floor(config.contextWindowTokens * config.softWatermarkRatio);
+  const hardThreshold = Math.floor(config.contextWindowTokens * config.hardWatermarkRatio);
+  const underHardPressure = prelimCurrentTokens >= hardThreshold || Boolean(options.force);
+
+  // Under hard watermark (>=75%): lower min-size threshold to 500 tokens and tighten tool hot window to 8
+  // so accumulated medium tool outputs (500-1200 tok) are swept before host truncation.
+  const effectiveMinObsTokens = underHardPressure
+    ? Math.min(config.minMaskObservationTokens, 500)
+    : config.minMaskObservationTokens;
+  const keepRecentCount = underHardPressure
+    ? Math.max(0, Math.min(config.keepRecentToolResults, 8))
+    : Math.max(0, config.keepRecentToolResults);
+
+  // Hot window for tool outputs: ALWAYS checked BEFORE alreadyArchived lookup so newly replayed
+  // or repeated identical tool outputs inside the hot window remain verbatim!
+  const protectedToolSet = buildProtectedToolSet(keepRecentCount);
+
+  // 3. Pass A: Identify previously archived observations OUTSIDE the hot window so their already-saved
+  // raw tokens never inflate effectiveCurrentTokens or the 12% dynamic cache-breakeven threshold.
   interface Candidate {
     msgIdx: number;
     partIdx: number;
@@ -136,15 +303,27 @@ export function applyEpochObservationMasking(
     if (msg.protected) continue;
 
     for (let j = 0; j < msg.parts.length; j++) {
+      const coord = `${i}:${j}`;
+      if (protectedToolSet.has(coord)) continue;
+
       const part = msg.parts[j]!;
       if (part.type !== 'tool_result' || part.maskedObsId) continue;
 
-      const obsId = deterministicObsId(sessionId, part.callId || '', part.name, part.content);
+      const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+      const obsId = deterministicObsId(
+        sessionId,
+        part.name,
+        part.content,
+        part.isError,
+        part.images,
+        callTarget,
+        part.rawVendor,
+      );
       const archived = existingByObsId.get(obsId);
       if (archived) {
         const estSavings = Math.max(0, archived.originalTokens - archived.stubTokens);
         alreadyArchivedSavings += estSavings;
-        alreadyArchivedCoords.add(`${i}:${j}`);
+        alreadyArchivedCoords.add(coord);
         candidates.push({
           msgIdx: i,
           partIdx: j,
@@ -159,29 +338,7 @@ export function applyEpochObservationMasking(
     }
   }
 
-  const rawCurrentTokens =
-    options.currentTotalTokens ?? messages.reduce((acc, m) => acc + (m.tokenEstimate ?? estimateMessageTokens(m)), 0);
   const currentTokens = Math.max(0, rawCurrentTokens - alreadyArchivedSavings);
-  const softThreshold = Math.floor(config.contextWindowTokens * config.softWatermarkRatio);
-  const hardThreshold = Math.floor(config.contextWindowTokens * config.hardWatermarkRatio);
-  const underHardPressure = currentTokens >= hardThreshold || Boolean(options.force);
-
-  // Under hard watermark (>=75%): lower min-size threshold to 500 tokens and tighten tool hot window to 8
-  // so accumulated medium tool outputs (500-1200 tok) are swept before host truncation.
-  const effectiveMinObsTokens = underHardPressure
-    ? Math.min(config.minMaskObservationTokens, 500)
-    : config.minMaskObservationTokens;
-  const keepRecentCount = underHardPressure
-    ? Math.max(0, Math.min(config.keepRecentToolResults, 8))
-    : Math.max(0, config.keepRecentToolResults);
-
-  // Hot window for tool outputs: ALWAYS protect the last `keepRecentCount` tool outputs
-  // (works cleanly for both multi-turn chats AND single-turn 50-tool-call deep coding runs!)
-  const protectedToolSet = new Set<string>();
-  for (let k = Math.max(0, toolResultCoords.length - keepRecentCount); k < toolResultCoords.length; k++) {
-    const c = toolResultCoords[k]!;
-    protectedToolSet.add(`${c.msgIdx}:${c.partIdx}`);
-  }
 
   // Pass B: Scan new stale candidates outside the tool hot window
   let newPotentialSavings = 0;
@@ -202,13 +359,30 @@ export function applyEpochObservationMasking(
       const lowerName = part.name.toLowerCase();
       if (exemptTools.has(lowerName) || lowerName.startsWith('ctx_') || lowerName.includes('__ctx_')) continue;
 
-      const origTokens = estimateTextTokens(part.content);
+      const inlineImageCount = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
+      const imageTokens = inlineImageCount * 1_250;
+      const origTokens = estimateTextTokens(part.content) + imageTokens;
       if (origTokens < effectiveMinObsTokens) continue;
 
-      const obsId = deterministicObsId(sessionId, part.callId || '', part.name, part.content);
-      const summaryLine = summarizeObservationLine(part.name, part.content, part.isError);
+      const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+      const obsId = deterministicObsId(
+        sessionId,
+        part.name,
+        part.content,
+        part.isError,
+        part.images,
+        callTarget,
+        part.rawVendor,
+      );
+      const summaryLine = summarizeObservationLine(
+        part.name,
+        part.content,
+        part.isError,
+        callTarget,
+        part.images?.length ?? 0,
+      );
       const stub = buildMaskStub(obsId, summaryLine, origTokens);
-      const stubTokens = estimateTextTokens(stub);
+      const stubTokens = estimateTextTokens(stub) + (part.images?.length ?? 0) * 24;
       const savings = Math.max(0, origTokens - stubTokens);
       if (savings <= 0) continue;
 
@@ -276,7 +450,9 @@ export function applyEpochObservationMasking(
       ) {
         changed = true;
         const ext = (part.mimeType.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
-        const blobPath = store.writeBlob(Buffer.from(part.dataBase64, 'base64'), ext);
+        const blobPath = options.dryRun
+          ? `<dry-run-image.${ext}>`
+          : store.writeBlob(Buffer.from(part.dataBase64, 'base64'), ext);
         const offloaded: ImagePart = {
           type: 'image',
           mimeType: part.mimeType,
@@ -294,15 +470,85 @@ export function applyEpochObservationMasking(
       if (!cand || part.type !== 'tool_result') return part;
 
       changed = true;
+
+      // Offload attached images first so their blob paths can be recorded in obs.contentText & stub
+      const attachedImagePaths: string[] = [];
+      const offloadedImages = part.images?.map((img) => {
+        if (!img.dataBase64) {
+          if (img.blobRef) attachedImagePaths.push(img.blobRef);
+          return img;
+        }
+        const ext = (img.mimeType.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+        const imgBlobPath = options.dryRun
+          ? `<dry-run-image.${ext}>`
+          : store.writeBlob(Buffer.from(img.dataBase64, 'base64'), ext);
+        attachedImagePaths.push(imgBlobPath);
+        return {
+          type: 'image' as const,
+          mimeType: img.mimeType,
+          blobRef: imgBlobPath,
+          sizeBytes: img.sizeBytes ?? Math.floor((img.dataBase64.length * 3) / 4),
+          width: img.width,
+          height: img.height,
+          rawVendor: img.rawVendor,
+        };
+      });
+
       let obs: ObservationMeta | undefined = existingByObsId.get(cand.obsId);
       if (!obs) {
-        const summaryLine = summarizeObservationLine(part.name, part.content, part.isError);
+        const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+        const baseSummaryLine = summarizeObservationLine(
+          part.name,
+          part.content,
+          part.isError,
+          callTarget,
+          part.images?.length ?? 0,
+        );
+        const summaryLine =
+          attachedImagePaths.length > 0
+            ? `${baseSummaryLine} | images=${attachedImagePaths.join(', ')}`
+            : baseSummaryLine;
+        const imageNote =
+          attachedImagePaths.length > 0
+            ? `[Attached images: ${attachedImagePaths.join(', ')}]`
+            : '';
+        // Preserve extra Gemini functionResponse.parts / non-output response metadata in archive text for ctx_restore
+        let vendorExtraNote = '';
+        const fr = part.rawVendor?.functionResponse as Record<string, unknown> | undefined;
+        if (fr && typeof fr === 'object') {
+          const extras: Record<string, unknown> = {};
+          if (Array.isArray(fr.parts) && fr.parts.length > 0) {
+            extras.parts = fr.parts;
+          }
+          if (fr.response && typeof fr.response === 'object') {
+            const extraResp: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(fr.response as Record<string, unknown>)) {
+              if (k !== 'output' && k !== 'error') extraResp[k] = v;
+            }
+            if (Object.keys(extraResp).length > 0) extras.responseExtras = extraResp;
+          }
+          if (Object.keys(extras).length > 0) {
+            vendorExtraNote = `[Preserved vendor tool metadata: ${JSON.stringify(extras)}]`;
+          }
+        }
+        const notesSuffix = [imageNote, vendorExtraNote].filter(Boolean).join('\n');
+        const archiveText =
+          notesSuffix && part.content
+            ? `${part.content}\n\n${notesSuffix}`
+            : notesSuffix || part.content;
         const blobPath =
-          Buffer.byteLength(part.content, 'utf8') > 64 * 1024
-            ? store.writeBlob(part.content, 'txt')
+          Buffer.byteLength(archiveText, 'utf8') > 64 * 1024
+            ? options.dryRun
+              ? '<dry-run-blob.txt>'
+              : store.writeBlob(archiveText, 'txt')
             : undefined;
         const stub = buildMaskStub(cand.obsId, summaryLine, cand.originalTokens, blobPath);
-        const stubTokens = estimateTextTokens(stub);
+        const stubTokens = estimateTextTokens(stub) + (part.images?.length ?? 0) * 24;
+        const inlineContentText = blobPath
+          ? imageNote
+            ? `${archiveText.slice(0, 32_000)}\n\n${imageNote}`
+            : archiveText.slice(0, 32_768)
+          : archiveText;
         const fullObs: ArchivedObservation = {
           obsId: cand.obsId,
           sessionId,
@@ -310,13 +556,15 @@ export function applyEpochObservationMasking(
           toolName: part.name,
           callId: part.callId,
           summaryLine,
-          contentText: blobPath ? part.content.slice(0, 32_768) : part.content,
+          contentText: inlineContentText,
           originalTokens: cand.originalTokens,
           stubTokens,
           blobPath,
           createdAt: Date.now(),
         };
-        store.saveObservation(fullObs);
+        if (!options.dryRun) {
+          store.saveObservation(fullObs);
+        }
         obs = fullObs;
         existingByObsId.set(obs.obsId, obs);
       }
@@ -325,18 +573,6 @@ export function applyEpochObservationMasking(
       maskedCount++;
       tokensSaved += Math.max(0, obs.originalTokens - obs.stubTokens);
       obsIds.push(obs.obsId);
-
-      const offloadedImages = part.images?.map((img) => {
-        if (!img.dataBase64) return img;
-        const ext = (img.mimeType.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
-        const blobPath = store.writeBlob(Buffer.from(img.dataBase64, 'base64'), ext);
-        return {
-          type: 'image' as const,
-          mimeType: img.mimeType,
-          blobRef: blobPath,
-          sizeBytes: img.sizeBytes ?? Math.floor((img.dataBase64.length * 3) / 4),
-        };
-      });
 
       const maskedPart: ToolResultPart = {
         ...part,
