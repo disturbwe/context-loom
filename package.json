@@ -16,7 +16,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "cli": "node packages/cli/dist/cli.js",
-    "replay": "node packages/cli/dist/cli.js replay"
+    "replay": "node packages/cli/dist/cli.js replay",
+    "bench:amnesia": "node benchmarks/amnesia-gauntlet/run.mjs verify"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
