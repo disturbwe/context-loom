@@ -276,8 +276,9 @@ export interface ContextLoomConfig {
   offloadStaleImages: boolean;
   /**
    * Automatic Tier-1 observation masking mode:
-   * - 'manual' (default): model-driven only; never silently evicts tool outputs or breaks prompt cache automatically.
-   * - 'emergency': only auto-evicts at >= emergencyWatermarkRatio (88%) to prevent hard host overflow.
+   * - 'emergency' (default): model-driven below 88% (zero surprise cache breaks); only auto-archives stale non-exempt
+   *   tool outputs at >= emergencyWatermarkRatio (88%) to prevent irreversible host native compaction.
+   * - 'manual': 100% model-driven; never auto-evicts even at >= 88%.
    * - 'auto': proactive cache-aware epoch masking above minMaskContextRatio with cooldown and path exemptions.
    */
   autoMaskMode?: AutoMaskMode;
@@ -303,7 +304,7 @@ export interface ContextLoomConfig {
 export const DEFAULT_CONFIG: ContextLoomConfig = {
   dataDir: '',
   contextWindowTokens: 200_000,
-  autoMaskMode: 'manual',
+  autoMaskMode: 'emergency',
   softWatermarkRatio: 0.55,
   hardWatermarkRatio: 0.75,
   emergencyWatermarkRatio: 0.88,

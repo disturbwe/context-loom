@@ -107,7 +107,7 @@ const TOOL_SNIPPETS: Record<string, string> = {
 };
 
 const FOLD_GUIDELINES = [
-  'Context Loom runs in model-driven mode by default: it does NOT silently auto-evict your tool outputs or break prompt cache behind your back.',
+  'Context Loom runs in model-driven mode by default (with an >=88% emergency safety net to avoid irreversible host compaction): below 88%, it does NOT silently auto-evict your tool outputs or break prompt cache behind your back.',
   'Prefer batching cleanup when context grows past ~55% (see the tail advisory or call ctx_status): use ctx_prune({ seqs }) to offload finished logs/reads or ctx_prune({ items: [{ seq, note }] }) to keep a 1-line finding inline while archiving verbatim originals in SQLite.',
   'Never prune active guidance/rules/memory files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) that you still rely on.',
   'When a multi-turn sub-task is completely done, call ctx_fold to summarize completed seq ranges while preserving exact file paths, signatures, decisions, and open objectives.',

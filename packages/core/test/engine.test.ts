@@ -1179,13 +1179,13 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
       { id: 'u2', seq: 10, role: 'user', parts: [{ type: 'text', text: 'Continue work' }] },
     ];
 
-    // 1. Default mode is 'manual': ZERO automatic masking even with large outputs
+    // 1. Default mode is 'emergency': ZERO automatic masking below 88% even with large outputs
     const mat0 = engine.materialize('s_manual', msgs);
     expect(mat0.masking.triggered).toBe(false);
     expect(mat0.masking.maskedCount).toBe(0);
     // Advisory lists heavy prunable seqs (seq 5, 7, 9) and NEVER suggests pruning AGENTS.md (seq 3)!
     const statusText = engine.formatStatus('s_manual', msgs, true);
-    expect(statusText).toContain('mode=manual');
+    expect(statusText).toContain('mode=emergency');
     expect(statusText).toContain('seq 5');
     expect(statusText).toContain('seq 7');
     expect(statusText).not.toContain('AGENTS.md');
@@ -1241,5 +1241,45 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     const autoAgents = autoMat.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
     expect(autoAgents.maskedObsId).toBeUndefined();
     expect(autoAgents.content).toBe(agentsDoc);
+
+    // 6. Default 'emergency' safety net: quiet at ~80%, fires at >=88% while still keeping AGENTS.md untouched!
+    const { engine: emEngine } = await makeTempEngine({
+      contextWindowTokens: 20_000,
+      emergencyWatermarkRatio: 0.88, // 17_600
+      keepRecentToolResults: 1,
+      minMaskObservationTokens: 500,
+      epochMinSavingsTokens: 2_000,
+    });
+    const emAgents = 'Never add unit tests for telemetry.\n'.repeat(120); // ~1.2K tok
+    const emLog = 'emergency_stale_log_entry_line_ok\n'.repeat(600); // ~6K tok
+    const baseEm: CanonicalMessage[] = [
+      { id: 'eu1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'x'.repeat(30_000) }] }, // ~8.5K tok
+      { id: 'ea1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'ec_ag', name: 'read_file', argsJson: '{"Path":"/repo/AGENTS.md"}' }] },
+      { id: 'et1', seq: 3, role: 'tool', parts: [{ type: 'tool_result', callId: 'ec_ag', name: 'read_file', content: emAgents }] },
+      { id: 'ea2', seq: 4, role: 'assistant', parts: [{ type: 'tool_call', callId: 'ec_log', name: 'bash', argsJson: '{"command":"npm test"}' }] },
+      { id: 'et2', seq: 5, role: 'tool', parts: [{ type: 'tool_result', callId: 'ec_log', name: 'bash', content: emLog }] },
+      { id: 'ea3', seq: 6, role: 'assistant', parts: [{ type: 'tool_call', callId: 'ec_hot', name: 'read_file', argsJson: '{"Path":"/repo/cur.ts"}' }] },
+      { id: 'et3', seq: 7, role: 'tool', parts: [{ type: 'tool_result', callId: 'ec_hot', name: 'read_file', content: 'hot' }] },
+    ];
+    // Below 88% (~15.8K / 20K = 79%): ZERO automatic masking!
+    const emQuiet = emEngine.materialize('s_em_guard', baseEm);
+    expect(emQuiet.masking.triggered).toBe(false);
+    expect(emQuiet.masking.maskedCount).toBe(0);
+    // Advisory cooldown: immediate second call suppresses duplicate advisory nag
+    const emQuiet2 = emEngine.materialize('s_em_guard', baseEm);
+    expect(emQuiet2.advisory).toBeUndefined();
+
+    // Cross >= 88% (~18.8K / 20K = 94%): emergency net archives emLog, preserves AGENTS.md!
+    const overCliff: CanonicalMessage[] = [
+      ...baseEm,
+      { id: 'eu2', seq: 8, role: 'user', parts: [{ type: 'text', text: 'y'.repeat(12_000) }] },
+    ];
+    const emFired = emEngine.materialize('s_em_guard', overCliff);
+    expect(emFired.masking.triggered).toBe(true);
+    expect(emFired.masking.maskedCount).toBe(1);
+    const emAgentsOut = emFired.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    const emLogOut = emFired.messages[4]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(emAgentsOut.maskedObsId).toBeUndefined();
+    expect(emLogOut.maskedObsId).toBeTruthy();
   });
 });

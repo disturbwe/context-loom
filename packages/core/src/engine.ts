@@ -26,6 +26,7 @@ export class ContextLoomEngine {
   readonly ledger: AnchoredLedger;
   readonly cache: CacheTracker;
   private readonly sessionContextWindow = new Map<string, number>();
+  private readonly lastAdvisoryMsgCount = new Map<string, number>();
 
   constructor(
     readonly store: LoomStore,
@@ -211,6 +212,17 @@ export class ContextLoomEngine {
       }
     }
 
+    // Apply per-session advisory cooldown on live materialize calls so models are not nagged on every tool step
+    if (advisory && !options?.dryRun) {
+      const lastCount = this.lastAdvisoryMsgCount.get(sessionId) ?? -999;
+      const minGap = watermarkRatio >= effectiveConfig.hardWatermarkRatio ? 8 : 14;
+      if (classified.length - lastCount < minGap) {
+        advisory = undefined;
+      } else {
+        this.lastAdvisoryMsgCount.set(sessionId, classified.length);
+      }
+    }
+
     const prefixHash = computePrefixHash(masked);
 
     return {
@@ -231,6 +243,7 @@ export class ContextLoomEngine {
     const res = commitFoldBatch(sessionId, classified, ranges, this.store, this.ledger, this.config);
     if (res.committed.length > 0) {
       this.cache.markPrefixMutated(sessionId, 'fold_repay');
+      this.lastAdvisoryMsgCount.delete(sessionId);
     }
     return res;
   }
@@ -241,6 +254,7 @@ export class ContextLoomEngine {
     const res = pruneObservations(sessionId, classified, req, this.store, this.config);
     if (res.pruned.length > 0) {
       this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
+      this.lastAdvisoryMsgCount.delete(sessionId);
     }
     return res;
   }
@@ -444,7 +458,7 @@ export class ContextLoomEngine {
         : String(matchingBlocks.length);
 
     const lines: string[] = [
-      `ContextLoom Status (session=${sessionId}, backend=${this.store.backend}, mode=${this.config.autoMaskMode ?? 'manual'})`,
+      `ContextLoom Status (session=${sessionId}, backend=${this.store.backend}, mode=${this.config.autoMaskMode ?? 'emergency'})`,
       `- Active tokens: ${formatTokenCount(mat.materializedTokens)} / ${formatTokenCount(effectiveWindow)} (${(mat.watermarkRatio * 100).toFixed(1)}%)`,
       `- Raw tokens: ${formatTokenCount(mat.originalTokens)} | Saved: ${formatTokenCount(mat.tokensSaved)}`,
       `- Archived observations: ${obs.length} | Folded blocks: ${blockSummaryCount} | Open objectives: ${openObjs.length}`,

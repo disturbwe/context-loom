@@ -283,7 +283,7 @@ export function applyEpochObservationMasking(
 ): { messages: CanonicalMessage[]; result: MaskEpochResult } {
   const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
   const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
-  const autoMode = config.autoMaskMode ?? 'manual';
+  const autoMode = config.autoMaskMode ?? 'emergency';
 
   // 1. Locate user turns (for stale inline-image offloading), tool_call targets/paths, and all tool_result coordinates
   const userIndices: number[] = [];
@@ -366,9 +366,13 @@ export function applyEpochObservationMasking(
   const prelimCurrentTokens = Math.max(0, rawCurrentTokens - preliminaryArchivedSavings);
   const softThreshold = Math.floor(config.contextWindowTokens * config.softWatermarkRatio);
   const hardThreshold = Math.floor(config.contextWindowTokens * config.hardWatermarkRatio);
+  const emergencyThreshold = Math.floor(
+    config.contextWindowTokens * (config.emergencyWatermarkRatio ?? 0.88),
+  );
   const underHardPressure =
-    (autoMode !== 'manual' || Boolean(options.force)) &&
-    (prelimCurrentTokens >= hardThreshold || Boolean(options.force));
+    Boolean(options.force) ||
+    (autoMode === 'auto' && prelimCurrentTokens >= hardThreshold) ||
+    (autoMode === 'emergency' && prelimCurrentTokens >= emergencyThreshold);
 
   // Under hard watermark (>=75%) in auto/emergency mode: lower min-size threshold to 500 tokens and tighten hot window to 8.
   const effectiveMinObsTokens = underHardPressure
@@ -524,9 +528,6 @@ export function applyEpochObservationMasking(
     minRatio <= 0 && minTokens <= 0
       ? 0
       : Math.min(softThreshold, Math.max(minTokens, Math.min(240_000, ratioFloor)));
-  const emergencyThreshold = Math.floor(
-    config.contextWindowTokens * (config.emergencyWatermarkRatio ?? 0.88),
-  );
 
   let lastArchivedToolOrdinal = -1;
   for (let k = 0; k < toolResultCoords.length; k++) {
@@ -556,9 +557,9 @@ export function applyEpochObservationMasking(
     reason = 'below_threshold';
   } else if (
     currentTokens >= emergencyThreshold &&
-    newPotentialSavings >= Math.min(8_000, config.epochMinSavingsTokens)
+    newPotentialSavings >= Math.min(16_000, config.epochMinSavingsTokens)
   ) {
-    // Emergency cliff protection (>=88%): bypass cooldown strictly to prevent hard host overflow
+    // Emergency cliff protection (>=88%): archive stale non-exempt tool outputs before irreversible host compaction
     triggerNewEpoch = true;
     reason = 'soft_watermark';
   } else if (autoMode === 'auto') {
