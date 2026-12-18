@@ -1138,7 +1138,7 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     const page1 = engine.restore('s_big_blk', blkId, { maxChars: 20_000, offset: 0 });
     expect(page1.text).toContain('pass offset=20000');
     expect(page1.text).not.toContain('thoughtSignature');
-    const tail = engine.restore('s_big_blk', blkId, { maxChars: 30_000, offset: 60_000 });
+    const tail = engine.restore('s_big_blk', blkId, { maxChars: 30_000, offset: 90_000 });
     expect(tail.text).toContain('SETTLEMENT_FORMULA');
   });
 });

@@ -249,6 +249,7 @@ export class ContextLoomEngine {
       if (matchIndices.length === 0) {
         return { text: `No lines matching "${needle}" inside ${id} (${payload.length} chars).` };
       }
+      const matchSet = new Set(matchIndices);
       const included = new Set<number>();
       for (const idx of matchIndices) {
         for (let k = Math.max(0, idx - 2); k <= Math.min(lines.length - 1, idx + 2); k++) {
@@ -260,7 +261,12 @@ export class ContextLoomEngine {
       let prev = -2;
       for (const idx of sorted) {
         if (idx > prev + 1 && prev >= 0) out.push('...');
-        out.push(`${idx + 1}: ${lines[idx]}`);
+        const rawLine = lines[idx]!;
+        const displayLine =
+          !matchSet.has(idx) && rawLine.length > 400
+            ? `${rawLine.slice(0, 400)} … [context line truncated: ${rawLine.length} chars]`
+            : rawLine;
+        out.push(`${idx + 1}: ${displayLine}`);
         prev = idx;
       }
       const filtered = out.join('\n');
