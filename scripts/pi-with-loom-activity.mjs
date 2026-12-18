@@ -11,6 +11,7 @@ delete env.ORCA_LOOM_PI_DISPATCHED;
 delete env.ORCA_BILI_PI_DISPATCHED;
 
 const LOOM_TOOLS = new Set([
+  'ctx_prune',
   'ctx_fold',
   'ctx_restore',
   'ctx_search',
@@ -35,6 +36,22 @@ function extractResultText(result) {
 function formatStartSummary(toolName, argsObj) {
   const a = argsObj && typeof argsObj === 'object' ? argsObj : {};
   switch (toolName) {
+    case 'ctx_prune': {
+      const seqList = [
+        ...(Array.isArray(a.seqs) ? a.seqs : []),
+        ...(Array.isArray(a.items) ? a.items.map((x) => x?.seq) : []),
+      ]
+        .filter((n) => Number.isInteger(n))
+        .slice(0, 4)
+        .map((n) => `seq ${n}`);
+      const range =
+        seqList.length > 0
+          ? seqList.join('、')
+          : typeof a.throughSeq === 'number'
+            ? `<= seq ${a.throughSeq}`
+            : undefined;
+      return ['卸载输出', range].filter(Boolean).join(' · ');
+    }
     case 'ctx_fold':
     case 'compress': {
       const spans = [];
@@ -70,6 +87,34 @@ function formatEndSummary(toolName, argsObj, msg) {
   const failed = Boolean(msg.isError);
 
   switch (toolName) {
+    case 'ctx_prune': {
+      const prunedMatch = /(\d+)\s+pruned/i.exec(rawText);
+      const skippedMatch = /(\d+)\s+skipped/i.exec(rawText);
+      const savedMatch = /~([\d.,]+)(K|M)?\s+tokens\s+saved/i.exec(rawText);
+      const pruned = prunedMatch ? Number.parseInt(prunedMatch[1], 10) : 0;
+      const skipped = skippedMatch ? Number.parseInt(skippedMatch[1], 10) : 0;
+      let saved = 0;
+      if (savedMatch?.[1]) {
+        const rawNum = Number.parseFloat(savedMatch[1].replaceAll(',', ''));
+        const unit = savedMatch[2]?.toUpperCase();
+        saved = Math.round(rawNum * (unit === 'M' ? 1_000_000 : unit === 'K' ? 1_000 : 1));
+      }
+      const savings = saved > 0 ? `约省 ${saved.toLocaleString('en-US')} tokens` : undefined;
+      const seqs = [];
+      for (const m of rawText.matchAll(/\+\s+seq\s+(\d+)\s+->/gi)) {
+        const s = `seq ${m[1]}`;
+        if (!seqs.includes(s)) seqs.push(s);
+      }
+      const isFail = failed || pruned === 0;
+      return [
+        pruned > 0 ? `卸载 ${pruned} 条输出` : '卸载输出',
+        isFail ? '失败' : skipped > 0 ? '部分成功' : undefined,
+        savings,
+        seqs.slice(0, 3).join('、') || undefined,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+    }
     case 'ctx_fold':
     case 'compress': {
       const committedMatch = /(\d+)\s+committed/i.exec(rawText);

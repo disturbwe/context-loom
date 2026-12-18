@@ -142,6 +142,10 @@ describe('Protocol Integrity Sanitizer', () => {
 describe('Tier-1 Cache-Aware Epoch Observation Masking + SQLite FTS5', () => {
   it('preserves prefix below epoch threshold, batch-masks above threshold, and restores verbatim', async () => {
     const { engine, store } = await makeTempEngine({
+      autoMaskMode: 'auto',
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
       contextWindowTokens: 100_000,
       keepRecentTurns: 2,
       keepRecentToolResults: 1,
@@ -231,6 +235,10 @@ describe('Tier-1 Cache-Aware Epoch Observation Masking + SQLite FTS5', () => {
 
   it('masks stale tool outputs inside a 1-turn deep loop, exempts edit/write/ctx_*, shows head+tail, and respects 12% cache breakeven', async () => {
     const { engine } = await makeTempEngine({
+      autoMaskMode: 'auto',
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
       contextWindowTokens: 100_000,
       softWatermarkRatio: 0.50,
       hardWatermarkRatio: 0.85,
@@ -364,6 +372,10 @@ describe('Tier-2 Partial-Commit Folding + Oversized Spill + Bounded Ledger', () 
 
   it('subtracts already-archived tokens from dynamic breakeven and sweeps 500-1200 tok outputs above hard watermark', async () => {
     const { engine } = await makeTempEngine({
+      autoMaskMode: 'auto',
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
       contextWindowTokens: 40_000,
       softWatermarkRatio: 0.50,
       hardWatermarkRatio: 0.75, // 30_000
@@ -1140,5 +1152,94 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     expect(page1.text).not.toContain('thoughtSignature');
     const tail = engine.restore('s_big_blk', blkId, { maxChars: 30_000, offset: 90_000 });
     expect(tail.text).toContain('SETTLEMENT_FORMULA');
+  });
+
+  it('defaults to pure model-driven manual mode: 0 auto-masking, exempts guidance docs, and supports ctx_prune (discard, 1-line extract, hot-window immediate effect, verbatim re-read)', async () => {
+    const { engine } = await makeTempEngine({
+      contextWindowTokens: 60_000,
+      softWatermarkRatio: 0.50,
+      hardWatermarkRatio: 0.75,
+    });
+
+    const agentsDoc = 'Rule: never add unit tests for telemetry.\n'.repeat(180);
+    const junkLog = 'verbose_test_runner_noise_line_ok\n'.repeat(450);
+    const billingSpec = 'SETTLEMENT_FORMULA = "(gross - refund) * 0.9725 - 18";\n'.repeat(450);
+    const freshJunk = 'fresh_build_noise_line_ok\n'.repeat(300);
+
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Read rules, logs, and billing spec' }] },
+      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c_agents', name: 'read_file', argsJson: '{"Path":"/repo/AGENTS.md"}' }] },
+      { id: 't1', seq: 3, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_agents', name: 'read_file', content: agentsDoc }] },
+      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c_log', name: 'bash', argsJson: '{"command":"npm test"}' }] },
+      { id: 't2', seq: 5, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_log', name: 'bash', content: junkLog }] },
+      { id: 'a3', seq: 6, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c_bill', name: 'read_file', argsJson: '{"Path":"/repo/billing.ts"}' }] },
+      { id: 't3', seq: 7, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_bill', name: 'read_file', content: billingSpec }] },
+      { id: 'a4', seq: 8, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c_fresh', name: 'bash', argsJson: '{"command":"yarn build"}' }] },
+      { id: 't4', seq: 9, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_fresh', name: 'bash', content: freshJunk }] },
+      { id: 'u2', seq: 10, role: 'user', parts: [{ type: 'text', text: 'Continue work' }] },
+    ];
+
+    // 1. Default mode is 'manual': ZERO automatic masking even with large outputs
+    const mat0 = engine.materialize('s_manual', msgs);
+    expect(mat0.masking.triggered).toBe(false);
+    expect(mat0.masking.maskedCount).toBe(0);
+    // Advisory lists heavy prunable seqs (seq 5, 7, 9) and NEVER suggests pruning AGENTS.md (seq 3)!
+    const statusText = engine.formatStatus('s_manual', msgs, true);
+    expect(statusText).toContain('mode=manual');
+    expect(statusText).toContain('seq 5');
+    expect(statusText).toContain('seq 7');
+    expect(statusText).not.toContain('AGENTS.md');
+
+    // 2. Model calls ctx_prune: pure discard on seq 5 + 1-line distilled extract on seq 7 + immediate hot-window prune on seq 9!
+    const pruneRes = executeLoomTool(engine, 's_manual', msgs, 'ctx_prune', {
+      seqs: [5, 9],
+      items: [{ seq: 7, note: 'Settlement formula is (gross - refund) * 0.9725 - 18' }],
+      reason: 'completed',
+    });
+    expect(pruneRes.isError).toBeFalsy();
+    expect(pruneRes.text).toContain('3 pruned');
+
+    // 3. Next turn: seq 5, 7, and hot-window seq 9 are IMMEDIATELY replaced; AGENTS.md (seq 3) untouched!
+    const mat1 = engine.materialize('s_manual', msgs);
+    expect(mat1.masking.maskedCount).toBe(3);
+    const agentsPart = mat1.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    const logPart = mat1.messages[4]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    const billPart = mat1.messages[6]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    const freshPart = mat1.messages[8]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(agentsPart.maskedObsId).toBeUndefined();
+    expect(logPart.maskedObsId).toBeTruthy();
+    expect(billPart.maskedObsId).toBeTruthy();
+    expect(billPart.content).toContain('Settlement formula is (gross - refund) * 0.9725 - 18');
+    expect(freshPart.maskedObsId).toBeTruthy();
+
+    // Verbatim restore still recovers full original billingSpec
+    const restoredBill = engine.restore('s_manual', billPart.maskedObsId!);
+    expect(restoredBill.text).toContain('SETTLEMENT_FORMULA = "(gross - refund) * 0.9725 - 18";');
+
+    // 4. Re-reading billing.ts later with a NEW callId stays 100% verbatim in the hot window!
+    const withReread: CanonicalMessage[] = [
+      ...msgs,
+      { id: 'a5', seq: 11, role: 'assistant', parts: [{ type: 'tool_call', callId: 'c_bill_reread', name: 'read_file', argsJson: '{"Path":"/repo/billing.ts"}' }] },
+      { id: 't5', seq: 12, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_bill_reread', name: 'read_file', content: billingSpec }] },
+    ];
+    const matReread = engine.materialize('s_manual', withReread);
+    const rereadPart = matReread.messages[11]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(rereadPart.maskedObsId).toBeUndefined();
+    expect(rereadPart.content).toBe(billingSpec);
+
+    // 5. Even in autoMaskMode: 'auto' + forceMask, AGENTS.md / SOUL.md / MEMORY.md / SKILL.md are NEVER auto-masked!
+    const { engine: autoEngine } = await makeTempEngine({
+      autoMaskMode: 'auto',
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
+      keepRecentToolResults: 1,
+      minMaskObservationTokens: 100,
+      epochMinSavingsTokens: 100,
+    });
+    const autoMat = autoEngine.materialize('s_auto_exempt', msgs, { forceMask: true });
+    const autoAgents = autoMat.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(autoAgents.maskedObsId).toBeUndefined();
+    expect(autoAgents.content).toBe(agentsDoc);
   });
 });

@@ -56,7 +56,7 @@ describe('OpenAI Responses Codec', () => {
     expect(out.some((i) => i.type === 'function_call_output' && i.output === 'All 42 tests passed')).toBe(true);
 
     const withTools = injectToolsOpenAIResponses(reencoded, getLoomToolSchemas());
-    expect((withTools.tools as unknown[]).length).toBe(6);
+    expect((withTools.tools as unknown[]).length).toBe(7);
 
     const usage = extractUsageOpenAIResponses({
       usage: { input_tokens: 10000, input_tokens_details: { cached_tokens: 8500 }, output_tokens: 300 },
@@ -100,7 +100,7 @@ describe('Gemini & CloudCode v1internal Codec', () => {
 
     const withTools = injectToolsGemini(encoded, getLoomToolSchemas());
     const decls = ((withTools.tools as Record<string, unknown>[])[0]!.functionDeclarations as unknown[]);
-    expect(decls.length).toBe(6);
+    expect(decls.length).toBe(7);
 
     expect(
       extractUsageGemini({
@@ -132,7 +132,7 @@ describe('Anthropic & OpenAI Chat & Pi Native Codecs', () => {
     const encoded = encodeAnthropicMessages(payload, messages);
     expect((encoded.messages as unknown[]).length).toBe(3);
     const withTools = injectToolsAnthropic(encoded, getLoomToolSchemas());
-    expect((withTools.tools as unknown[]).length).toBe(6);
+    expect((withTools.tools as unknown[]).length).toBe(7);
   });
 
   it('resolves real tool_result names from tool_use and preserves cache_control & opaque Anthropic blocks losslessly', () => {

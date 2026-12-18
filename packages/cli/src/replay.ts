@@ -68,8 +68,12 @@ export async function replaySessionFile(
 
   try {
     const engine = new ContextLoomEngine(store, {
+      autoMaskMode: 'auto',
       contextWindowTokens: 272_000,
       softWatermarkRatio: 0.62,
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
       epochMinSavingsTokens: 16_000,
       keepRecentTurns: 4,
       keepRecentToolResults: 6,

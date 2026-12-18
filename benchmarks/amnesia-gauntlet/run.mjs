@@ -97,6 +97,10 @@ async function runOfflineVerify() {
   assert.equal(store.backend, 'sqlite', 'Offline gauntlet requires Node >=22.5 with built-in node:sqlite');
 
   const engine = new ContextLoomEngine(store, {
+    autoMaskMode: 'auto',
+    minMaskContextRatio: 0,
+    minMaskContextTokens: 0,
+    minToolsBetweenEpochs: 0,
     contextWindowTokens: 512_000,
     softWatermarkRatio: 0.58,
     hardWatermarkRatio: 0.75,

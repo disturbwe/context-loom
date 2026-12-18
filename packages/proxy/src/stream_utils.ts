@@ -2,6 +2,7 @@ import type http from 'node:http';
 
 export const LOOM_TOOL_NAMES = new Set([
   'ctx_status',
+  'ctx_prune',
   'ctx_fold',
   'ctx_search',
   'ctx_restore',
@@ -13,6 +14,9 @@ export const LOOM_TOOL_NAMES = new Set([
 export const LEGACY_TOOL_ALIASES: Record<string, string> = {
   acp_status: 'ctx_status',
   compress: 'ctx_fold',
+  discard: 'ctx_prune',
+  extract: 'ctx_prune',
+  prune_observations: 'ctx_prune',
   search_context: 'ctx_search',
   decompress: 'ctx_restore',
   acp_cache: 'ctx_cache',

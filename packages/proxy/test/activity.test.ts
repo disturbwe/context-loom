@@ -174,6 +174,10 @@ describe('Context Loom local activity channel & Orca wrappers', () => {
       dataDir: path.join(tmpDir, 'db'),
       injectTools: true,
       engine: {
+        autoMaskMode: 'auto',
+        minMaskContextRatio: 0,
+        minMaskContextTokens: 0,
+        minToolsBetweenEpochs: 0,
         keepRecentToolResults: 1,
         minMaskObservationTokens: 200,
         epochMinSavingsTokens: 200,
@@ -368,5 +372,159 @@ rl.on('line', (line) => {
 
     const bashLine = JSON.stringify({ type: 'tool_execution_start', toolCallId: 'tc_2', toolName: 'bash', args: { command: 'ls' } });
     expect(rewrite(bashLine)).toBe(bashLine);
+
+    // Also verify ctx_prune start & end formatting
+    const pruneStart = JSON.parse(
+      rewrite(
+        JSON.stringify({
+          type: 'tool_execution_start',
+          toolCallId: 'tc_3',
+          toolName: 'ctx_prune',
+          args: { seqs: [3, 5], items: [{ seq: 7, note: 'ok' }] },
+        }),
+      ),
+    );
+    expect(pruneStart.toolName).toBe('context-loom');
+    expect(pruneStart.args.command).toBe('卸载输出 · seq 3、seq 5、seq 7');
+
+    const pruneEnd = JSON.parse(
+      rewrite(
+        JSON.stringify({
+          type: 'tool_execution_end',
+          toolCallId: 'tc_3',
+          toolName: 'ctx_prune',
+          isError: false,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: 'Prune complete: 2 pruned, 0 skipped, ~14.2K tokens saved.\n  + seq 3 -> obs_111: saved ~8.0K tok\n  + seq 5 -> obs_222: saved ~6.2K tok',
+              },
+            ],
+          },
+        }),
+      ),
+    );
+    expect(pruneEnd.toolName).toBe('context-loom');
+    expect(pruneEnd.args.command).toBe('卸载 2 条输出 · 约省 14,200 tokens · seq 3、seq 5');
+
+    // Also verify agy-with-loom-activity.mjs formatLoomActivity for prune events
+    const agyMod = await import(path.join(REPO_ROOT, 'scripts', 'agy-with-loom-activity.mjs'));
+    const formatted = agyMod.formatLoomActivity({
+      v: 1,
+      kind: 'prune',
+      failed: false,
+      count: 3,
+      estimatedSaved: 28400,
+      ranges: ['seq 3', 'seq 7', 'seq 11'],
+    });
+    expect(formatted.orcaSummary).toBe('卸载 3 条输出 · 约省 28,400 tokens · seq 3、seq 7、seq 11');
+  });
+
+  it('defaults proxy to pure manual mode (0 auto-mask) and executes ctx_prune inside Gemini SSE loop with prune activity', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-prune-e2e-'));
+    const actDir = path.join(tmpDir, 'act');
+    fs.mkdirSync(actDir, { mode: 0o700 });
+    process.env.CONTEXT_LOOM_ACTIVITY_DIR = actDir;
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const nonce = randomBytes(16).toString('hex');
+    const sock = await listenUnixSocket(path.join(actDir, `${nonce}.sock`));
+    cleanups.push(() => new Promise<void>((r) => sock.server.close(() => r())));
+
+    let call = 0;
+    const receivedBodies: string[] = [];
+    const upstream = await startMockUpstream((_req, body, res) => {
+      call++;
+      receivedBodies.push(body);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (call === 1) {
+        // Model proactively prunes seq 2 (big log) with a 1-line distilled note
+        res.write(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [
+                {
+                  content: {
+                    role: 'model',
+                    parts: [
+                      {
+                        functionCall: {
+                          id: 'fc_prune_1',
+                          name: 'ctx_prune',
+                          args: {
+                            items: [{ seq: 3, note: 'All 42 shard checks passed cleanly' }],
+                            reason: 'noise',
+                          },
+                        },
+                      },
+                    ],
+                  },
+                  finishReason: 'STOP',
+                },
+              ],
+            },
+          })}\n\n`,
+        );
+      } else {
+        res.write(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [{ content: { role: 'model', parts: [{ text: 'Pruned noisy log.' }] }, finishReason: 'STOP' }],
+            },
+          })}\n\n`,
+        );
+      }
+      res.end();
+    });
+    cleanups.push(() => new Promise<void>((r) => upstream.server.close(() => r())));
+
+    // Note: NO autoMaskMode override -> uses new pure 'manual' default!
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: path.join(tmpDir, 'db'),
+      injectTools: true,
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    const bigLog = 'verbose_shard_ok_line\n'.repeat(300);
+    const resp = await fetch(
+      `${proxy.url}/loom-act/${nonce}/loom/${upstream.url}/v1internal:streamGenerateContent?alt=sse`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gemini-4-neon-high',
+          request: {
+            sessionId: 'manual_e2e_1',
+            contents: [
+              { role: 'user', parts: [{ text: 'Run checks' }] },
+              { role: 'model', parts: [{ functionCall: { id: 'c_log', name: 'run_command', args: { CommandLine: 'npm test' } } }] },
+              { role: 'user', parts: [{ functionResponse: { id: 'c_log', name: 'run_command', response: { output: bigLog } } }] },
+              { role: 'user', parts: [{ text: 'Clean up finished log' }] },
+            ],
+          },
+        }),
+      },
+    );
+    expect(resp.status).toBe(200);
+    expect(await resp.text()).toContain('Pruned noisy log.');
+
+    // Turn 1 upstream request MUST contain full raw bigLog (0 automatic masking!)
+    expect(receivedBodies[0]).toContain('verbose_shard_ok_line');
+    // Turn 2 upstream request (after ctx_prune) MUST replace it with the model's 1-line note!
+    expect(receivedBodies[1]).toContain('All 42 shard checks passed cleanly');
+    expect(receivedBodies[1]).not.toContain('verbose_shard_ok_line');
+
+    // Unix socket MUST receive ONLY `prune` event (NO automatic `mask` event!)
+    await waitFor(() => (sock.events.length >= 1 ? true : undefined));
+    expect(sock.events.some((e) => e.kind === 'mask')).toBe(false);
+    const pruneEv = sock.events.find((e) => e.kind === 'prune');
+    expect(pruneEv).toBeTruthy();
+    expect(pruneEv!.count).toBe(1);
+    expect(pruneEv!.failed).toBe(false);
   });
 });

@@ -7,7 +7,7 @@ export interface ActivityChannel {
   nonce: string;
 }
 
-export type LoomActivityKind = 'mask' | 'fold' | 'restore' | 'search' | 'ledger' | 'status' | 'cache';
+export type LoomActivityKind = 'mask' | 'prune' | 'fold' | 'restore' | 'search' | 'ledger' | 'status' | 'cache';
 
 export interface LoomActivityEvent {
   kind: LoomActivityKind;
@@ -49,7 +49,7 @@ function toLegacyT3BiliPayload(ev: LoomActivityEvent): string | null {
   // Legacy agy-with-activity.mjs strictly validates:
   // body.length <= 512, safe integer blocks >= 0, boolean failed, (failed || blocks > 0),
   // and ranges matching /^[mb]\d{1,12}–[mb]\d{1,12}$/ (U+2013 en-dash).
-  if (ev.kind !== 'mask' && ev.kind !== 'fold') {
+  if (ev.kind !== 'mask' && ev.kind !== 'prune' && ev.kind !== 'fold') {
     return null;
   }
   const blocks = Math.max(0, Math.floor(ev.count ?? 0));
@@ -155,6 +155,39 @@ export function buildToolActivityEvent(
   isError: boolean,
 ): LoomActivityEvent | null {
   switch (toolName) {
+    case 'ctx_prune': {
+      const prunedMatch = /(\d+)\s+pruned/i.exec(resultText);
+      const skippedMatch = /(\d+)\s+skipped/i.exec(resultText);
+      const savedMatch = /~([\d.,]+)(K|M)?\s+tokens\s+saved/i.exec(resultText);
+      const prunedCount = prunedMatch ? Number.parseInt(prunedMatch[1]!, 10) : 0;
+      const skippedCount = skippedMatch ? Number.parseInt(skippedMatch[1]!, 10) : 0;
+      let saved = 0;
+      if (savedMatch?.[1]) {
+        const rawNum = Number.parseFloat(savedMatch[1].replaceAll(',', ''));
+        const unit = savedMatch[2]?.toUpperCase();
+        saved = Math.round(rawNum * (unit === 'M' ? 1_000_000 : unit === 'K' ? 1_000 : 1));
+      }
+      const seqs: string[] = [];
+      for (const m of resultText.matchAll(/\+\s+seq\s+(\d+)\s+->/gi)) {
+        const label = `seq ${m[1]}`;
+        if (!seqs.includes(label)) seqs.push(label);
+      }
+      const failed = isError || prunedCount === 0;
+      return {
+        kind: 'prune',
+        failed,
+        count: prunedCount,
+        estimatedSaved: saved > 0 ? saved : undefined,
+        ranges: seqs.slice(0, 4),
+        reason: failed
+          ? resultText.split('\n')[0]?.trim().slice(0, 80)
+          : skippedCount > 0
+            ? `${skippedCount} 条跳过`
+            : undefined,
+        detail: resultText.slice(0, 1200),
+      };
+    }
+
     case 'ctx_fold': {
       const committedMatch = /(\d+)\s+committed/i.exec(resultText);
       const skippedMatch = /(\d+)\s+skipped/i.exec(resultText);

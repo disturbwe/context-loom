@@ -138,8 +138,8 @@ export async function runMcpStdioServer(options?: McpServerOptions): Promise<voi
       }
       const args = (rawArgs as Record<string, unknown> | undefined) ?? {};
 
-      // Standalone MCP has no live conversation message history attached, so ctx_fold cannot fold [].
-      if (name === 'ctx_fold') {
+      // Standalone MCP has no live conversation message history attached, so ctx_fold/ctx_prune cannot mutate [].
+      if (name === 'ctx_fold' || name === 'ctx_prune') {
         send({
           jsonrpc: '2.0',
           id: req.id,
@@ -148,8 +148,8 @@ export async function runMcpStdioServer(options?: McpServerOptions): Promise<voi
               {
                 type: 'text',
                 text:
-                  'ctx_fold is unavailable in standalone MCP mode because live conversation message history is not attached. ' +
-                  'Use ctx_fold through an active Context Loom proxy (--inject-tools) or native Pi extension session with live messages; ' +
+                  `${name} is unavailable in standalone MCP mode because live conversation message history is not attached. ` +
+                  `Use ${name} through an active Context Loom proxy (--inject-tools) or native Pi extension session with live messages; ` +
                   'standalone MCP supports ctx_search, ctx_restore, ctx_ledger, and ctx_cache directly against SQLite.',
               },
             ],

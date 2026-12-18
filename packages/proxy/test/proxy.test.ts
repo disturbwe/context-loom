@@ -69,6 +69,10 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
       defaultUpstream: upstream.url,
       maxPreFirstByteRetries: 2,
       engine: {
+        autoMaskMode: 'auto',
+        minMaskContextRatio: 0,
+        minMaskContextTokens: 0,
+        minToolsBetweenEpochs: 0,
         keepRecentTurns: 1,
         keepRecentToolResults: 1,
         minMaskObservationTokens: 100,
@@ -380,6 +384,10 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
       defaultUpstream: upstream.url,
       injectTools: false,
       engine: {
+        autoMaskMode: 'auto',
+        minMaskContextRatio: 0,
+        minMaskContextTokens: 0,
+        minToolsBetweenEpochs: 0,
         keepRecentTurns: 1,
         keepRecentToolResults: 0,
         minMaskObservationTokens: 80,
@@ -1578,7 +1586,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     const gemResolved = resolveModelEngineConfig(baseCfg, 'gemini-4-neon-high');
     expect(gemResolved.contextWindowTokens).toBe(512_000);
     expect(gemResolved.softWatermarkRatio).toBe(0.58);
-    expect(gemResolved.epochMinSavingsTokens).toBe(28_000);
+    expect(gemResolved.epochMinSavingsTokens).toBe(35_000);
     const claude1m = resolveModelEngineConfig(baseCfg, 'claude-sonnet-4-6', {
       'anthropic-beta': 'context-1m-2025-08-07',
     });

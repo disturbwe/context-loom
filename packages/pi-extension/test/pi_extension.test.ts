@@ -35,6 +35,10 @@ describe('Native Pi Extension (In-Process, Zero HTTP Proxy)', () => {
     const ext = createPiExtension({
       dataDir: dir,
       config: {
+        autoMaskMode: 'auto',
+        minMaskContextRatio: 0,
+        minMaskContextTokens: 0,
+        minToolsBetweenEpochs: 0,
         contextWindowTokens: 50_000,
         keepRecentTurns: 1,
         keepRecentToolResults: 1,
@@ -48,6 +52,7 @@ describe('Native Pi Extension (In-Process, Zero HTTP Proxy)', () => {
       'ctx_cache',
       'ctx_fold',
       'ctx_ledger',
+      'ctx_prune',
       'ctx_restore',
       'ctx_search',
       'ctx_status',

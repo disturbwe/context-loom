@@ -168,6 +168,52 @@ export interface SanitizerReport {
   repairedCallIds: string[];
 }
 
+export interface PruneItemInput {
+  seq: number;
+  /** Optional concise distilled takeaway kept verbatim in place of the archived output (DCP extract style). */
+  note?: string;
+}
+
+export interface PruneRequest {
+  /** Exact message seq numbers of tool outputs to archive and replace with compact stubs. */
+  seqs?: number[];
+  /** Targeted tool outputs with optional 1-line distilled notes kept inline in context. */
+  items?: PruneItemInput[];
+  /** Optional bulk sweep: prune all eligible non-exempt tool outputs with seq <= throughSeq (excluding keepSeqs). */
+  throughSeq?: number;
+  /** Seq numbers to keep verbatim when using throughSeq. */
+  keepSeqs?: number[];
+  /** Optional reason label (e.g. 'completed', 'noise', 'superseded'). */
+  reason?: string;
+}
+
+export interface PruneEntryResult {
+  status: 'pruned' | 'skipped';
+  seq: number;
+  obsId?: string;
+  toolName?: string;
+  target?: string;
+  tokensSaved?: number;
+  note?: string;
+  reason?: string;
+}
+
+export interface PruneResult {
+  pruned: PruneEntryResult[];
+  skipped: PruneEntryResult[];
+  totalTokensSaved: number;
+}
+
+export interface PrunableOutputMeta {
+  seq: number;
+  toolName: string;
+  target?: string;
+  tokens: number;
+  isError?: boolean;
+}
+
+export type AutoMaskMode = 'manual' | 'emergency' | 'auto';
+
 export interface MaskEpochResult {
   triggered: boolean;
   reason: 'below_threshold' | 'epoch_savings_threshold' | 'soft_watermark' | 'forced';
@@ -228,22 +274,47 @@ export interface ContextLoomConfig {
   autoTrackObjectives: boolean;
   /** Whether to offload inline base64 images older than keepRecentTurns into blob store. */
   offloadStaleImages: boolean;
+  /**
+   * Automatic Tier-1 observation masking mode:
+   * - 'manual' (default): model-driven only; never silently evicts tool outputs or breaks prompt cache automatically.
+   * - 'emergency': only auto-evicts at >= emergencyWatermarkRatio (88%) to prevent hard host overflow.
+   * - 'auto': proactive cache-aware epoch masking above minMaskContextRatio with cooldown and path exemptions.
+   */
+  autoMaskMode?: AutoMaskMode;
   /** Optional tool names exempt from Tier-1 observation masking (e.g. write/edit/ctx_*). */
   exemptMaskTools?: string[];
-  /** Minimum ratio of current tokens that a soft-watermark masking epoch must save to beat KV-cache repay cost. */
+  /**
+   * File path regex patterns (case-insensitive) whose read outputs are NEVER auto-masked
+   * (instruction manuals, agent personas, skills, memory, project guidelines).
+   */
+  exemptMaskPathPatterns?: string[];
+  /** Minimum ratio of current tokens that a masking epoch must save to beat KV-cache repay cost. */
   softEpochMinSavingsRatio?: number;
+  /** Do not open automatic masking epochs while context usage is below this ratio of the model window (default 0.35). */
+  minMaskContextRatio?: number;
+  /** Minimum absolute context tokens before automatic masking starts (capped at soft watermark; default 110_000). */
+  minMaskContextTokens?: number;
+  /** Minimum newly aged-out tool outputs required between consecutive automatic masking epochs (default 10). */
+  minToolsBetweenEpochs?: number;
+  /** Emergency cliff ratio (default 0.88) where cooldown is bypassed to prevent hard host overflow. */
+  emergencyWatermarkRatio?: number;
 }
 
 export const DEFAULT_CONFIG: ContextLoomConfig = {
   dataDir: '',
   contextWindowTokens: 200_000,
-  softWatermarkRatio: 0.60,
+  autoMaskMode: 'manual',
+  softWatermarkRatio: 0.55,
   hardWatermarkRatio: 0.75,
+  emergencyWatermarkRatio: 0.88,
+  minMaskContextRatio: 0.35,
+  minMaskContextTokens: 110_000,
+  minToolsBetweenEpochs: 10,
   keepRecentTurns: 6,
   keepRecentToolResults: 12,
   minMaskObservationTokens: 1_200,
-  epochMinSavingsTokens: 20_000,
-  softEpochMinSavingsRatio: 0.12,
+  epochMinSavingsTokens: 32_000,
+  softEpochMinSavingsRatio: 0.18,
   exemptMaskTools: [
     'write_file',
     'write',
@@ -258,6 +329,11 @@ export const DEFAULT_CONFIG: ContextLoomConfig = {
     'ctx_restore',
     'ctx_ledger',
     'ctx_cache',
+  ],
+  exemptMaskPathPatterns: [
+    '(^|[/\\\\])(AGENTS|CLAUDE|SOUL|MEMORY|GEMINI|SKILL|README|CONTRIBUTING)\\.md$',
+    '(^|[/\\\\])(rules|skills|memory)[/\\\\].+\\.md$',
+    '(^|[/\\\\])hooks[/\\\\]bootstrap[^/\\\\]*\\.md$',
   ],
   maxSummaryChars: 6_000,
   maxActiveLedgerEntries: 24,

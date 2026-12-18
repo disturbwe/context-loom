@@ -97,7 +97,8 @@ export interface PiExtensionOptions {
 }
 
 const TOOL_SNIPPETS: Record<string, string> = {
-  ctx_status: 'Inspect context token budget, foldable seq ranges, archived observations, and ledger status.',
+  ctx_status: 'Inspect context token budget, heaviest prunable tool outputs (ctx_prune), foldable seq ranges (ctx_fold), and ledger status.',
+  ctx_prune: 'Model-driven lightweight offloading of finished/noisy tool outputs by seq (discard or keep a 1-line distilled note inline; verbatim archived in SQLite).',
   ctx_fold: 'Fold completed conversation seq ranges into structured SQLite-backed summaries (partial commit, never all-or-nothing).',
   ctx_search: 'Full-text search archived tool outputs, folded blocks, and ledger entries.',
   ctx_restore: 'Restore verbatim archived observation (obs_...) or folded block (blk_...) inline or to a file.',
@@ -106,9 +107,11 @@ const TOOL_SNIPPETS: Record<string, string> = {
 };
 
 const FOLD_GUIDELINES = [
-  'Stale large tool outputs outside the hot window are archived automatically by Context Loom on cache-aware epoch boundaries into restorable obs_... stubs.',
-  'When a sub-task is completely done or context usage approaches the watermark, call ctx_status to see foldable seq ranges and ctx_fold to summarize completed spans while preserving exact file paths, signatures, decisions, and open objectives.',
-  'Use ctx_search before ctx_restore when you need exact details from archived observations or folded blocks.',
+  'Context Loom runs in model-driven mode by default: it does NOT silently auto-evict your tool outputs or break prompt cache behind your back.',
+  'Prefer batching cleanup when context grows past ~55% (see the tail advisory or call ctx_status): use ctx_prune({ seqs }) to offload finished logs/reads or ctx_prune({ items: [{ seq, note }] }) to keep a 1-line finding inline while archiving verbatim originals in SQLite.',
+  'Never prune active guidance/rules/memory files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) that you still rely on.',
+  'When a multi-turn sub-task is completely done, call ctx_fold to summarize completed seq ranges while preserving exact file paths, signatures, decisions, and open objectives.',
+  'Use ctx_search before ctx_restore when you need exact details from any pruned observation (obs_...) or folded block (blk_...).',
 ];
 
 export function createPiExtension(options: PiExtensionOptions = {}) {
@@ -185,7 +188,8 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
       // host messages (`bashExecution`, `compactionSummary`, `branchSummary`, `custom`).
       if (mat.advisory) {
         const lastAdvCount = lastAdvisoryTurnBySession.get(sid) ?? -999;
-        if (canonical.length - lastAdvCount >= 6) {
+        const minGap = mat.watermarkRatio >= (engine.config.hardWatermarkRatio ?? 0.75) ? 6 : 12;
+        if (canonical.length - lastAdvCount >= minGap) {
           const tailIdx = outMessages.length - 1;
           const tail = outMessages[tailIdx];
           const tailOrig = tail?.rawVendor?.piMessage as PiAgentMessageLike | undefined;

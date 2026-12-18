@@ -1,7 +1,7 @@
 import type { ContextLoomEngine } from './engine.js';
 import { parseFoldInput } from './folder.js';
 import { formatTokenCount } from './tokens.js';
-import type { CanonicalMessage, FoldRangeInput, LedgerKind, LedgerStatus } from './types.js';
+import type { CanonicalMessage, FoldRangeInput, LedgerKind, LedgerStatus, PruneItemInput } from './types.js';
 
 export interface ToolSchemaDefinition {
   name: string;
@@ -15,6 +15,7 @@ export interface ToolSchemaDefinition {
 
 export const LOOM_TOOL_NAMES = new Set([
   'ctx_status',
+  'ctx_prune',
   'ctx_fold',
   'ctx_search',
   'ctx_restore',
@@ -27,11 +28,53 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
     {
       name: 'ctx_status',
       description:
-        'Show current Context Loom token usage, watermark ratio, masked observations, folded blocks, and active ledger count.',
+        'Show current Context Loom token usage, watermark ratio, heaviest prunable tool outputs (for ctx_prune), foldable spans (for ctx_fold), and active ledger count.',
       parameters: {
         type: 'object',
         properties: {
-          verbose: { type: 'boolean', description: 'Include per-span sequence breakdown.' },
+          verbose: { type: 'boolean', description: 'Include per-span sequence breakdown and more prunable outputs.' },
+        },
+      },
+    },
+    {
+      name: 'ctx_prune',
+      description:
+        'Lightweight model-driven tool-output offloading (discard or 1-line extract). Archives verbatim tool outputs into SQLite FTS5 and replaces them in context with compact stubs (or your distilled 1-line note). Keeps conversation flow intact without writing a full range summary; restore verbatim anytime via ctx_restore.',
+      parameters: {
+        type: 'object',
+        properties: {
+          seqs: {
+            type: 'array',
+            items: { type: 'integer' },
+            description: 'Exact seq numbers of finished/noisy tool output messages to offload.',
+          },
+          items: {
+            type: 'array',
+            description:
+              'Targeted tool outputs to offload with an optional 1-line distilled takeaway kept inline (extract style).',
+            items: {
+              type: 'object',
+              properties: {
+                seq: { type: 'integer' },
+                note: { type: 'string', description: 'Concise 1-line key finding to preserve inline.' },
+              },
+              required: ['seq'],
+            },
+          },
+          throughSeq: {
+            type: 'integer',
+            description:
+              'Optional bulk sweep: offload all eligible non-exempt tool outputs with seq <= throughSeq (automatically skips guidance/memory/skill files and keepSeqs).',
+          },
+          keepSeqs: {
+            type: 'array',
+            items: { type: 'integer' },
+            description: 'Optional seq numbers to keep verbatim when using throughSeq.',
+          },
+          reason: {
+            type: 'string',
+            description: 'Optional short reason (e.g. "completed", "noise", "superseded").',
+          },
         },
       },
     },
@@ -136,6 +179,56 @@ export function executeLoomTool(
     case 'ctx_status': {
       const verbose = Boolean(args.verbose);
       return { text: engine.formatStatus(sessionId, messages, verbose) };
+    }
+
+    case 'ctx_prune': {
+      const seqs = Array.isArray(args.seqs)
+        ? args.seqs.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
+        : undefined;
+      const items = Array.isArray(args.items)
+        ? (args.items
+            .filter(
+              (x): x is Record<string, unknown> =>
+                Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>).seq === 'number'),
+            )
+            .map((x) => ({
+              seq: x.seq as number,
+              note: typeof x.note === 'string' ? x.note : undefined,
+            })) as PruneItemInput[])
+        : undefined;
+      const throughSeq =
+        typeof args.throughSeq === 'number' && Number.isInteger(args.throughSeq)
+          ? args.throughSeq
+          : undefined;
+      const keepSeqs = Array.isArray(args.keepSeqs)
+        ? args.keepSeqs.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
+        : undefined;
+      const reason = typeof args.reason === 'string' ? args.reason : undefined;
+
+      if (
+        (!seqs || seqs.length === 0) &&
+        (!items || items.length === 0) &&
+        throughSeq === undefined
+      ) {
+        return {
+          text: 'No prune targets provided. Pass `seqs` (e.g. [3, 5]), `items` ([{seq, note}]), or `throughSeq`.',
+          isError: true,
+        };
+      }
+
+      const res = engine.prune(sessionId, messages, { seqs, items, throughSeq, keepSeqs, reason });
+      const lines: string[] = [
+        `Prune complete: ${res.pruned.length} pruned, ${res.skipped.length} skipped, ~${formatTokenCount(res.totalTokensSaved)} tokens saved.`,
+      ];
+      for (const p of res.pruned) {
+        lines.push(
+          `  + seq ${p.seq} -> ${p.obsId} (${p.toolName}${p.target ? ` ${p.target}` : ''}): saved ~${formatTokenCount(p.tokensSaved ?? 0)} tok${p.note ? ` | note: ${p.note}` : ''}`,
+        );
+      }
+      for (const s of res.skipped) {
+        lines.push(`  - skipped seq ${s.seq}: ${s.reason}`);
+      }
+      return { text: lines.join('\n'), isError: res.pruned.length === 0 };
     }
 
     case 'ctx_fold': {

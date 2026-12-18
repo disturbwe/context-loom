@@ -8,9 +8,10 @@ export interface AnthropicPayload extends Record<string, unknown> {
 }
 
 const ANTHROPIC_SYSTEM_GUIDANCE = [
-  'Context management is handled by Context Loom (SQLite FTS5 archive).',
-  '- Stale large tool outputs outside the hot window are archived automatically on cache-aware epoch boundaries into restorable obs_... stubs.',
-  '- Call ctx_status to view foldable seq ranges, ctx_fold to fold completed spans (partial commit, never all-or-nothing), ctx_search/ctx_restore to retrieve archived verbatim details, ctx_ledger to mark finished objectives done, and ctx_cache to inspect prompt-cache hit rates.',
+  'Context management is handled by Context Loom (SQLite FTS5 archive, model-driven mode).',
+  '- Context Loom does NOT silently auto-evict tool outputs; YOU decide what to offload so prompt cache stays warm and key docs/rules are never lost.',
+  '- Call ctx_prune({ seqs }) to quickly offload noisy/finished tool outputs, or ctx_prune({ items: [{ seq, note }] }) to keep a 1-line distilled takeaway inline; call ctx_fold to summarize completed multi-turn spans.',
+  '- Every pruned or folded item is archived verbatim in SQLite FTS5; use ctx_status to inspect heavy prunable outputs & foldable seq ranges, ctx_search/ctx_restore to recover verbatim details, ctx_ledger to track objectives/constraints, and ctx_cache to inspect cache hit rates.',
 ].join('\n');
 
 const GUIDANCE_MARKER = 'Context management is handled by Context Loom';

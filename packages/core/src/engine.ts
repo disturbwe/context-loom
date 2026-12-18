@@ -4,7 +4,7 @@ import { CacheTracker, computePrefixHash } from './cache_tracker.js';
 import { classifyMessage } from './classifier.js';
 import { applyFoldedBlocks, commitFoldBatch, doesBlockMatchTimeline, renderFoldedMessagesReadable } from './folder.js';
 import { AnchoredLedger } from './ledger.js';
-import { applyEpochObservationMasking } from './masker.js';
+import { applyEpochObservationMasking, listTopPrunableOutputs, pruneObservations } from './masker.js';
 import { sanitizeProtocol } from './sanitizer.js';
 import type { LoomStore } from './store.js';
 import { estimateConversationTokens, estimateMessageTokens, formatTokenCount } from './tokens.js';
@@ -16,6 +16,8 @@ import {
   type FoldRangeInput,
   type MaterializeOptions,
   type MaterializeResult,
+  type PruneRequest,
+  type PruneResult,
   type SearchHit,
 } from './types.js';
 
@@ -192,7 +194,21 @@ export class ContextLoomEngine {
 
     let advisory: string | undefined;
     if (watermarkRatio >= effectiveConfig.hardWatermarkRatio) {
-      advisory = `Context at ${(watermarkRatio * 100).toFixed(0)}% (${formatTokenCount(materializedTokens)} / ${formatTokenCount(effectiveConfig.contextWindowTokens)}). Call ctx_status and ctx_fold on completed spans to avoid host truncation.`;
+      const topHeavy = listTopPrunableOutputs(sessionId, masked, this.store, effectiveConfig, 5, 1_000);
+      const heavyHint =
+        topHeavy.length > 0
+          ? ` Heavy outputs: ${topHeavy.map((h) => `seq ${h.seq} ${h.toolName}${h.target ? `(${h.target})` : ''} ${formatTokenCount(h.tokens)}`).join(', ')}.`
+          : '';
+      advisory = `Context at ${(watermarkRatio * 100).toFixed(0)}% (${formatTokenCount(materializedTokens)} / ${formatTokenCount(effectiveConfig.contextWindowTokens)}). Call ctx_prune (seqs or items with optional 1-line note) to offload finished outputs or ctx_fold on completed spans to avoid host truncation.${heavyHint}`;
+    } else if (watermarkRatio >= effectiveConfig.softWatermarkRatio) {
+      const topHeavy = listTopPrunableOutputs(sessionId, masked, this.store, effectiveConfig, 5, 1_200);
+      const heavySum = topHeavy.reduce((acc, h) => acc + h.tokens, 0);
+      if (heavySum >= 8_000) {
+        const heavyHint = topHeavy
+          .map((h) => `seq ${h.seq} ${h.toolName}${h.target ? `(${h.target})` : ''} ${formatTokenCount(h.tokens)}`)
+          .join(', ');
+        advisory = `Context at ${(watermarkRatio * 100).toFixed(0)}% (${formatTokenCount(materializedTokens)} / ${formatTokenCount(effectiveConfig.contextWindowTokens)}). Optional cleanup: ctx_prune heavy outputs (${heavyHint}) or ctx_fold completed spans.`;
+      }
     }
 
     const prefixHash = computePrefixHash(masked);
@@ -215,6 +231,16 @@ export class ContextLoomEngine {
     const res = commitFoldBatch(sessionId, classified, ranges, this.store, this.ledger, this.config);
     if (res.committed.length > 0) {
       this.cache.markPrefixMutated(sessionId, 'fold_repay');
+    }
+    return res;
+  }
+
+  prune(sessionId: string, messages: readonly CanonicalMessage[], req: PruneRequest): PruneResult {
+    this.store.ensureSession(sessionId);
+    const classified = this.classifyAndProtectMessages(messages);
+    const res = pruneObservations(sessionId, classified, req, this.store, this.config);
+    if (res.pruned.length > 0) {
+      this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
     }
     return res;
   }
@@ -418,7 +444,7 @@ export class ContextLoomEngine {
         : String(matchingBlocks.length);
 
     const lines: string[] = [
-      `ContextLoom Status (session=${sessionId}, backend=${this.store.backend})`,
+      `ContextLoom Status (session=${sessionId}, backend=${this.store.backend}, mode=${this.config.autoMaskMode ?? 'manual'})`,
       `- Active tokens: ${formatTokenCount(mat.materializedTokens)} / ${formatTokenCount(effectiveWindow)} (${(mat.watermarkRatio * 100).toFixed(1)}%)`,
       `- Raw tokens: ${formatTokenCount(mat.originalTokens)} | Saved: ${formatTokenCount(mat.tokensSaved)}`,
       `- Archived observations: ${obs.length} | Folded blocks: ${blockSummaryCount} | Open objectives: ${openObjs.length}`,
@@ -427,6 +453,23 @@ export class ContextLoomEngine {
 
     if (mat.advisory) {
       lines.push(`- Advisory: ${mat.advisory}`);
+    }
+
+    const topPrunable = listTopPrunableOutputs(
+      sessionId,
+      mat.messages,
+      this.store,
+      this.config,
+      verbose ? 15 : 8,
+      verbose ? 400 : 800,
+    );
+    if (topPrunable.length > 0) {
+      lines.push('\nPrunable Heavy Tool Outputs (pass seqs or items=[{seq, note}] to ctx_prune):');
+      for (const p of topPrunable) {
+        lines.push(
+          `  seq ${p.seq} | ${p.toolName}${p.target ? ` (${p.target})` : ''}${p.isError ? ' [ERR]' : ''}: ~${formatTokenCount(p.tokens)} tok`,
+        );
+      }
     }
 
     // Group uncompressed non-folded messages into readable turn spans so the main model can pick exact fold ranges in 1 shot

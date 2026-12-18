@@ -7,6 +7,10 @@ import type {
   ContextLoomConfig,
   ImagePart,
   MaskEpochResult,
+  PrunableOutputMeta,
+  PruneEntryResult,
+  PruneRequest,
+  PruneResult,
   ToolResultPart,
 } from './types.js';
 
@@ -85,22 +89,33 @@ function formatConciseTarget(raw: string, isPath: boolean): string {
   return `${raw.slice(0, maxLen - 1)}…`;
 }
 
-function extractCallTarget(argsJson: string): string | undefined {
-  if (!argsJson) return undefined;
+const PATH_ARG_KEYS = new Set(['path', 'file_path', 'filePath', 'Path', 'AbsolutePath', 'target_file']);
+
+function extractCallTargetInfo(argsJson: string): { concise?: string; fullPath?: string } {
+  if (!argsJson) return {};
   let parsed: unknown;
   try {
     parsed = JSON.parse(argsJson);
   } catch {
-    return undefined;
+    return {};
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
   const obj = parsed as Record<string, unknown>;
-  const pathKeys = new Set(['path', 'file_path', 'filePath', 'Path']);
+  let fullPath: string | undefined;
+  for (const key of PATH_ARG_KEYS) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) {
+      fullPath = val.trim();
+      break;
+    }
+  }
   const candidateKeys = [
     'path',
     'file_path',
     'filePath',
     'Path',
+    'AbsolutePath',
+    'target_file',
     'command',
     'CommandLine',
     'cmd',
@@ -114,9 +129,78 @@ function extractCallTarget(argsJson: string): string | undefined {
     if (typeof val !== 'string') continue;
     const trimmed = val.trim().replace(/\s+/g, ' ');
     if (!trimmed) continue;
-    return formatConciseTarget(trimmed, pathKeys.has(key));
+    return { concise: formatConciseTarget(trimmed, PATH_ARG_KEYS.has(key)), fullPath };
   }
-  return undefined;
+  return { fullPath };
+}
+
+function compileExemptPathRegexes(patterns?: readonly string[]): RegExp[] {
+  if (!patterns || patterns.length === 0) return [];
+  const out: RegExp[] = [];
+  for (const pat of patterns) {
+    try {
+      out.push(new RegExp(pat, 'i'));
+    } catch {
+      // Ignore malformed regex
+    }
+  }
+  return out;
+}
+
+function isExemptPath(fullPath: string | undefined, regexes: readonly RegExp[]): boolean {
+  if (!fullPath || regexes.length === 0) return false;
+  return regexes.some((re) => re.test(fullPath.replace(/\\/g, '/').trim()));
+}
+
+function buildArchivePayloadForToolResult(
+  part: ToolResultPart,
+  store: LoomStore,
+  dryRun?: boolean,
+): { archiveText: string; blobPath?: string } {
+  const attachedImagePaths: string[] = [];
+  if (part.images && part.images.length > 0) {
+    for (const img of part.images) {
+      if (img.blobRef) {
+        attachedImagePaths.push(img.blobRef);
+      } else if (img.dataBase64) {
+        const ext = (img.mimeType.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+        const imgPath = dryRun
+          ? `<dry-run-tool-image.${ext}>`
+          : store.writeBlob(Buffer.from(img.dataBase64, 'base64'), ext);
+        attachedImagePaths.push(imgPath);
+      }
+    }
+  }
+  const imageNote =
+    attachedImagePaths.length > 0 ? `[Attached images: ${attachedImagePaths.join(', ')}]` : '';
+  let vendorExtraNote = '';
+  const fr = part.rawVendor?.functionResponse as Record<string, unknown> | undefined;
+  if (fr && typeof fr === 'object') {
+    const extras: Record<string, unknown> = {};
+    if (Array.isArray(fr.parts) && fr.parts.length > 0) extras.parts = fr.parts;
+    if (fr.response && typeof fr.response === 'object') {
+      const extraResp: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(fr.response as Record<string, unknown>)) {
+        if (k !== 'output' && k !== 'error') extraResp[k] = v;
+      }
+      if (Object.keys(extraResp).length > 0) extras.responseExtras = extraResp;
+    }
+    if (Object.keys(extras).length > 0) {
+      vendorExtraNote = `[Preserved vendor tool metadata: ${JSON.stringify(extras)}]`;
+    }
+  }
+  const notesSuffix = [imageNote, vendorExtraNote].filter(Boolean).join('\n');
+  const archiveText =
+    notesSuffix && part.content
+      ? `${part.content}\n\n${notesSuffix}`
+      : notesSuffix || part.content;
+  const blobPath =
+    archiveText.length > 24_000
+      ? dryRun
+        ? '<dry-run-obs.txt>'
+        : store.writeBlob(archiveText, 'txt')
+      : undefined;
+  return { archiveText, blobPath };
 }
 
 /**
@@ -198,11 +282,14 @@ export function applyEpochObservationMasking(
   options: MaskApplyOptions = {},
 ): { messages: CanonicalMessage[]; result: MaskEpochResult } {
   const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
+  const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
+  const autoMode = config.autoMaskMode ?? 'manual';
 
-  // 1. Locate user turns (for stale inline-image offloading), tool_call targets, and all tool_result coordinates
+  // 1. Locate user turns (for stale inline-image offloading), tool_call targets/paths, and all tool_result coordinates
   const userIndices: number[] = [];
   const toolResultCoords: Array<{ msgIdx: number; partIdx: number }> = [];
   const callTargets = new Map<string, string>();
+  const callFullPaths = new Map<string, string>();
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
@@ -212,8 +299,9 @@ export function applyEpochObservationMasking(
     for (let j = 0; j < msg.parts.length; j++) {
       const part = msg.parts[j]!;
       if (part.type === 'tool_call' && part.callId) {
-        const target = extractCallTarget(part.argsJson);
-        if (target) callTargets.set(part.callId, target);
+        const info = extractCallTargetInfo(part.argsJson);
+        if (info.concise) callTargets.set(part.callId, info.concise);
+        if (info.fullPath) callFullPaths.set(part.callId, info.fullPath);
       } else if (part.type === 'tool_result') {
         toolResultCoords.push({ msgIdx: i, partIdx: j });
       }
@@ -242,7 +330,8 @@ export function applyEpochObservationMasking(
     return protectedSet;
   };
 
-  // Estimate already-archived savings OUTSIDE the baseline hot window to determine whether we're under hard pressure.
+  // Estimate already-archived savings OUTSIDE the baseline hot window (plus exact-call pruned items)
+  // to determine accurate effective token pressure.
   const baseProtectedToolSet = buildProtectedToolSet(config.keepRecentToolResults);
   let preliminaryArchivedSavings = 0;
   for (let i = 0; i < messages.length; i++) {
@@ -250,14 +339,25 @@ export function applyEpochObservationMasking(
     if (msg.protected) continue;
     for (let j = 0; j < msg.parts.length; j++) {
       const coord = `${i}:${j}`;
-      if (baseProtectedToolSet.has(coord)) continue;
       const part = msg.parts[j]!;
       if (part.type !== 'tool_result' || part.maskedObsId) continue;
-      const obsId = deterministicObsId(sessionId, part.name, part.content, part.isError, part.images);
+      const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+      const obsId = deterministicObsId(
+        sessionId,
+        part.name,
+        part.content,
+        part.isError,
+        part.images,
+        callTarget,
+        part.rawVendor,
+      );
       const archived = existingByObsId.get(obsId);
-      if (archived) {
-        preliminaryArchivedSavings += Math.max(0, archived.originalTokens - archived.stubTokens);
-      }
+      if (!archived) continue;
+      const exactPrunedMatch =
+        (Boolean(archived.callId) && part.callId === archived.callId) ||
+        (!part.callId && archived.msgSeq === msg.seq);
+      if (baseProtectedToolSet.has(coord) && !exactPrunedMatch) continue;
+      preliminaryArchivedSavings += Math.max(0, archived.originalTokens - archived.stubTokens);
     }
   }
 
@@ -266,10 +366,11 @@ export function applyEpochObservationMasking(
   const prelimCurrentTokens = Math.max(0, rawCurrentTokens - preliminaryArchivedSavings);
   const softThreshold = Math.floor(config.contextWindowTokens * config.softWatermarkRatio);
   const hardThreshold = Math.floor(config.contextWindowTokens * config.hardWatermarkRatio);
-  const underHardPressure = prelimCurrentTokens >= hardThreshold || Boolean(options.force);
+  const underHardPressure =
+    (autoMode !== 'manual' || Boolean(options.force)) &&
+    (prelimCurrentTokens >= hardThreshold || Boolean(options.force));
 
-  // Under hard watermark (>=75%): lower min-size threshold to 500 tokens and tighten tool hot window to 8
-  // so accumulated medium tool outputs (500-1200 tok) are swept before host truncation.
+  // Under hard watermark (>=75%) in auto/emergency mode: lower min-size threshold to 500 tokens and tighten hot window to 8.
   const effectiveMinObsTokens = underHardPressure
     ? Math.min(config.minMaskObservationTokens, 500)
     : config.minMaskObservationTokens;
@@ -277,12 +378,11 @@ export function applyEpochObservationMasking(
     ? Math.max(0, Math.min(config.keepRecentToolResults, 8))
     : Math.max(0, config.keepRecentToolResults);
 
-  // Hot window for tool outputs: ALWAYS checked BEFORE alreadyArchived lookup so newly replayed
-  // or repeated identical tool outputs inside the hot window remain verbatim!
+  // Hot window for tool outputs: checked BEFORE generic obsId lookup so re-reading a previously archived
+  // file with a fresh callId stays verbatim, while an explicit ctx_prune on THIS exact callId takes effect immediately!
   const protectedToolSet = buildProtectedToolSet(keepRecentCount);
 
-  // 3. Pass A: Identify previously archived observations OUTSIDE the hot window so their already-saved
-  // raw tokens never inflate effectiveCurrentTokens or the 12% dynamic cache-breakeven threshold.
+  // 3. Pass A: Identify previously archived observations (including explicit ctx_prune targets)
   interface Candidate {
     msgIdx: number;
     partIdx: number;
@@ -304,8 +404,6 @@ export function applyEpochObservationMasking(
 
     for (let j = 0; j < msg.parts.length; j++) {
       const coord = `${i}:${j}`;
-      if (protectedToolSet.has(coord)) continue;
-
       const part = msg.parts[j]!;
       if (part.type !== 'tool_result' || part.maskedObsId) continue;
 
@@ -320,91 +418,131 @@ export function applyEpochObservationMasking(
         part.rawVendor,
       );
       const archived = existingByObsId.get(obsId);
-      if (archived) {
-        const estSavings = Math.max(0, archived.originalTokens - archived.stubTokens);
-        alreadyArchivedSavings += estSavings;
-        alreadyArchivedCoords.add(coord);
-        candidates.push({
-          msgIdx: i,
-          partIdx: j,
-          obsId,
-          originalTokens: archived.originalTokens,
-          estimatedSavings: estSavings,
-          part,
-          msgSeq: msg.seq,
-          alreadyArchived: true,
-        });
-      }
+      if (!archived) continue;
+
+      const exactPrunedMatch =
+        (Boolean(archived.callId) && part.callId === archived.callId) ||
+        (!part.callId && archived.msgSeq === msg.seq);
+      if (protectedToolSet.has(coord) && !exactPrunedMatch) continue;
+
+      const callFullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
+      if (!exactPrunedMatch && isExemptPath(callFullPath, exemptPathRegexes)) continue;
+
+      const estSavings = Math.max(0, archived.originalTokens - archived.stubTokens);
+      alreadyArchivedSavings += estSavings;
+      alreadyArchivedCoords.add(coord);
+      candidates.push({
+        msgIdx: i,
+        partIdx: j,
+        obsId,
+        originalTokens: archived.originalTokens,
+        estimatedSavings: estSavings,
+        part,
+        msgSeq: msg.seq,
+        alreadyArchived: true,
+      });
     }
   }
 
   const currentTokens = Math.max(0, rawCurrentTokens - alreadyArchivedSavings);
 
-  // Pass B: Scan new stale candidates outside the tool hot window
+  // Pass B: Scan new stale candidates ONLY when automatic masking is enabled (or options.force is set)
   let newPotentialSavings = 0;
+  const allowAutoScan = Boolean(options.force) || autoMode === 'auto' || autoMode === 'emergency';
 
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i]!;
-    if (msg.protected) continue;
+  if (allowAutoScan) {
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i]!;
+      if (msg.protected) continue;
 
-    for (let j = 0; j < msg.parts.length; j++) {
-      const coord = `${i}:${j}`;
-      if (alreadyArchivedCoords.has(coord)) continue;
+      for (let j = 0; j < msg.parts.length; j++) {
+        const coord = `${i}:${j}`;
+        if (alreadyArchivedCoords.has(coord)) continue;
 
-      const part = msg.parts[j]!;
-      if (part.type !== 'tool_result' || part.maskedObsId) continue;
+        const part = msg.parts[j]!;
+        if (part.type !== 'tool_result' || part.maskedObsId) continue;
 
-      // Skip protected hot-window tool results and exempt tools (write/edit/ctx_*)
-      if (protectedToolSet.has(coord)) continue;
-      const lowerName = part.name.toLowerCase();
-      if (exemptTools.has(lowerName) || lowerName.startsWith('ctx_') || lowerName.includes('__ctx_')) continue;
+        // Skip protected hot-window tool results, exempt tools (write/edit/ctx_*),
+        // and exempt guidance/persona/skill/memory files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md, etc.)
+        if (protectedToolSet.has(coord)) continue;
+        const lowerName = part.name.toLowerCase();
+        if (exemptTools.has(lowerName) || lowerName.startsWith('ctx_') || lowerName.includes('__ctx_')) continue;
+        const callFullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
+        if (isExemptPath(callFullPath, exemptPathRegexes)) continue;
 
-      const inlineImageCount = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
-      const imageTokens = inlineImageCount * 1_250;
-      const origTokens = estimateTextTokens(part.content) + imageTokens;
-      if (origTokens < effectiveMinObsTokens) continue;
+        const inlineImageCount = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
+        const imageTokens = inlineImageCount * 1_250;
+        const origTokens = estimateTextTokens(part.content) + imageTokens;
+        if (origTokens < effectiveMinObsTokens) continue;
 
-      const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
-      const obsId = deterministicObsId(
-        sessionId,
-        part.name,
-        part.content,
-        part.isError,
-        part.images,
-        callTarget,
-        part.rawVendor,
-      );
-      const summaryLine = summarizeObservationLine(
-        part.name,
-        part.content,
-        part.isError,
-        callTarget,
-        part.images?.length ?? 0,
-      );
-      const stub = buildMaskStub(obsId, summaryLine, origTokens);
-      const stubTokens = estimateTextTokens(stub) + (part.images?.length ?? 0) * 24;
-      const savings = Math.max(0, origTokens - stubTokens);
-      if (savings <= 0) continue;
+        const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+        const obsId = deterministicObsId(
+          sessionId,
+          part.name,
+          part.content,
+          part.isError,
+          part.images,
+          callTarget,
+          part.rawVendor,
+        );
+        const summaryLine = summarizeObservationLine(
+          part.name,
+          part.content,
+          part.isError,
+          callTarget,
+          part.images?.length ?? 0,
+        );
+        const stub = buildMaskStub(obsId, summaryLine, origTokens);
+        const stubTokens = estimateTextTokens(stub) + (part.images?.length ?? 0) * 24;
+        const savings = Math.max(0, origTokens - stubTokens);
+        if (savings <= 0) continue;
 
-      candidates.push({
-        msgIdx: i,
-        partIdx: j,
-        obsId,
-        originalTokens: origTokens,
-        estimatedSavings: savings,
-        part,
-        msgSeq: msg.seq,
-        alreadyArchived: false,
-      });
-      newPotentialSavings += savings;
+        candidates.push({
+          msgIdx: i,
+          partIdx: j,
+          obsId,
+          originalTokens: origTokens,
+          estimatedSavings: savings,
+          part,
+          msgSeq: msg.seq,
+          alreadyArchived: false,
+        });
+        newPotentialSavings += savings;
+      }
     }
   }
 
-  // 4. Cache-aware dynamic breakeven gate (using effective post-existing-mask currentTokens)
+  // 4. Mode + cache-aware dynamic breakeven + watermark floor + epoch cooldown gate
   const dynamicBreakeven = Math.max(
     config.epochMinSavingsTokens,
-    Math.floor(currentTokens * (config.softEpochMinSavingsRatio ?? 0.12)),
+    Math.floor(currentTokens * (config.softEpochMinSavingsRatio ?? 0.18)),
   );
+  const minRatio = config.minMaskContextRatio ?? 0.35;
+  const minTokens = config.minMaskContextTokens ?? 110_000;
+  const ratioFloor = Math.floor(config.contextWindowTokens * minRatio);
+  const maskStartFloor =
+    minRatio <= 0 && minTokens <= 0
+      ? 0
+      : Math.min(softThreshold, Math.max(minTokens, Math.min(240_000, ratioFloor)));
+  const emergencyThreshold = Math.floor(
+    config.contextWindowTokens * (config.emergencyWatermarkRatio ?? 0.88),
+  );
+
+  let lastArchivedToolOrdinal = -1;
+  for (let k = 0; k < toolResultCoords.length; k++) {
+    const c = toolResultCoords[k]!;
+    if (alreadyArchivedCoords.has(`${c.msgIdx}:${c.partIdx}`)) {
+      lastArchivedToolOrdinal = k;
+    }
+  }
+  const staleBoundaryOrdinal = toolResultCoords.length - keepRecentCount - 1;
+  const newStaleToolsSinceLastEpoch =
+    lastArchivedToolOrdinal < 0
+      ? Number.POSITIVE_INFINITY
+      : Math.max(0, staleBoundaryOrdinal - lastArchivedToolOrdinal);
+  const minToolsBetweenEpochs = Math.max(0, config.minToolsBetweenEpochs ?? 10);
+  const cooldownSatisfied =
+    lastArchivedToolOrdinal < 0 || newStaleToolsSinceLastEpoch >= minToolsBetweenEpochs;
 
   let triggerNewEpoch = false;
   let reason: MaskEpochResult['reason'] = 'below_threshold';
@@ -412,17 +550,33 @@ export function applyEpochObservationMasking(
   if (options.force && newPotentialSavings > 0) {
     triggerNewEpoch = true;
     reason = 'forced';
-  } else if (currentTokens >= hardThreshold && newPotentialSavings >= Math.min(4_000, config.epochMinSavingsTokens)) {
-    // Emergency cliff protection before host truncation
+  } else if (autoMode === 'manual') {
+    // Pure model-driven mode: never silently open new masking epochs
+    triggerNewEpoch = false;
+    reason = 'below_threshold';
+  } else if (
+    currentTokens >= emergencyThreshold &&
+    newPotentialSavings >= Math.min(8_000, config.epochMinSavingsTokens)
+  ) {
+    // Emergency cliff protection (>=88%): bypass cooldown strictly to prevent hard host overflow
     triggerNewEpoch = true;
     reason = 'soft_watermark';
-  } else if (currentTokens >= softThreshold && newPotentialSavings >= dynamicBreakeven) {
-    // Above soft watermark: only break prompt cache when batch savings clear dynamic 12% breakeven
-    triggerNewEpoch = true;
-    reason = 'soft_watermark';
-  } else if (newPotentialSavings >= dynamicBreakeven) {
-    triggerNewEpoch = true;
-    reason = 'epoch_savings_threshold';
+  } else if (autoMode === 'auto') {
+    if (
+      currentTokens >= hardThreshold &&
+      cooldownSatisfied &&
+      newPotentialSavings >= Math.min(dynamicBreakeven, Math.max(20_000, Math.floor(currentTokens * 0.10)))
+    ) {
+      triggerNewEpoch = true;
+      reason = 'soft_watermark';
+    } else if (
+      currentTokens >= maskStartFloor &&
+      cooldownSatisfied &&
+      newPotentialSavings >= dynamicBreakeven
+    ) {
+      triggerNewEpoch = true;
+      reason = currentTokens >= softThreshold ? 'soft_watermark' : 'epoch_savings_threshold';
+    }
   }
 
   const candidateMap = new Map<string, Candidate>();
@@ -614,4 +768,269 @@ export function applyEpochObservationMasking(
       newlyMaskedSummaries,
     },
   };
+}
+
+/**
+ * List the heaviest unarchived tool outputs in the conversation (excluding exempt tools and
+ * protected guidance/persona/skill/memory files) so the model can choose exact `seq` targets
+ * to prune with `ctx_prune` or fold with `ctx_fold`.
+ */
+export function listTopPrunableOutputs(
+  sessionId: string,
+  messages: readonly CanonicalMessage[],
+  store: LoomStore,
+  config: ContextLoomConfig,
+  limit = 8,
+  minTokens = 600,
+): PrunableOutputMeta[] {
+  const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
+  const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
+  const callTargets = new Map<string, string>();
+  const callFullPaths = new Map<string, string>();
+
+  for (const msg of messages) {
+    for (const p of msg.parts) {
+      if (p.type === 'tool_call' && p.callId) {
+        const info = extractCallTargetInfo(p.argsJson);
+        if (info.concise) callTargets.set(p.callId, info.concise);
+        if (info.fullPath) callFullPaths.set(p.callId, info.fullPath);
+      }
+    }
+  }
+
+  const existingByObsId = new Map<string, ObservationMeta>();
+  for (const obs of store.listObservationMetas(sessionId)) {
+    existingByObsId.set(obs.obsId, obs);
+  }
+
+  const out: PrunableOutputMeta[] = [];
+  for (const msg of messages) {
+    if (msg.protected || msg.kind === 'folded_block') continue;
+    let msgTok = 0;
+    let firstTool = '';
+    let firstTarget: string | undefined;
+    let anyErr = false;
+
+    for (const part of msg.parts) {
+      if (part.type !== 'tool_result' || part.maskedObsId) continue;
+      const lower = part.name.toLowerCase();
+      if (exemptTools.has(lower) || lower.startsWith('ctx_') || lower.includes('__ctx_')) continue;
+      const fullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
+      if (isExemptPath(fullPath, exemptPathRegexes)) continue;
+
+      const target = part.callId ? callTargets.get(part.callId) : undefined;
+      const obsId = deterministicObsId(
+        sessionId,
+        part.name,
+        part.content,
+        part.isError,
+        part.images,
+        target,
+        part.rawVendor,
+      );
+      const archived = existingByObsId.get(obsId);
+      if (
+        archived &&
+        ((Boolean(archived.callId) && part.callId === archived.callId) ||
+          (!part.callId && archived.msgSeq === msg.seq))
+      ) {
+        continue;
+      }
+
+      const inlineImgs = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
+      const tok = estimateTextTokens(part.content) + inlineImgs * 1_250;
+      if (tok <= 0) continue;
+      msgTok += tok;
+      if (!firstTool) {
+        firstTool = part.name;
+        firstTarget = target;
+      }
+      if (part.isError) anyErr = true;
+    }
+
+    if (firstTool && msgTok >= minTokens) {
+      out.push({
+        seq: msg.seq,
+        toolName: firstTool,
+        target: firstTarget,
+        tokens: msgTok,
+        isError: anyErr || undefined,
+      });
+    }
+  }
+
+  out.sort((a, b) => b.tokens - a.tokens);
+  return out.slice(0, Math.max(1, limit));
+}
+
+/**
+ * Model-driven lightweight observation pruning (`ctx_prune`), combining OpenCode DCP `discard` + `extract`
+ * and Plan-Guided History Pruning while preserving 100% verbatim recall in SQLite FTS5.
+ */
+export function pruneObservations(
+  sessionId: string,
+  messages: readonly CanonicalMessage[],
+  req: PruneRequest,
+  store: LoomStore,
+  config: ContextLoomConfig,
+): PruneResult {
+  const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
+  const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
+  const callTargets = new Map<string, string>();
+  const callFullPaths = new Map<string, string>();
+  const bySeq = new Map<number, CanonicalMessage>();
+
+  for (const msg of messages) {
+    bySeq.set(msg.seq, msg);
+    for (const p of msg.parts) {
+      if (p.type === 'tool_call' && p.callId) {
+        const info = extractCallTargetInfo(p.argsJson);
+        if (info.concise) callTargets.set(p.callId, info.concise);
+        if (info.fullPath) callFullPaths.set(p.callId, info.fullPath);
+      }
+    }
+  }
+
+  const keepSet = new Set((req.keepSeqs ?? []).filter((n) => Number.isInteger(n)));
+  const noteBySeq = new Map<number, string | undefined>();
+  const explicitSeqs = new Set<number>();
+
+  for (const s of req.seqs ?? []) {
+    if (Number.isInteger(s)) {
+      explicitSeqs.add(s);
+      if (!noteBySeq.has(s)) noteBySeq.set(s, undefined);
+    }
+  }
+  for (const item of req.items ?? []) {
+    if (item && Number.isInteger(item.seq)) {
+      explicitSeqs.add(item.seq);
+      const trimmed = typeof item.note === 'string' && item.note.trim() ? item.note.trim() : undefined;
+      noteBySeq.set(item.seq, trimmed);
+    }
+  }
+
+  const targetSeqs = new Set<number>(explicitSeqs);
+  if (typeof req.throughSeq === 'number' && Number.isInteger(req.throughSeq)) {
+    for (const msg of messages) {
+      if (msg.seq <= req.throughSeq && !keepSet.has(msg.seq) && !msg.protected && msg.kind !== 'folded_block') {
+        if (msg.parts.some((p) => p.type === 'tool_result' && !p.maskedObsId)) {
+          targetSeqs.add(msg.seq);
+        }
+      }
+    }
+  }
+
+  const pruned: PruneEntryResult[] = [];
+  const skipped: PruneEntryResult[] = [];
+  let totalTokensSaved = 0;
+
+  const sortedSeqs = [...targetSeqs].sort((a, b) => a - b);
+  store.runInTransaction(() => {
+    for (const seq of sortedSeqs) {
+      const isExplicit = explicitSeqs.has(seq);
+      if (keepSet.has(seq)) {
+        if (isExplicit) skipped.push({ status: 'skipped', seq, reason: 'Excluded via keepSeqs' });
+        continue;
+      }
+      const msg = bySeq.get(seq);
+      if (!msg) {
+        skipped.push({ status: 'skipped', seq, reason: 'Message seq not found in active timeline' });
+        continue;
+      }
+      if (msg.protected) {
+        skipped.push({ status: 'skipped', seq, reason: 'Cannot prune protected active user turn' });
+        continue;
+      }
+      const toolParts = msg.parts.filter((p): p is ToolResultPart => p.type === 'tool_result');
+      if (toolParts.length === 0) {
+        if (isExplicit) {
+          skipped.push({ status: 'skipped', seq, reason: 'Message has no tool outputs (use ctx_fold for prose turns)' });
+        }
+        continue;
+      }
+
+      const note = noteBySeq.get(seq);
+      let prunedAnyInMsg = false;
+
+      for (const part of toolParts) {
+        if (part.maskedObsId) continue;
+        const lower = part.name.toLowerCase();
+        if (exemptTools.has(lower) || lower.startsWith('ctx_') || lower.includes('__ctx_')) {
+          if (isExplicit) {
+            skipped.push({ status: 'skipped', seq, toolName: part.name, reason: `Tool "${part.name}" is exempt from pruning` });
+          }
+          continue;
+        }
+        const fullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
+        if (!isExplicit && isExemptPath(fullPath, exemptPathRegexes)) {
+          // Bulk throughSeq NEVER touches protected guidance/memory/skill files
+          continue;
+        }
+
+        const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+        const inlineImgs = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
+        const origTokens = estimateTextTokens(part.content) + inlineImgs * 1_250;
+        if (!isExplicit && origTokens < 300) {
+          continue;
+        }
+
+        const obsId = deterministicObsId(
+          sessionId,
+          part.name,
+          part.content,
+          part.isError,
+          part.images,
+          callTarget,
+          part.rawVendor,
+        );
+
+        const summaryLine = note
+          ? `${part.name}${callTarget ? ` (${callTarget})` : ''}: ${note.replace(/\s+/g, ' ').slice(0, 220)}`
+          : summarizeObservationLine(
+              part.name,
+              part.content,
+              part.isError,
+              callTarget,
+              part.images?.length ?? 0,
+            );
+
+        const { archiveText, blobPath } = buildArchivePayloadForToolResult(part, store, false);
+        const stub = buildMaskStub(obsId, summaryLine, origTokens, blobPath);
+        const stubTokens = estimateTextTokens(stub) + (part.images?.length ?? 0) * 24;
+        const saved = Math.max(0, origTokens - stubTokens);
+
+        const obs: ArchivedObservation = {
+          obsId,
+          sessionId,
+          msgSeq: msg.seq,
+          toolName: part.name,
+          callId: part.callId ?? '',
+          summaryLine,
+          contentText: blobPath ? archiveText.slice(0, 16_000) : archiveText,
+          originalTokens: origTokens,
+          stubTokens,
+          blobPath,
+          createdAt: Date.now(),
+        };
+        store.saveObservation(obs);
+        prunedAnyInMsg = true;
+        totalTokensSaved += saved;
+        pruned.push({
+          status: 'pruned',
+          seq,
+          obsId,
+          toolName: part.name,
+          target: callTarget,
+          tokensSaved: saved,
+          note,
+        });
+      }
+
+      if (!prunedAnyInMsg && isExplicit && !skipped.some((s) => s.seq === seq)) {
+        skipped.push({ status: 'skipped', seq, reason: 'Already pruned or nothing eligible to prune' });
+      }
+    }
+  });
+
+  return { pruned, skipped, totalTokensSaved };
 }

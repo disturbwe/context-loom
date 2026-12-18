@@ -90,6 +90,12 @@ export function formatLoomActivity(event) {
       orcaSummary = [n, savings].filter(Boolean).join(' · ');
       break;
     }
+    case 'prune': {
+      const n = count && count > 0 ? `卸载 ${count} 条输出` : '卸载输出';
+      const outcome = failed ? (count && count > 0 ? '部分成功' : '失败') : undefined;
+      orcaSummary = [n, outcome, failed ? reason : undefined, savings, coverage].filter(Boolean).join(' · ');
+      break;
+    }
     case 'fold': {
       const outcome = failed ? (count && count > 0 ? '部分成功' : '失败') : undefined;
       const blk = count && count > 0 ? `${count} 块` : undefined;
