@@ -81,6 +81,15 @@ function formatStartSummary(toolName, argsObj) {
   }
 }
 
+function parseSavedTokens(rawText) {
+  const m = /~([\d.,]+)(K|M)?\s+tokens\s+saved/i.exec(rawText);
+  if (!m?.[1]) return 0;
+  const rawNum = Number.parseFloat(m[1].replaceAll(',', ''));
+  if (!Number.isFinite(rawNum) || rawNum <= 0) return 0;
+  const unit = m[2]?.toUpperCase();
+  return Math.round(rawNum * (unit === 'M' ? 1_000_000 : unit === 'K' ? 1_000 : 1));
+}
+
 function formatEndSummary(toolName, argsObj, msg) {
   const rawText = extractResultText(msg.result);
   const a = argsObj && typeof argsObj === 'object' ? argsObj : {};
@@ -90,15 +99,9 @@ function formatEndSummary(toolName, argsObj, msg) {
     case 'ctx_prune': {
       const prunedMatch = /(\d+)\s+pruned/i.exec(rawText);
       const skippedMatch = /(\d+)\s+skipped/i.exec(rawText);
-      const savedMatch = /~([\d.,]+)(K|M)?\s+tokens\s+saved/i.exec(rawText);
       const pruned = prunedMatch ? Number.parseInt(prunedMatch[1], 10) : 0;
       const skipped = skippedMatch ? Number.parseInt(skippedMatch[1], 10) : 0;
-      let saved = 0;
-      if (savedMatch?.[1]) {
-        const rawNum = Number.parseFloat(savedMatch[1].replaceAll(',', ''));
-        const unit = savedMatch[2]?.toUpperCase();
-        saved = Math.round(rawNum * (unit === 'M' ? 1_000_000 : unit === 'K' ? 1_000 : 1));
-      }
+      const saved = parseSavedTokens(rawText);
       const savings = saved > 0 ? `约省 ${saved.toLocaleString('en-US')} tokens` : undefined;
       const seqs = [];
       for (const m of rawText.matchAll(/\+\s+seq\s+(\d+)\s+->/gi)) {
@@ -119,10 +122,9 @@ function formatEndSummary(toolName, argsObj, msg) {
     case 'compress': {
       const committedMatch = /(\d+)\s+committed/i.exec(rawText);
       const skippedMatch = /(\d+)\s+skipped/i.exec(rawText);
-      const savedMatch = /~([\d,]+)\s+tokens\s+saved/i.exec(rawText);
       const committed = committedMatch ? Number.parseInt(committedMatch[1], 10) : 0;
       const skipped = skippedMatch ? Number.parseInt(skippedMatch[1], 10) : 0;
-      const saved = savedMatch ? Number.parseInt(savedMatch[1].replaceAll(',', ''), 10) : 0;
+      const saved = parseSavedTokens(rawText);
       const spans = [];
       for (const m of rawText.matchAll(/seq\s+(\d+)\s*[-–]\s*(\d+)/gi)) {
         const s = `seq ${m[1]}\u2013${m[2]}`;

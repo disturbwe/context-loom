@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { buildToolActivityEvent } from '../src/activity.js';
 import { resolveTargetUrl, startLoomProxy } from '../src/server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -189,10 +190,14 @@ describe('Context Loom local activity channel & Orca wrappers', () => {
     });
 
     const bigOutput = Array.from({ length: 80 }, (_, i) => `HUGE_FILE_TOKEN_LINE_${i} = baseline_value_${i}`).join('\n');
+    const hostConvUuid = '11111111-2222-4333-8444-555555555555';
     const makePayload = (sessionId: string) => ({
       model: 'gemini-4-neon-high',
       request: {
         sessionId,
+        systemInstruction: {
+          parts: [{ text: `<user_information>\nConversation ID: ${hostConvUuid}\n</user_information>` }],
+        },
         contents: [
           { role: 'user', parts: [{ text: 'Step 1' }] },
           { role: 'model', parts: [{ text: 'Acknowledged step 1' }] },
@@ -230,6 +235,17 @@ describe('Context Loom local activity channel & Orca wrappers', () => {
     const foldEv = loomSock.events.find((e) => e.kind === 'fold')!;
     expect(foldEv.failed).toBe(false);
     expect(foldEv.count).toBe(1);
+    expect(foldEv.sessionId).toBe(hostConvUuid);
+
+    // Verify K/M formatted token savings parsing for ctx_fold
+    const parsedFoldK = buildToolActivityEvent(
+      'ctx_fold',
+      {},
+      'Fold complete: 2 committed, 0 skipped, ~55.9K tokens saved.\n  + blk_a (seq 28-40): saved ~20.1K tok',
+      false,
+    );
+    expect(parsedFoldK?.estimatedSaved).toBe(55900);
+    expect(parsedFoldK?.ranges).toEqual(['seq 28\u201340']);
 
     // 2. Steady-state repeat request must NOT emit a duplicate mask event
     const beforeSteadyCount = loomSock.events.length;
@@ -338,8 +354,51 @@ rl.on('line', (line) => {
     expect(update.status).toBe('completed');
     expect((update.rawInput as { command: string }).command).toBe('归档 7 条输出 · 约省 44,135 tokens');
 
+    // Start a SECOND concurrent ACP session on the same shared process:
+    // events carrying explicit sessionId MUST route cleanly to the matching session without dropping!
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 43, method: 'session/prompt', params: { sessionId: 's_orca_2' } }) + '\n');
+    await waitFor(() => (lines.filter((m) => m.method === 'debug/env').length >= 2 ? true : undefined));
+
+    // 1) Ambiguous event without sessionId MUST be dropped when 2 sessions are active
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ path: sockPath }, () => {
+        sock.end(JSON.stringify({ v: 1, kind: 'fold', failed: false, count: 1, estimatedSaved: 1000 }), 'utf8', resolve);
+      });
+      sock.on('error', reject);
+    });
+    // 2) Targeted event with sessionId='s_orca_2' MUST land cleanly in s_orca_2
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ path: sockPath }, () => {
+        sock.end(
+          JSON.stringify({
+            v: 1,
+            kind: 'fold',
+            sessionId: 's_orca_2',
+            failed: false,
+            count: 2,
+            estimatedSaved: 55900,
+            ranges: ['seq 28\u201340'],
+          }),
+          'utf8',
+          resolve,
+        );
+      });
+      sock.on('error', reject);
+    });
+
+    const routedUpdate = await waitFor(() =>
+      lines.find((m) => m.method === 'session/update' && (m.params as { sessionId?: string })?.sessionId === 's_orca_2'),
+    );
+    const routedPayload = (routedUpdate.params as { update: Record<string, unknown> }).update;
+    expect((routedPayload.rawInput as { command: string }).command).toBe(
+      '折叠上下文 · 约省 55,900 tokens · 2 块 · seq 28–40',
+    );
+    // Ensure the ambiguous event did NOT leak into s_orca_1
+    expect(lines.filter((m) => m.method === 'session/update').length).toBe(2);
+
     // Finish child and assert socket is cleaned up on exit
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'test/finish', params: { promptId: 42 } }) + '\n');
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'test/finish', params: { promptId: 43 } }) + '\n');
     child.stdin.end();
     await new Promise<void>((resolve) => child.once('close', () => resolve()));
     expect(fs.existsSync(sockPath)).toBe(false);

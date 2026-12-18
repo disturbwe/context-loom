@@ -181,11 +181,19 @@ async function startActivity() {
     });
     peer.on('end', () => {
       try {
-        const activity = formatLoomActivity(JSON.parse(body));
+        const rawEvent = JSON.parse(body);
+        const activity = formatLoomActivity(rawEvent);
         const sessions = new Set(prompts.values());
-        // Only emit into an unambiguous single active ACP turn so concurrent sessions never cross-wire
-        if (sessions.size !== 1 || !activity) return;
-        const [sessionId] = sessions;
+        const explicitSessionId = typeof rawEvent?.sessionId === 'string' ? rawEvent.sessionId.trim() : '';
+        // Prefer exact ACP sessionId routing so concurrent chats sharing one agy process never drop or cross-wire;
+        // fall back to unambiguous single-active-session routing for legacy events without sessionId.
+        let sessionId;
+        if (explicitSessionId && sessions.has(explicitSessionId)) {
+          sessionId = explicitSessionId;
+        } else if (sessions.size === 1) {
+          [sessionId] = sessions;
+        }
+        if (!sessionId || !activity) return;
         const isOrca = process.env.ORCA_STRUCTURED_SESSION === '1';
         process.stdout.write(
           `${JSON.stringify({

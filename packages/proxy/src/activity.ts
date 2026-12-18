@@ -5,6 +5,8 @@ import type { MaskEpochResult } from '@context-loom/core';
 export interface ActivityChannel {
   kind: 'loom' | 't3_bili';
   nonce: string;
+  /** Host ACP/conversation UUID used to route events accurately when multiple chats share one host process. */
+  hostSessionId?: string;
 }
 
 export type LoomActivityKind = 'mask' | 'prune' | 'fold' | 'restore' | 'search' | 'ledger' | 'status' | 'cache';
@@ -78,12 +80,22 @@ function toLegacyT3BiliPayload(ev: LoomActivityEvent): string | null {
   return Buffer.byteLength(serialized, 'utf8') <= 500 ? serialized : null;
 }
 
-function toLoomActivityPayload(ev: LoomActivityEvent): string {
+function parseFormattedSavedTokens(text: string): number {
+  const m = /~([\d.,]+)(K|M)?\s+tokens\s+saved/i.exec(text);
+  if (!m?.[1]) return 0;
+  const rawNum = Number.parseFloat(m[1].replaceAll(',', ''));
+  if (!Number.isFinite(rawNum) || rawNum <= 0) return 0;
+  const unit = m[2]?.toUpperCase();
+  return Math.round(rawNum * (unit === 'M' ? 1_000_000 : unit === 'K' ? 1_000 : 1));
+}
+
+function toLoomActivityPayload(ev: LoomActivityEvent, hostSessionId?: string): string {
   const safeDetail = ev.detail && ev.detail.length > 2400 ? `${ev.detail.slice(0, 2400)}\n…` : ev.detail;
   const payload = {
     v: 1,
     kind: ev.kind,
     failed: Boolean(ev.failed),
+    ...(hostSessionId ? { sessionId: hostSessionId.slice(0, 128) } : {}),
     ...(Number.isSafeInteger(ev.count) ? { count: ev.count } : {}),
     ...(Number.isSafeInteger(ev.estimatedSaved) && (ev.estimatedSaved ?? 0) > 0
       ? { estimatedSaved: ev.estimatedSaved }
@@ -109,7 +121,9 @@ export function emitLoomActivity(channel: ActivityChannel | undefined, event: Lo
   if (!sockPath) return;
 
   const body =
-    channel.kind === 'loom' ? toLoomActivityPayload(event) : toLegacyT3BiliPayload(event);
+    channel.kind === 'loom'
+      ? toLoomActivityPayload(event, channel.hostSessionId)
+      : toLegacyT3BiliPayload(event);
   if (!body) return;
 
   try {
@@ -158,15 +172,9 @@ export function buildToolActivityEvent(
     case 'ctx_prune': {
       const prunedMatch = /(\d+)\s+pruned/i.exec(resultText);
       const skippedMatch = /(\d+)\s+skipped/i.exec(resultText);
-      const savedMatch = /~([\d.,]+)(K|M)?\s+tokens\s+saved/i.exec(resultText);
       const prunedCount = prunedMatch ? Number.parseInt(prunedMatch[1]!, 10) : 0;
       const skippedCount = skippedMatch ? Number.parseInt(skippedMatch[1]!, 10) : 0;
-      let saved = 0;
-      if (savedMatch?.[1]) {
-        const rawNum = Number.parseFloat(savedMatch[1].replaceAll(',', ''));
-        const unit = savedMatch[2]?.toUpperCase();
-        saved = Math.round(rawNum * (unit === 'M' ? 1_000_000 : unit === 'K' ? 1_000 : 1));
-      }
+      const saved = parseFormattedSavedTokens(resultText);
       const seqs: string[] = [];
       for (const m of resultText.matchAll(/\+\s+seq\s+(\d+)\s+->/gi)) {
         const label = `seq ${m[1]}`;
@@ -191,10 +199,9 @@ export function buildToolActivityEvent(
     case 'ctx_fold': {
       const committedMatch = /(\d+)\s+committed/i.exec(resultText);
       const skippedMatch = /(\d+)\s+skipped/i.exec(resultText);
-      const savedMatch = /~([\d,]+)\s+tokens\s+saved/i.exec(resultText);
       const committed = committedMatch ? Number.parseInt(committedMatch[1]!, 10) : 0;
       const skipped = skippedMatch ? Number.parseInt(skippedMatch[1]!, 10) : 0;
-      const saved = savedMatch ? Number.parseInt(savedMatch[1]!.replaceAll(',', ''), 10) : 0;
+      const saved = parseFormattedSavedTokens(resultText);
       const ranges: string[] = [];
       for (const m of resultText.matchAll(/seq\s+(\d+)\s*[-–]\s*(\d+)/gi)) {
         const span = `seq ${m[1]}\u2013${m[2]}`;

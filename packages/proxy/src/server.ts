@@ -203,6 +203,21 @@ function extractOpenAIConversationId(body?: Record<string, unknown>): string | u
   return undefined;
 }
 
+function extractGeminiConversationId(inner?: Record<string, unknown>): string | undefined {
+  if (!inner || typeof inner !== 'object') return undefined;
+  const sys = inner.systemInstruction as { parts?: Array<{ text?: unknown }> } | undefined;
+  const parts = Array.isArray(sys?.parts) ? sys.parts : [];
+  for (const part of parts) {
+    if (typeof part?.text !== 'string') continue;
+    const m =
+      /(?:^|\n)Conversation ID:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(
+        part.text,
+      ) || /\/brain\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(part.text);
+    if (m?.[1]) return m[1];
+  }
+  return undefined;
+}
+
 export function deriveSessionId(
   headers: http.IncomingHttpHeaders,
   protocol: WireProtocol,
@@ -739,6 +754,11 @@ export async function startLoomProxy(
           stats.requestsHandled++;
           delete forwardHeaders['accept-encoding'];
 
+          const hostSessionId = extractGeminiConversationId(inner);
+          const geminiActivityChannel = target.activityChannel
+            ? { ...target.activityChannel, ...(hostSessionId ? { hostSessionId } : {}) }
+            : undefined;
+
           geminiLoopSetup = {
             engine,
             sessionId,
@@ -752,7 +772,7 @@ export async function startLoomProxy(
             pendingNotes,
             sendUpstream: sendWithRetry,
             clientRes: res,
-            activityChannel: target.activityChannel,
+            activityChannel: geminiActivityChannel,
             onStats: (delta) => {
               stats.totalTokensSaved += delta.tokensSaved;
               stats.sanitizerRepairs += delta.sanitizerRepairs;
