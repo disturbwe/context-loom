@@ -13,6 +13,12 @@ import {
   injectToolsGemini,
 } from '@context-loom/codecs';
 import {
+  buildMaskActivityEvent,
+  buildToolActivityEvent,
+  emitLoomActivity,
+  type ActivityChannel,
+} from './activity.js';
+import {
   createSafeResponseWriter,
   extractGeminiHostToolNames,
   filterResponseHeaders,
@@ -254,6 +260,7 @@ export interface GeminiLoopContext {
   clientRes: http.ServerResponse;
   onStats: (delta: { tokensSaved: number; sanitizerRepairs: number; toolLoops: number }) => void;
   keepaliveIntervalMs?: number;
+  activityChannel?: ActivityChannel;
 }
 
 const MAX_TOOL_LOOPS = 8;
@@ -288,6 +295,10 @@ export async function handleGeminiWithToolLoop(ctx: GeminiLoopContext): Promise<
       const canonicalName = resolveLoomToolName(call.functionCall.name, hostToolNames) ?? call.functionCall.name;
       const mappedArgs = mapLegacyArgs(canonicalName, call.functionCall.args ?? {});
       const res = executeLoomTool(engine, sessionId, baseCanonical, canonicalName, mappedArgs);
+      const actEv = buildToolActivityEvent(canonicalName, mappedArgs, res.text, Boolean(res.isError));
+      if (actEv) {
+        emitLoomActivity(ctx.activityChannel, actEv);
+      }
       out.push({
         id: call.functionCall.id,
         name: call.functionCall.name,
@@ -329,6 +340,12 @@ export async function handleGeminiWithToolLoop(ctx: GeminiLoopContext): Promise<
       sanitizerRepairs: mat.sanitizer.synthesizedToolResults + mat.sanitizer.droppedOrphanToolResults,
       toolLoops: loop > 0 ? 1 : 0,
     });
+    if (loop === 0) {
+      const maskEv = buildMaskActivityEvent(mat.masking);
+      if (maskEv) {
+        emitLoomActivity(ctx.activityChannel, maskEv);
+      }
+    }
 
     // Attach queued mixed-tool results or watermark advisory cleanly to tail user/tool turn (0 prefix churn)
     const outMessages = [...mat.messages];

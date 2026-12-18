@@ -435,6 +435,9 @@ export function applyEpochObservationMasking(
   // 5. Apply masking & stale image offloading
   let maskedCount = 0;
   let tokensSaved = 0;
+  let newlyMaskedCount = 0;
+  let newlyTokensSaved = 0;
+  const newlyMaskedSummaries: string[] = [];
   const obsIds: string[] = [];
 
   const outMessages: CanonicalMessage[] = messages.map((msg, msgIdx) => {
@@ -570,8 +573,16 @@ export function applyEpochObservationMasking(
       }
 
       const stub = buildMaskStub(obs.obsId, obs.summaryLine, obs.originalTokens, obs.blobPath);
+      const savedForItem = Math.max(0, obs.originalTokens - obs.stubTokens);
       maskedCount++;
-      tokensSaved += Math.max(0, obs.originalTokens - obs.stubTokens);
+      tokensSaved += savedForItem;
+      if (!cand.alreadyArchived) {
+        newlyMaskedCount++;
+        newlyTokensSaved += savedForItem;
+        if (newlyMaskedSummaries.length < 8) {
+          newlyMaskedSummaries.push(`${obs.obsId} · ${obs.summaryLine}`);
+        }
+      }
       obsIds.push(obs.obsId);
 
       const maskedPart: ToolResultPart = {
@@ -598,6 +609,9 @@ export function applyEpochObservationMasking(
       maskedCount,
       tokensSaved,
       obsIds,
+      newlyMaskedCount,
+      newlyTokensSaved,
+      newlyMaskedSummaries,
     },
   };
 }

@@ -1,0 +1,372 @@
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { resolveTargetUrl, startLoomProxy } from '../src/server.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+
+function startMockUpstream(
+  handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void,
+): Promise<{ server: http.Server; url: string }> {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => handler(req, Buffer.concat(chunks).toString('utf8'), res));
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as net.AddressInfo;
+      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function listenUnixSocket(sockPath: string): Promise<{ server: net.Server; events: Array<Record<string, unknown>> }> {
+  return new Promise((resolve, reject) => {
+    const events: Array<Record<string, unknown>> = [];
+    const server = net.createServer((peer) => {
+      let buf = '';
+      peer.setEncoding('utf8');
+      peer.on('data', (c) => (buf += c));
+      peer.on('end', () => {
+        try {
+          events.push(JSON.parse(buf) as Record<string, unknown>);
+        } catch {
+          // ignore
+        }
+      });
+    });
+    server.once('error', reject);
+    server.listen(sockPath, () => resolve({ server, events }));
+  });
+}
+
+async function waitFor<T>(fn: () => T | undefined, timeoutMs = 3000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const v = fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+describe('Context Loom local activity channel & Orca wrappers', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    delete process.env.CONTEXT_LOOM_ACTIVITY_DIR;
+    delete process.env.CONTEXT_LOOM_LEGACY_ACTIVITY_DIR;
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+  });
+
+  it('parses /loom-act, /bili, and /t3-bili activity routes cleanly', () => {
+    const nonce = 'a'.repeat(32);
+    const r1 = resolveTargetUrl(`/loom-act/${nonce}/bili/https://example.com/v1internal:streamGenerateContent?alt=sse`, {});
+    expect(r1?.targetUrl).toBe('https://example.com/v1internal:streamGenerateContent?alt=sse');
+    expect(r1?.activityChannel).toEqual({ kind: 'loom', nonce });
+
+    const r2 = resolveTargetUrl(`/t3-bili/${nonce}/bili/https://example.com/v1internal:streamGenerateContent`, {});
+    expect(r2?.activityChannel).toEqual({ kind: 't3_bili', nonce });
+
+    const r3 = resolveTargetUrl('/bili/https://example.com/v1internal:streamGenerateContent', {});
+    expect(r3?.targetUrl).toBe('https://example.com/v1internal:streamGenerateContent');
+    expect(r3?.activityChannel).toBeUndefined();
+  });
+
+  it('emits mask (only on new epoch), fold, restore, and legacy t3-bili events over Unix Domain Socket', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-act-test-'));
+    const actDir = path.join(tmpDir, 'act');
+    const legacyDir = path.join(tmpDir, 'legacy');
+    fs.mkdirSync(actDir, { mode: 0o700 });
+    fs.mkdirSync(legacyDir, { mode: 0o700 });
+    process.env.CONTEXT_LOOM_ACTIVITY_DIR = actDir;
+    process.env.CONTEXT_LOOM_LEGACY_ACTIVITY_DIR = legacyDir;
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const loomNonce = randomBytes(16).toString('hex');
+    const legacyNonce = randomBytes(16).toString('hex');
+    const loomSock = await listenUnixSocket(path.join(actDir, `${loomNonce}.sock`));
+    const legacySock = await listenUnixSocket(path.join(legacyDir, `${legacyNonce}.sock`));
+    cleanups.push(() => new Promise<void>((r) => loomSock.server.close(() => r())));
+    cleanups.push(() => new Promise<void>((r) => legacySock.server.close(() => r())));
+
+    let gemCall = 0;
+    const upstream = await startMockUpstream((_req, _body, res) => {
+      gemCall++;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (gemCall === 1) {
+        // Turn 1: model calls ctx_fold on seq 1-2
+        res.write(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [
+                {
+                  content: {
+                    role: 'model',
+                    parts: [
+                      {
+                        functionCall: {
+                          id: 'fc_fold',
+                          name: 'ctx_fold',
+                          args: {
+                            ranges: [{ startSeq: 1, endSeq: 2, topic: 'Initial scan', summary: 'Scanned baseline docs.' }],
+                          },
+                        },
+                      },
+                    ],
+                  },
+                  finishReason: 'STOP',
+                },
+              ],
+            },
+          })}\n\n`,
+        );
+      } else if (gemCall === 2) {
+        // Loop 2: model calls ctx_search
+        res.write(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [
+                {
+                  content: {
+                    role: 'model',
+                    parts: [
+                      {
+                        functionCall: {
+                          id: 'fc_search',
+                          name: 'ctx_search',
+                          args: { query: 'HUGE_FILE_TOKEN' },
+                        },
+                      },
+                    ],
+                  },
+                  finishReason: 'STOP',
+                },
+              ],
+            },
+          })}\n\n`,
+        );
+      } else {
+        res.write(
+          `data: ${JSON.stringify({
+            response: {
+              candidates: [{ content: { role: 'model', parts: [{ text: 'All done.' }] }, finishReason: 'STOP' }],
+            },
+          })}\n\n`,
+        );
+      }
+      res.end();
+    });
+    cleanups.push(() => new Promise<void>((r) => upstream.server.close(() => r())));
+
+    const proxy = await startLoomProxy({
+      port: 0,
+      dataDir: path.join(tmpDir, 'db'),
+      injectTools: true,
+      engine: {
+        keepRecentToolResults: 1,
+        minMaskObservationTokens: 200,
+        epochMinSavingsTokens: 200,
+      },
+    });
+    cleanups.push(async () => {
+      await proxy.close();
+      proxy.engine.store.close();
+    });
+
+    const bigOutput = Array.from({ length: 80 }, (_, i) => `HUGE_FILE_TOKEN_LINE_${i} = baseline_value_${i}`).join('\n');
+    const makePayload = (sessionId: string) => ({
+      model: 'gemini-4-neon-high',
+      request: {
+        sessionId,
+        contents: [
+          { role: 'user', parts: [{ text: 'Step 1' }] },
+          { role: 'model', parts: [{ text: 'Acknowledged step 1' }] },
+          { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'read_file', args: { Path: '/repo/a.ts' } } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'c1', name: 'read_file', response: { output: bigOutput } } }] },
+          { role: 'model', parts: [{ functionCall: { id: 'c2', name: 'read_file', args: { Path: '/repo/b.ts' } } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'c2', name: 'read_file', response: { output: 'recent hot output' } } }] },
+          { role: 'user', parts: [{ text: 'Now summarize and fold' }] },
+        ],
+      },
+    });
+
+    // 1. Native /loom-act/<nonce> route: triggers mask + fold + search
+    const r1 = await fetch(
+      `${proxy.url}/loom-act/${loomNonce}/loom/${upstream.url}/v1internal:streamGenerateContent?alt=sse`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(makePayload('act_sess_1')),
+      },
+    );
+    expect(r1.status).toBe(200);
+    expect(await r1.text()).toContain('All done.');
+
+    await waitFor(() => (loomSock.events.length >= 3 ? true : undefined));
+    const kinds = loomSock.events.map((e) => e.kind);
+    expect(kinds).toContain('mask');
+    expect(kinds).toContain('fold');
+    expect(kinds).toContain('search');
+
+    const maskEv = loomSock.events.find((e) => e.kind === 'mask')!;
+    expect(maskEv.count).toBe(1);
+    expect(Number(maskEv.estimatedSaved)).toBeGreaterThan(200);
+
+    const foldEv = loomSock.events.find((e) => e.kind === 'fold')!;
+    expect(foldEv.failed).toBe(false);
+    expect(foldEv.count).toBe(1);
+
+    // 2. Steady-state repeat request must NOT emit a duplicate mask event
+    const beforeSteadyCount = loomSock.events.length;
+    const r2 = await fetch(
+      `${proxy.url}/loom-act/${loomNonce}/loom/${upstream.url}/v1internal:streamGenerateContent?alt=sse`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(makePayload('act_sess_1')),
+      },
+    );
+    await r2.text();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(loomSock.events.length).toBe(beforeSteadyCount);
+
+    // 3. Legacy /t3-bili/<nonce>/bili/ route emits backward-compatible payload (<= 512 bytes)
+    const rLegacy = await fetch(
+      `${proxy.url}/t3-bili/${legacyNonce}/bili/${upstream.url}/v1internal:streamGenerateContent?alt=sse`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(makePayload('act_sess_legacy')),
+      },
+    );
+    await rLegacy.text();
+    await waitFor(() => (legacySock.events.length >= 1 ? true : undefined));
+    expect(legacySock.events[0]!.blocks).toBe(1);
+    expect(legacySock.events[0]!.failed).toBe(false);
+    expect(Number(legacySock.events[0]!.estimatedSaved)).toBeGreaterThan(200);
+  });
+
+  it('scripts/agy-with-loom-activity.mjs rewrites CLOUD_CODE_URL, emits Orca tool_call updates, and cleans up socket', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-agy-wrap-'));
+    const actDir = path.join(tmpDir, 'sockets');
+    fs.mkdirSync(actDir, { mode: 0o700 });
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    // Fake agy ACP binary that prints its received CLOUD_CODE_URL and waits for stdin EOF
+    const fakeAgy = path.join(tmpDir, 'fake-agy.mjs');
+    fs.writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'debug/env', params: { cloudUrl: process.env.CLOUD_CODE_URL } }) + '\\n');
+  } else if (msg.method === 'test/finish') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.params.promptId, result: { ok: true } }) + '\\n');
+    rl.close();
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const wrapper = path.join(REPO_ROOT, 'scripts', 'agy-with-loom-activity.mjs');
+    const child = spawn(process.execPath, [wrapper, 'acp'], {
+      env: {
+        ...process.env,
+        ORCA_LOOM_AGY_BIN: fakeAgy,
+        ORCA_STRUCTURED_SESSION: '1',
+        CLOUD_CODE_URL: 'http://127.0.0.1:18790/bili/https://daily-cloudcode-pa.googleapis.com',
+        CONTEXT_LOOM_ACTIVITY_DIR: actDir,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const lines: Array<Record<string, unknown>> = [];
+    let outBuf = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      outBuf += chunk;
+      let idx: number;
+      while ((idx = outBuf.indexOf('\n')) !== -1) {
+        const line = outBuf.slice(0, idx).trim();
+        outBuf = outBuf.slice(idx + 1);
+        if (line) lines.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    // Start an active ACP prompt turn
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'session/prompt', params: { sessionId: 's_orca_1' } }) + '\n');
+
+    const envMsg = await waitFor(() => lines.find((m) => m.method === 'debug/env'));
+    const rewrittenUrl = String((envMsg.params as { cloudUrl: string }).cloudUrl);
+    const nonceMatch = /^http:\/\/127\.0\.0\.1:18790\/loom-act\/([a-f0-9]{32})\/bili\/https:\/\/daily-cloudcode-pa\.googleapis\.com$/.exec(rewrittenUrl);
+    expect(nonceMatch).not.toBeNull();
+    const sockPath = path.join(actDir, `${nonceMatch![1]}.sock`);
+    expect(fs.existsSync(sockPath)).toBe(true);
+
+    // Push a rich mask activity event into the wrapper's live Unix socket
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ path: sockPath }, () => {
+        sock.end(JSON.stringify({ v: 1, kind: 'mask', failed: false, count: 7, estimatedSaved: 44135, detail: 'detail body' }), 'utf8', resolve);
+      });
+      sock.on('error', reject);
+    });
+
+    const updateMsg = await waitFor(() => lines.find((m) => m.method === 'session/update'));
+    const update = (updateMsg.params as { sessionId: string; update: Record<string, unknown> }).update;
+    expect((updateMsg.params as { sessionId: string }).sessionId).toBe('s_orca_1');
+    expect(update.sessionUpdate).toBe('tool_call');
+    expect(update.title).toBe('context-loom');
+    expect(update.status).toBe('completed');
+    expect((update.rawInput as { command: string }).command).toBe('归档 7 条输出 · 约省 44,135 tokens');
+
+    // Finish child and assert socket is cleaned up on exit
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'test/finish', params: { promptId: 42 } }) + '\n');
+    child.stdin.end();
+    await new Promise<void>((resolve) => child.once('close', () => resolve()));
+    expect(fs.existsSync(sockPath)).toBe(false);
+  });
+
+  it('scripts/pi-with-loom-activity.mjs formats ctx_* tool calls cleanly without touching host tools', async () => {
+    const mod = await import(path.join(REPO_ROOT, 'scripts', 'pi-with-loom-activity.mjs'));
+    const rewrite = mod.createPiLineRewriter() as (line: string) => string;
+
+    const startLine = JSON.stringify({
+      type: 'tool_execution_start',
+      toolCallId: 'tc_1',
+      toolName: 'ctx_fold',
+      args: { ranges: [{ startSeq: 2, endSeq: 12 }] },
+    });
+    const outStart = JSON.parse(rewrite(startLine));
+    expect(outStart.toolName).toBe('context-loom');
+    expect(outStart.args.command).toBe('折叠上下文 · 折叠中 · seq 2–12');
+
+    const endLine = JSON.stringify({
+      type: 'tool_execution_end',
+      toolCallId: 'tc_1',
+      toolName: 'ctx_fold',
+      isError: false,
+      result: { content: [{ type: 'text', text: 'Folded 1 committed (~10,400 tokens saved), 0 skipped:\n- blk_2_12_abc123 (seq 2-12)' }] },
+    });
+    const outEnd = JSON.parse(rewrite(endLine));
+    expect(outEnd.toolName).toBe('context-loom');
+    expect(outEnd.args.command).toBe('折叠上下文 · 约省 10,400 tokens · 1 块 · seq 2–12');
+
+    const bashLine = JSON.stringify({ type: 'tool_execution_start', toolCallId: 'tc_2', toolName: 'bash', args: { command: 'ls' } });
+    expect(rewrite(bashLine)).toBe(bashLine);
+  });
+});

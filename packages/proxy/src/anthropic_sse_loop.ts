@@ -15,6 +15,12 @@ import {
   type AnthropicPayload,
 } from '@context-loom/codecs';
 import {
+  buildMaskActivityEvent,
+  buildToolActivityEvent,
+  emitLoomActivity,
+  type ActivityChannel,
+} from './activity.js';
+import {
   createSafeResponseWriter,
   extractAnthropicHostToolNames,
   filterResponseHeaders,
@@ -279,6 +285,7 @@ export interface AnthropicLoopParams {
   clientRes: http.ServerResponse;
   onStats: (delta: { tokensSaved: number; sanitizerRepairs: number; toolLoops: number }) => void;
   keepaliveIntervalMs?: number;
+  activityChannel?: ActivityChannel;
 }
 
 /**
@@ -314,6 +321,10 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
       const rawArgs = c.input && typeof c.input === 'object' ? c.input : {};
       const mappedArgs = mapLegacyArgs(canonicalName, rawArgs);
       const result = executeLoomTool(engine, sessionId, baseCanonical, canonicalName, mappedArgs);
+      const actEv = buildToolActivityEvent(canonicalName, mappedArgs, result.text, Boolean(result.isError));
+      if (actEv) {
+        emitLoomActivity(params.activityChannel, actEv);
+      }
       return {
         id: c.id,
         name: c.name,
@@ -356,6 +367,12 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
       sanitizerRepairs: mat.sanitizer.synthesizedToolResults + mat.sanitizer.droppedOrphanToolResults,
       toolLoops: loop > 0 ? 1 : 0,
     });
+    if (loop === 0) {
+      const maskEv = buildMaskActivityEvent(mat.masking);
+      if (maskEv) {
+        emitLoomActivity(params.activityChannel, maskEv);
+      }
+    }
 
     // Attach queued mixed-turn tool notes or watermark advisory to tail user/tool turn (0 prefix churn)
     const outMessages = [...mat.messages];

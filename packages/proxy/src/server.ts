@@ -24,6 +24,7 @@ import {
   extractUsageOpenAIResponses,
   unwrapGeminiBody,
 } from '@context-loom/codecs';
+import { buildMaskActivityEvent, emitLoomActivity, type ActivityChannel } from './activity.js';
 import { handleAnthropicWithToolLoop, type AnthropicLoopParams } from './anthropic_sse_loop.js';
 import {
   loadProxyConfig,
@@ -117,8 +118,22 @@ export function resolveTargetUrl(
   reqUrl: string,
   headers: http.IncomingHttpHeaders,
   defaultUpstream?: string,
-): { targetUrl: string; wirePath: string; routeSessionHint?: string } | null {
-  const loomPrefix = /^\/loom\/(https?:\/\/.+)$/;
+): { targetUrl: string; wirePath: string; routeSessionHint?: string; activityChannel?: ActivityChannel } | null {
+  // Native Context Loom activity channel route:
+  // `/loom-act/<32hex>/loom/<https://...>`, `/loom-act/<32hex>/bili/<https://...>`, or `/loom-act/<32hex>/<https://...>`
+  const loomActPrefix = /^\/loom-act\/([a-f0-9]{32})\/(?:(?:loom|bili)\/)?(https?:\/\/.+)$/;
+  const loomActMatch = loomActPrefix.exec(reqUrl);
+  if (loomActMatch?.[1] && loomActMatch?.[2]) {
+    const parsed = tryParseHttpUrl(loomActMatch[2]);
+    if (!parsed) return null;
+    return {
+      targetUrl: parsed.toString(),
+      wirePath: parsed.pathname + parsed.search,
+      activityChannel: { kind: 'loom', nonce: loomActMatch[1] },
+    };
+  }
+
+  const loomPrefix = /^\/(?:loom|bili)\/(https?:\/\/.+)$/;
   const match = loomPrefix.exec(reqUrl);
   if (match?.[1]) {
     const parsed = tryParseHttpUrl(match[1]);
@@ -136,6 +151,7 @@ export function resolveTargetUrl(
       targetUrl: parsed.toString(),
       wirePath: parsed.pathname + parsed.search,
       routeSessionHint: `t3_${compatMatch[1]}`,
+      activityChannel: { kind: 't3_bili', nonce: compatMatch[1] },
     };
   }
 
@@ -725,6 +741,7 @@ export async function startLoomProxy(
             pendingNotes,
             sendUpstream: sendWithRetry,
             clientRes: res,
+            activityChannel: target.activityChannel,
             onStats: (delta) => {
               stats.totalTokensSaved += delta.tokensSaved;
               stats.sanitizerRepairs += delta.sanitizerRepairs;
@@ -753,6 +770,7 @@ export async function startLoomProxy(
             pendingNotes,
             sendUpstream: sendWithRetry,
             clientRes: res,
+            activityChannel: target.activityChannel,
             onStats: (delta) => {
               stats.totalTokensSaved += delta.tokensSaved;
               stats.sanitizerRepairs += delta.sanitizerRepairs;
@@ -802,6 +820,10 @@ export async function startLoomProxy(
           stats.totalTokensSaved += mat.tokensSaved;
           stats.sanitizerRepairs +=
             mat.sanitizer.synthesizedToolResults + mat.sanitizer.droppedOrphanToolResults;
+          const maskEv = buildMaskActivityEvent(mat.masking);
+          if (maskEv) {
+            emitLoomActivity(target.activityChannel, maskEv);
+          }
 
           // Only protocols backed by a server-side execution loop inject ctx_* tools.
           // Non-loop protocols (openai_responses, openai_chat, non-SSE Gemini, injectTools=false)

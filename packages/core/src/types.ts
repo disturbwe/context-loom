@@ -174,6 +174,10 @@ export interface MaskEpochResult {
   maskedCount: number;
   tokensSaved: number;
   obsIds: string[];
+  /** Newly archived count/savings in this turn's new epoch (excludes already-archived steady-state stubs). */
+  newlyMaskedCount?: number;
+  newlyTokensSaved?: number;
+  newlyMaskedSummaries?: string[];
 }
 
 export interface CacheEvent {
