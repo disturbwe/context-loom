@@ -24,7 +24,7 @@ import {
   type SafeResponseWriter,
 } from './stream_utils.js';
 
-const MAX_TOOL_LOOPS = 4;
+const MAX_TOOL_LOOPS = 8;
 const INTRO_TEXT_BUFFER_LIMIT = 280;
 
 function mapLegacyArgs(canonicalTool: string, rawArgs: Record<string, unknown>): Record<string, unknown> {

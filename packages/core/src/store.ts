@@ -12,6 +12,7 @@ import type {
   LedgerStatus,
   SearchHit,
 } from './types.js';
+import { renderFoldedMessagesReadable } from './folder.js';
 
 interface SqliteStatement {
   run(...params: unknown[]): { changes: number; lastInsertRowid: number | bigint };
@@ -286,7 +287,7 @@ class SqliteLoomStore implements LoomStore {
         .run(sessionId, refId, refType);
       this.db
         .prepare(`INSERT INTO archive_fts (session_id, ref_id, ref_type, title, body) VALUES (?, ?, ?, ?, ?)`)
-        .run(sessionId, refId, refType, title, body.slice(0, 120_000));
+        .run(sessionId, refId, refType, title, body.slice(0, 500_000));
     } catch {
       // Non-fatal: fallback LIKE search still works
     }
@@ -384,12 +385,13 @@ class SqliteLoomStore implements LoomStore {
         activeInt,
         block.spanHash ?? null,
       );
+    const readableOriginals = renderFoldedMessagesReadable(block.originalMessagesJson);
     this.upsertFts(
       block.sessionId,
       block.blockId,
       'block',
       block.topic,
-      `${block.summaryMarkdown}\n${block.originalMessagesJson.slice(0, 60_000)}`,
+      `${block.summaryMarkdown}\n${readableOriginals}`,
     );
   }
 

@@ -256,7 +256,7 @@ export interface GeminiLoopContext {
   keepaliveIntervalMs?: number;
 }
 
-const MAX_TOOL_LOOPS = 4;
+const MAX_TOOL_LOOPS = 8;
 const MAX_NON_SSE_CAPTURE_BYTES = 512 * 1024;
 
 /**

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CacheTracker, computePrefixHash } from './cache_tracker.js';
 import { classifyMessage } from './classifier.js';
-import { applyFoldedBlocks, commitFoldBatch, doesBlockMatchTimeline } from './folder.js';
+import { applyFoldedBlocks, commitFoldBatch, doesBlockMatchTimeline, renderFoldedMessagesReadable } from './folder.js';
 import { AnchoredLedger } from './ledger.js';
 import { applyEpochObservationMasking } from './masker.js';
 import { sanitizeProtocol } from './sanitizer.js';
@@ -223,12 +223,75 @@ export class ContextLoomEngine {
     return this.store.search(sessionId, query, limit);
   }
 
+  private sliceOrFilterRestored(
+    id: string,
+    payload: string,
+    maxChars: number,
+    options?: { offset?: number; query?: string; blobPath?: string },
+  ): { text: string; isError?: boolean } {
+    if (options?.query && options.query.trim()) {
+      const needle = options.query.trim();
+      const lines = payload.split(/\r?\n/);
+      let re: RegExp | null = null;
+      try {
+        re = new RegExp(needle, 'i');
+      } catch {
+        re = null;
+      }
+      const lower = needle.toLowerCase();
+      const matchIndices: number[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (re ? re.test(line) : line.toLowerCase().includes(lower)) {
+          matchIndices.push(i);
+        }
+      }
+      if (matchIndices.length === 0) {
+        return { text: `No lines matching "${needle}" inside ${id} (${payload.length} chars).` };
+      }
+      const included = new Set<number>();
+      for (const idx of matchIndices) {
+        for (let k = Math.max(0, idx - 2); k <= Math.min(lines.length - 1, idx + 2); k++) {
+          included.add(k);
+        }
+      }
+      const sorted = [...included].sort((a, b) => a - b);
+      const out: string[] = [`# Filtered restore ${id} (query="${needle}", ${matchIndices.length} matching line(s))`];
+      let prev = -2;
+      for (const idx of sorted) {
+        if (idx > prev + 1 && prev >= 0) out.push('...');
+        out.push(`${idx + 1}: ${lines[idx]}`);
+        prev = idx;
+      }
+      const filtered = out.join('\n');
+      return {
+        text:
+          filtered.length > maxChars
+            ? `${filtered.slice(0, maxChars)}\n\n[Filtered output truncated at ${maxChars} of ${filtered.length} chars]`
+            : filtered,
+      };
+    }
+
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    if (offset >= payload.length) {
+      return { text: `[Offset ${offset} is past end of ${id} (${payload.length} chars).]` };
+    }
+    const slice = payload.slice(offset, offset + maxChars);
+    const endPos = offset + slice.length;
+    if (endPos < payload.length) {
+      return {
+        text: `${slice}\n\n[Showing chars ${offset}-${endPos} of ${payload.length}; pass offset=${endPos}, query="<keyword>", or toFile="<path>"${options?.blobPath ? ` (or read ${options.blobPath})` : ''} for more.]`,
+      };
+    }
+    return { text: slice };
+  }
+
   restore(
     sessionId: string,
     id: string,
-    options?: { maxChars?: number; toFile?: string },
+    options?: { maxChars?: number; offset?: number; query?: string; toFile?: string },
   ): { text: string; isError?: boolean } {
-    const maxChars = options?.maxChars ?? 16_000;
+    const maxChars = options?.maxChars ?? 24_000;
 
     if (id.startsWith('obs_')) {
       const obs = this.store.getObservation(sessionId, id);
@@ -252,12 +315,11 @@ export class ContextLoomEngine {
         return this.exportRestoredPayload(id, finalPayload, options.toFile);
       }
 
-      if (finalPayload.length > maxChars) {
-        return {
-          text: `${finalPayload.slice(0, maxChars)}\n\n[Truncated at ${maxChars} of ${finalPayload.length} chars; pass toFile or read ${obs.blobPath ?? 'archive'} for full content.]`,
-        };
-      }
-      return { text: finalPayload };
+      return this.sliceOrFilterRestored(id, finalPayload, maxChars, {
+        offset: options?.offset,
+        query: options?.query,
+        blobPath: obs.blobPath,
+      });
     }
 
     if (id.startsWith('blk_')) {
@@ -276,12 +338,13 @@ export class ContextLoomEngine {
         }
       }
 
+      const readableOriginals = renderFoldedMessagesReadable(blk.originalMessagesJson);
       const sections = [
         `# Block ${blk.blockId} (seq ${blk.startSeq}-${blk.endSeq}): ${blk.topic}`,
         ...(spillMissingWarning ? [spillMissingWarning] : []),
         summaryText,
-        '--- ORIGINAL MESSAGES JSON ---',
-        blk.originalMessagesJson,
+        '--- ARCHIVED MESSAGES ---',
+        readableOriginals,
       ];
       const payload = sections.join('\n\n');
 
@@ -289,12 +352,10 @@ export class ContextLoomEngine {
         return this.exportRestoredPayload(id, payload, options.toFile);
       }
 
-      if (payload.length > maxChars) {
-        return {
-          text: `${payload.slice(0, maxChars)}\n\n[Truncated at ${maxChars} of ${payload.length} chars; pass toFile to export all original messages.]`,
-        };
-      }
-      return { text: payload };
+      return this.sliceOrFilterRestored(id, payload, maxChars, {
+        offset: options?.offset,
+        query: options?.query,
+      });
     }
 
     return { text: `Unrecognized ID "${id}". Expected obs_... or blk_....`, isError: true };

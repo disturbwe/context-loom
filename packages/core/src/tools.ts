@@ -88,7 +88,9 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
         type: 'object',
         properties: {
           id: { type: 'string', description: 'Observation ID (obs_...) or Block ID (blk_...).' },
-          maxChars: { type: 'integer', description: 'Optional max characters to return inline (default 16000).' },
+          maxChars: { type: 'integer', description: 'Optional max characters to return inline (default 24000).' },
+          offset: { type: 'integer', description: 'Optional character offset to paginate through large archived observations or folded blocks.' },
+          query: { type: 'string', description: 'Optional keyword or regex to return only matching lines (with +/-2 lines context) from the archived item.' },
           toFile: {
             type: 'string',
             description: 'Optional new file path to write full restored content to disk (refuses to overwrite existing files).',
@@ -180,9 +182,14 @@ export function executeLoomTool(
       const maxChars =
         typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) && args.maxChars > 0
           ? args.maxChars
-          : 16_000;
+          : 24_000;
+      const offset =
+        typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset >= 0
+          ? args.offset
+          : undefined;
+      const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
       const toFile = typeof args.toFile === 'string' && args.toFile.trim() ? args.toFile.trim() : undefined;
-      return engine.restore(sessionId, id, { maxChars, toFile });
+      return engine.restore(sessionId, id, { maxChars, offset, query, toFile });
     }
 
     case 'ctx_ledger': {

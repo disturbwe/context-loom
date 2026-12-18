@@ -467,3 +467,42 @@ export function applyFoldedBlocks(
 
   return out;
 }
+
+/**
+ * Render archived folded-block messages into compact, unescaped, human/LLM-readable text
+ * WITHOUT duplicating `rawVendor` or `thoughtSignature` payloads (~2.5x smaller than raw JSON).
+ * Used for both SQLite FTS5 full-text indexing and `ctx_restore(id="blk_...")`.
+ */
+export function renderFoldedMessagesReadable(originalMessagesJson: string): string {
+  try {
+    const parsed = JSON.parse(originalMessagesJson) as CanonicalMessage[];
+    if (!Array.isArray(parsed)) return originalMessagesJson;
+    const chunks: string[] = [];
+    for (const msg of parsed) {
+      const lines: string[] = [`[seq ${msg.seq} | ${msg.role}]`];
+      for (const p of msg.parts ?? []) {
+        switch (p.type) {
+          case 'text':
+            if (p.text) lines.push(p.text);
+            break;
+          case 'reasoning':
+            if (p.text) lines.push(`[reasoning] ${p.text.slice(0, 400)}`);
+            break;
+          case 'tool_call':
+            lines.push(`[tool_call ${p.name}(${p.callId})] ${p.argsJson}`);
+            break;
+          case 'tool_result':
+            lines.push(`[tool_result ${p.name}(${p.callId})${p.isError ? ' ERROR' : ''}]\n${p.content}`);
+            break;
+          case 'image':
+            lines.push(`[image ${p.mimeType}${p.blobRef ? ` blob=${p.blobRef}` : ''}]`);
+            break;
+        }
+      }
+      chunks.push(lines.join('\n'));
+    }
+    return chunks.join('\n\n');
+  } catch {
+    return originalMessagesJson;
+  }
+}

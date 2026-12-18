@@ -1085,4 +1085,60 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     expect(foldImg.committed.length).toBe(0);
     expect(foldImg.skipped.length).toBe(1);
   });
+
+  it('indexes folded blocks cleanly past 60KB of rawVendor JSON and supports readable/query/offset blk restore', async () => {
+    const { engine } = await makeTempEngine();
+    const big1 = `stage1_a_padding `.repeat(1_800) + '\nNEEDLE_ALPHA = "ALPHA-111";';
+    const big2 = `stage1_b_padding `.repeat(1_800) + '\nNEEDLE_BETA = "BETA-222";';
+    const big3 = `stage1_c_padding `.repeat(1_800) + '\nSETTLEMENT_FORMULA = "(gross - refund) * 0.9725 - 18";';
+
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Read stage 1' }] },
+      {
+        id: 'a1',
+        seq: 2,
+        role: 'assistant',
+        parts: [
+          { type: 'tool_call', callId: 'c1', name: 'read_file', argsJson: '{"Path":"a.txt"}', rawVendor: { functionCall: { name: 'read_file' }, thoughtSignature: 'sig_x'.repeat(200) } },
+          { type: 'tool_call', callId: 'c2', name: 'read_file', argsJson: '{"Path":"b.txt"}', rawVendor: { functionCall: { name: 'read_file' }, thoughtSignature: 'sig_y'.repeat(200) } },
+          { type: 'tool_call', callId: 'c3', name: 'read_file', argsJson: '{"Path":"c.txt"}', rawVendor: { functionCall: { name: 'read_file' }, thoughtSignature: 'sig_z'.repeat(200) } },
+        ],
+      },
+      {
+        id: 't1',
+        seq: 3,
+        role: 'tool',
+        parts: [
+          { type: 'tool_result', callId: 'c1', name: 'read_file', content: big1, rawVendor: { functionResponse: { name: 'read_file', response: { output: big1 } } } },
+          { type: 'tool_result', callId: 'c2', name: 'read_file', content: big2, rawVendor: { functionResponse: { name: 'read_file', response: { output: big2 } } } },
+          { type: 'tool_result', callId: 'c3', name: 'read_file', content: big3, rawVendor: { functionResponse: { name: 'read_file', response: { output: big3 } } } },
+        ],
+      },
+      { id: 'u2', seq: 4, role: 'user', parts: [{ type: 'text', text: 'Next stage' }] },
+    ];
+
+    const foldRes = engine.fold('s_big_blk', msgs, [
+      { startSeq: 2, endSeq: 3, topic: 'Stage 1 reads', summary: 'Read all three stage 1 files.' },
+    ]);
+    expect(foldRes.committed.length).toBe(1);
+    const blkId = foldRes.committed[0]!.blockId!;
+
+    // 1. FTS5 search MUST find SETTLEMENT_FORMULA even though raw originalMessagesJson is > 180KB!
+    const hits = engine.search('s_big_blk', 'SETTLEMENT_FORMULA');
+    expect(hits.length).toBe(1);
+    expect(hits[0]!.refId).toBe(blkId);
+
+    // 2. ctx_restore with query MUST pull the exact matching line cleanly without rawVendor JSON bloat
+    const queried = engine.restore('s_big_blk', blkId, { query: 'SETTLEMENT_FORMULA' });
+    expect(queried.isError).toBeFalsy();
+    expect(queried.text).toContain('SETTLEMENT_FORMULA = "(gross - refund) * 0.9725 - 18"');
+    expect(queried.text).not.toContain('thoughtSignature');
+
+    // 3. ctx_restore pagination with offset reaches the end cleanly
+    const page1 = engine.restore('s_big_blk', blkId, { maxChars: 20_000, offset: 0 });
+    expect(page1.text).toContain('pass offset=20000');
+    expect(page1.text).not.toContain('thoughtSignature');
+    const tail = engine.restore('s_big_blk', blkId, { maxChars: 30_000, offset: 60_000 });
+    expect(tail.text).toContain('SETTLEMENT_FORMULA');
+  });
 });
