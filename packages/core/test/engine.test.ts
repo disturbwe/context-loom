@@ -1354,6 +1354,10 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     expect(foldRes.isError).toBeFalsy();
     expect(foldRes.text).toContain('1 committed');
 
+    // Immediately after cleanup, cooldown prevents instant re-nudge on the very next turn
+    const matAfterFold = engine.materialize('s_worker', msgs);
+    expect(matAfterFold.advisory).toBeUndefined();
+
     // Observability shows 1 nudge injected, 1 harvested (100% harvest rate), and fold savings recorded
     const obs = engine.getObservabilitySummary({ sessionId: 's_worker' });
     expect(obs.nudgesInjected).toBe(1);

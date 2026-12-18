@@ -606,7 +606,14 @@ export class ContextLoomEngine {
     const res = commitFoldBatch(sessionId, classified, ranges, this.store, this.ledger, this.config);
     if (res.committed.length > 0) {
       this.cache.markPrefixMutated(sessionId, 'fold_repay');
-      this.sessionNudgeState.delete(sessionId);
+      const postTokens =
+        Math.max(0, (this.lastMaterializedTokens.get(sessionId) ?? estimateConversationTokens(classified)) - res.totalTokensSaved) +
+        this.getCalibratedOverhead(sessionId);
+      this.sessionNudgeState.set(sessionId, {
+        lastNudgeMsgCount: classified.length,
+        lastNudgeTokens: postTokens,
+        unansweredCount: 0,
+      });
     }
     return res;
   }
@@ -617,7 +624,14 @@ export class ContextLoomEngine {
     const res = pruneObservations(sessionId, classified, req, this.store, this.config);
     if (res.pruned.length > 0) {
       this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
-      this.sessionNudgeState.delete(sessionId);
+      const postTokens =
+        Math.max(0, (this.lastMaterializedTokens.get(sessionId) ?? estimateConversationTokens(classified)) - res.totalTokensSaved) +
+        this.getCalibratedOverhead(sessionId);
+      this.sessionNudgeState.set(sessionId, {
+        lastNudgeMsgCount: classified.length,
+        lastNudgeTokens: postTokens,
+        unansweredCount: 0,
+      });
     }
     return res;
   }
