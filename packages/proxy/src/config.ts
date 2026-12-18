@@ -7,6 +7,8 @@ export interface ModelOverrideConfig {
   softWatermarkRatio?: number;
   hardWatermarkRatio?: number;
   epochMinSavingsTokens?: number;
+  nudgeCompressibleTokens?: number;
+  nudgeGrowthTokens?: number;
 }
 
 export interface ProxyGatewayConfig {
@@ -28,45 +30,45 @@ export interface ProxyGatewayConfig {
 }
 
 export const DEFAULT_MODEL_OVERRIDES: Record<string, ModelOverrideConfig> = {
-  'gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000 },
-  'codex/gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000 },
-  'gpt-6.2-sol': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 28_000 },
-  'gemini-4-neon-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000 },
-  'gemini-4-neon-xhigh': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000 },
-  'gemini-4-neon-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-neon-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-carbon-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-carbon-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-carbon-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-argon-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-argon-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-argon-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-hydrogen-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-hydrogen-xhigh': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-hydrogen-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-4-hydrogen-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-pro-orchestrator-neon': { contextWindowTokens: 300_000, softWatermarkRatio: 0.60, epochMinSavingsTokens: 30_000 },
-  'gemini-pro-orchestrator': { contextWindowTokens: 300_000, softWatermarkRatio: 0.60, epochMinSavingsTokens: 30_000 },
-  'gemini-pro-orchestrator-argon': { contextWindowTokens: 300_000, softWatermarkRatio: 0.60, epochMinSavingsTokens: 30_000 },
-  'gemini-3.8-flash-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-3.8-flash-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-3.8-flash-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'gemini-flash-worker-agy': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000 },
-  'claude-opus-5-5-high': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-opus-5-5-medium': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-opus-5-5-low': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-sonnet-5-5-high': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-sonnet-5-5-medium': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-sonnet-5-5-low': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-opus-4-6': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-sonnet-4-6': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-opus-4-5': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-sonnet-4-5': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-haiku-4-5': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-opus-4-1': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-sonnet-4-': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'claude-3-7-sonnet': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000 },
-  'gpt-oss-120b-medium': { contextWindowTokens: 128_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 20_000 },
+  'gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'codex/gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'gpt-6.2-sol': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 28_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'gemini-4-neon-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-neon-xhigh': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-neon-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-neon-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-carbon-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-carbon-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-carbon-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-argon-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-argon-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-argon-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-hydrogen-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-hydrogen-xhigh': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-hydrogen-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-hydrogen-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-pro-orchestrator-neon': { contextWindowTokens: 300_000, softWatermarkRatio: 0.60, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 75_000, nudgeGrowthTokens: 35_000 },
+  'gemini-pro-orchestrator': { contextWindowTokens: 300_000, softWatermarkRatio: 0.60, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 75_000, nudgeGrowthTokens: 35_000 },
+  'gemini-pro-orchestrator-argon': { contextWindowTokens: 300_000, softWatermarkRatio: 0.60, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 75_000, nudgeGrowthTokens: 35_000 },
+  'gemini-3.8-flash-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-3.8-flash-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-3.8-flash-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-flash-worker-agy': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'claude-opus-5-5-high': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-opus-5-5-medium': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-opus-5-5-low': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-sonnet-5-5-high': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-sonnet-5-5-medium': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-sonnet-5-5-low': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-opus-4-6': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-sonnet-4-6': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-opus-4-5': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-sonnet-4-5': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-haiku-4-5': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-opus-4-1': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-sonnet-4-': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-3-7-sonnet': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'gpt-oss-120b-medium': { contextWindowTokens: 128_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 20_000, nudgeCompressibleTokens: 45_000, nudgeGrowthTokens: 25_000 },
 };
 
 export function loadProxyConfig(configPath?: string): ProxyGatewayConfig {
@@ -106,6 +108,8 @@ const MODEL_OVERRIDE_KEYS: ReadonlyArray<keyof ModelOverrideConfig> = [
   'softWatermarkRatio',
   'hardWatermarkRatio',
   'epochMinSavingsTokens',
+  'nudgeCompressibleTokens',
+  'nudgeGrowthTokens',
 ];
 
 function findMatchingModelEntry(

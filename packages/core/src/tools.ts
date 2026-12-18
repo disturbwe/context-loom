@@ -178,6 +178,7 @@ export function executeLoomTool(
   switch (toolName) {
     case 'ctx_status': {
       const verbose = Boolean(args.verbose);
+      engine.recordEvent(sessionId, { kind: 'tool_ctx_status', detail: verbose ? 'verbose' : 'brief' });
       return { text: engine.formatStatus(sessionId, messages, verbose) };
     }
 
@@ -217,6 +218,12 @@ export function executeLoomTool(
       }
 
       const res = engine.prune(sessionId, messages, { seqs, items, throughSeq, keepSeqs, reason });
+      engine.recordEvent(sessionId, {
+        kind: 'tool_ctx_prune',
+        tokensSaved: res.totalTokensSaved,
+        itemsAffected: res.pruned.length,
+        detail: reason || (res.pruned.length > 0 ? `seqs=${res.pruned.map((p) => p.seq).join(',')}` : 'skipped'),
+      });
       const lines: string[] = [
         `Prune complete: ${res.pruned.length} pruned, ${res.skipped.length} skipped, ~${formatTokenCount(res.totalTokensSaved)} tokens saved.`,
       ];
@@ -242,6 +249,15 @@ export function executeLoomTool(
         return { text: 'No valid fold ranges provided. Pass `ranges` array or `content` string.', isError: true };
       }
       const res = engine.fold(sessionId, messages, ranges);
+      engine.recordEvent(sessionId, {
+        kind: 'tool_ctx_fold',
+        tokensSaved: res.totalTokensSaved,
+        itemsAffected: res.committed.length,
+        detail:
+          res.committed.length > 0
+            ? res.committed.map((c) => `${c.startSeq}-${c.endSeq}`).join(',')
+            : 'skipped',
+      });
       const lines: string[] = [
         `Fold complete: ${res.committed.length} committed, ${res.skipped.length} skipped, ~${formatTokenCount(res.totalTokensSaved)} tokens saved.`,
       ];
@@ -260,6 +276,11 @@ export function executeLoomTool(
       const query = typeof args.query === 'string' ? args.query : '';
       const limit = typeof args.limit === 'number' ? Math.max(1, Math.min(25, args.limit)) : 8;
       const hits = engine.search(sessionId, query, limit);
+      engine.recordEvent(sessionId, {
+        kind: 'tool_ctx_search',
+        itemsAffected: hits.length,
+        detail: query.slice(0, 120),
+      });
       if (hits.length === 0) {
         return { text: `No archive matches for "${query}".` };
       }
@@ -282,11 +303,18 @@ export function executeLoomTool(
           : undefined;
       const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
       const toFile = typeof args.toFile === 'string' && args.toFile.trim() ? args.toFile.trim() : undefined;
-      return engine.restore(sessionId, id, { maxChars, offset, query, toFile });
+      const out = engine.restore(sessionId, id, { maxChars, offset, query, toFile });
+      engine.recordEvent(sessionId, {
+        kind: 'tool_ctx_restore',
+        itemsAffected: out.isError ? 0 : 1,
+        detail: id,
+      });
+      return out;
     }
 
     case 'ctx_ledger': {
       const action = String(args.action || 'list');
+      engine.recordEvent(sessionId, { kind: 'tool_ctx_ledger', detail: action });
       if (action === 'list') {
         const rendered = engine.ledger.renderActiveSummary(sessionId, 40);
         return { text: rendered || 'Active ledger is empty.' };
@@ -310,6 +338,8 @@ export function executeLoomTool(
 
     case 'ctx_cache': {
       const summary = engine.cache.getSummary(sessionId);
+      const obs = engine.getObservabilitySummary({ sessionId });
+      engine.recordEvent(sessionId, { kind: 'tool_ctx_cache' });
       return {
         text: [
           `Prompt Cache Ledger (${summary.totalRequests} requests):`,
@@ -317,6 +347,7 @@ export function executeLoomTool(
           `- Repay from epoch masking: ${formatTokenCount(summary.epochMaskRepayTokens)} tok`,
           `- Repay from manual folding: ${formatTokenCount(summary.foldRepayTokens)} tok`,
           `- Unattributed upstream TTL/rewrite misses: ${summary.upstreamMissCount}`,
+          `- Cleanup actions: nudges=${obs.nudgesInjected} (harvest ${(obs.harvestRate * 100).toFixed(0)}%), ctx_prune=${obs.pruneCalls} (-${formatTokenCount(obs.totalTokensSavedByPrune)}), ctx_fold=${obs.foldCalls} (-${formatTokenCount(obs.totalTokensSavedByFold)}), emergency=${obs.emergencyMasks}`,
         ].join('\n'),
       };
     }

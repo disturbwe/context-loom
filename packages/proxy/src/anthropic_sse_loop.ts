@@ -360,6 +360,7 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
       model,
       contextWindowOverride: contextWindow,
       configOverride: params.configOverride,
+      suppressAdvisory: loop > 0,
     });
 
     onStats({
@@ -385,7 +386,7 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
         hasQueuedNotes = true;
       }
       if (mat.advisory) {
-        candidateNotes.push(mat.advisory);
+        candidateNotes.push(`[ContextLoom Note: ${mat.advisory}]`);
       }
       if (candidateNotes.length > 0 && outMessages.length > 0) {
         const lastIdx = outMessages.length - 1;
@@ -394,6 +395,13 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
           attachedTailNotes = candidateNotes;
           if (hasQueuedNotes) {
             pendingNotes.delete(sessionId);
+          }
+          if (mat.advisory) {
+            engine.recordEvent(sessionId, {
+              kind: 'nudge_injected',
+              tokensBefore: mat.calibratedTokens,
+              detail: `tier=${mat.advisoryTier ?? 'unknown'};compressible=${mat.compressibleTokens}`,
+            });
           }
         }
       }

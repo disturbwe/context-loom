@@ -10,6 +10,9 @@ import type {
   LedgerEntry,
   LedgerKind,
   LedgerStatus,
+  LoomEvent,
+  LoomEventKind,
+  LoomObservabilitySummary,
   SearchHit,
 } from './types.js';
 import { renderFoldedMessagesReadable } from './folder.js';
@@ -73,6 +76,8 @@ export interface LoomStore {
   listLedger(sessionId: string, filter?: { status?: LedgerStatus; kind?: LedgerKind }): LedgerEntry[];
   recordCacheEvent(ev: CacheEvent): void;
   getCacheSummary(sessionId: string): CacheSummary;
+  recordLoomEvent(ev: LoomEvent): void;
+  getObservabilitySummary(options?: { sessionId?: string; sinceMs?: number }): LoomObservabilitySummary;
   search(sessionId: string, query: string, limit?: number): SearchHit[];
   writeBlob(content: string | Buffer, ext: string): string;
   readBlob(blobPath: string): Buffer | undefined;
@@ -194,6 +199,19 @@ class SqliteLoomStore implements LoomStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_cache_session ON cache_events(session_id, id);
+
+      CREATE TABLE IF NOT EXISTS loom_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        tokens_before INTEGER NOT NULL DEFAULT 0,
+        tokens_saved INTEGER NOT NULL DEFAULT 0,
+        items_affected INTEGER NOT NULL DEFAULT 0,
+        detail TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_loom_events_session ON loom_events(session_id, id);
+      CREATE INDEX IF NOT EXISTS idx_loom_events_kind_time ON loom_events(kind, created_at);
     `);
 
     // Idempotent migrations for existing databases created before `active` / `span_hash` columns existed
@@ -505,6 +523,45 @@ class SqliteLoomStore implements LoomStore {
     return summarizeCacheRows(rows);
   }
 
+  recordLoomEvent(ev: LoomEvent): void {
+    this.ensureSession(ev.sessionId);
+    this.db
+      .prepare(
+        `INSERT INTO loom_events (session_id, kind, tokens_before, tokens_saved, items_affected, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ev.sessionId,
+        ev.kind,
+        Math.max(0, Math.round(ev.tokensBefore ?? 0)),
+        Math.max(0, Math.round(ev.tokensSaved ?? 0)),
+        Math.max(0, Math.round(ev.itemsAffected ?? 0)),
+        ev.detail ? ev.detail.slice(0, 500) : null,
+        ev.createdAt,
+      );
+  }
+
+  getObservabilitySummary(options?: { sessionId?: string; sinceMs?: number }): LoomObservabilitySummary {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (options?.sessionId) {
+      clauses.push('session_id = ?');
+      params.push(options.sessionId);
+    }
+    if (typeof options?.sinceMs === 'number' && Number.isFinite(options.sinceMs) && options.sinceMs > 0) {
+      clauses.push('created_at >= ?');
+      params.push(options.sinceMs);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, kind, tokens_before, tokens_saved, items_affected, created_at
+         FROM loom_events ${where} ORDER BY id ASC`,
+      )
+      .all(...params);
+    return summarizeLoomEventRows(rows, options?.sessionId);
+  }
+
   search(sessionId: string, query: string, limit = 8): SearchHit[] {
     const q = query.trim();
     if (!q) return [];
@@ -612,6 +669,7 @@ class MemoryLoomStore implements LoomStore {
   private blocks = new Map<string, Map<string, FoldedBlock>>();
   private ledger = new Map<string, Map<string, LedgerEntry>>();
   private cacheEvents = new Map<string, CacheEvent[]>();
+  private loomEvents: LoomEvent[] = [];
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -729,6 +787,30 @@ class MemoryLoomStore implements LoomStore {
         miss_reason: e.missReason,
         repay_tokens: e.repayTokens,
       })),
+    );
+  }
+
+  recordLoomEvent(ev: LoomEvent): void {
+    this.ensureSession(ev.sessionId);
+    this.loomEvents.push({ ...ev, id: this.loomEvents.length + 1 });
+  }
+
+  getObservabilitySummary(options?: { sessionId?: string; sinceMs?: number }): LoomObservabilitySummary {
+    const filtered = this.loomEvents.filter(
+      (e) =>
+        (!options?.sessionId || e.sessionId === options.sessionId) &&
+        (options?.sinceMs === undefined || e.createdAt >= options.sinceMs),
+    );
+    return summarizeLoomEventRows(
+      filtered.map((e) => ({
+        session_id: e.sessionId,
+        kind: e.kind,
+        tokens_before: e.tokensBefore ?? 0,
+        tokens_saved: e.tokensSaved ?? 0,
+        items_affected: e.itemsAffected ?? 0,
+        created_at: e.createdAt,
+      })),
+      options?.sessionId,
     );
   }
 
@@ -864,6 +946,95 @@ function summarizeCacheRows(rows: Record<string, unknown>[]): CacheSummary {
     epochMaskRepayTokens: epochMaskRepay,
     foldRepayTokens: foldRepay,
     upstreamMissCount: upstreamMiss,
+  };
+}
+
+function summarizeLoomEventRows(
+  rows: Record<string, unknown>[],
+  sessionId?: string,
+): LoomObservabilitySummary {
+  let nudgesInjected = 0;
+  let harvestedNudges = 0;
+  let pruneCalls = 0;
+  let foldCalls = 0;
+  let statusCalls = 0;
+  let searchCalls = 0;
+  let restoreCalls = 0;
+  let ledgerCalls = 0;
+  let cacheCalls = 0;
+  let emergencyMasks = 0;
+  let totalTokensSavedByPrune = 0;
+  let totalTokensSavedByFold = 0;
+  let totalTokensSavedByEmergency = 0;
+
+  // Per-session flag tracking whether the most recent nudge has been answered by a ctx_prune/ctx_fold
+  const pendingNudgeBySession = new Map<string, boolean>();
+
+  for (const r of rows) {
+    const sid = String(r.session_id ?? '');
+    const kind = String(r.kind ?? '') as LoomEventKind;
+    const saved = Number(r.tokens_saved ?? 0);
+    const affected = Number(r.items_affected ?? 0);
+
+    switch (kind) {
+      case 'nudge_injected':
+        nudgesInjected++;
+        pendingNudgeBySession.set(sid, true);
+        break;
+      case 'tool_ctx_prune':
+        pruneCalls++;
+        totalTokensSavedByPrune += saved;
+        if (affected > 0 && pendingNudgeBySession.get(sid)) {
+          harvestedNudges++;
+          pendingNudgeBySession.set(sid, false);
+        }
+        break;
+      case 'tool_ctx_fold':
+        foldCalls++;
+        totalTokensSavedByFold += saved;
+        if (affected > 0 && pendingNudgeBySession.get(sid)) {
+          harvestedNudges++;
+          pendingNudgeBySession.set(sid, false);
+        }
+        break;
+      case 'tool_ctx_status':
+        statusCalls++;
+        break;
+      case 'tool_ctx_search':
+        searchCalls++;
+        break;
+      case 'tool_ctx_restore':
+        restoreCalls++;
+        break;
+      case 'tool_ctx_ledger':
+        ledgerCalls++;
+        break;
+      case 'tool_ctx_cache':
+        cacheCalls++;
+        break;
+      case 'emergency_mask':
+        emergencyMasks++;
+        totalTokensSavedByEmergency += saved;
+        break;
+    }
+  }
+
+  return {
+    sessionId,
+    nudgesInjected,
+    harvestedNudges,
+    harvestRate: nudgesInjected > 0 ? harvestedNudges / nudgesInjected : 0,
+    pruneCalls,
+    foldCalls,
+    statusCalls,
+    searchCalls,
+    restoreCalls,
+    ledgerCalls,
+    cacheCalls,
+    emergencyMasks,
+    totalTokensSavedByPrune,
+    totalTokensSavedByFold,
+    totalTokensSavedByEmergency,
   };
 }
 

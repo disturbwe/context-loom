@@ -299,6 +299,16 @@ export interface ContextLoomConfig {
   minToolsBetweenEpochs?: number;
   /** Emergency cliff ratio (default 0.88) where cooldown is bypassed to prevent hard host overflow. */
   emergencyWatermarkRatio?: number;
+  /**
+   * Compressible/prunable token mass threshold that triggers a structured cleanup nudge
+   * even before softWatermarkRatio (e.g. 100_000 for 512K models, 60_000 for 200K-272K models).
+   */
+  nudgeCompressibleTokens?: number;
+  /**
+   * Minimum new token growth since the last nudge before sending another non-urgent reminder
+   * (prevents nagging while context size is flat).
+   */
+  nudgeGrowthTokens?: number;
 }
 
 export const DEFAULT_CONFIG: ContextLoomConfig = {
@@ -308,6 +318,8 @@ export const DEFAULT_CONFIG: ContextLoomConfig = {
   softWatermarkRatio: 0.55,
   hardWatermarkRatio: 0.75,
   emergencyWatermarkRatio: 0.88,
+  nudgeCompressibleTokens: 75_000,
+  nudgeGrowthTokens: 40_000,
   minMaskContextRatio: 0.35,
   minMaskContextTokens: 110_000,
   minToolsBetweenEpochs: 10,
@@ -354,6 +366,16 @@ export interface MaterializeOptions {
   configOverride?: Partial<ContextLoomConfig>;
   /** When true (e.g. OpenAI Responses previous_response_id incremental turns), do not drop orphan tool_results. */
   skipOrphanToolResultDrop?: boolean;
+  /** When true (e.g. internal tool-loop follow-up or non-tool passthrough route), skip generating a nudge advisory. */
+  suppressAdvisory?: boolean;
+}
+
+export interface FoldableSpan {
+  startSeq: number;
+  endSeq: number;
+  tokens: number;
+  toolObsCount: number;
+  preview: string;
 }
 
 export interface MaterializeResult {
@@ -362,10 +384,56 @@ export interface MaterializeResult {
   masking: MaskEpochResult;
   originalTokens: number;
   materializedTokens: number;
+  /** Total prompt tokens including calibrated system-prompt + tool-schema overhead from real upstream usage. */
+  calibratedTokens: number;
+  /** Estimated compressible/prunable token mass currently available for model cleanup. */
+  compressibleTokens: number;
   tokensSaved: number;
   watermarkRatio: number;
   advisory?: string;
+  advisoryTier?: 'mass' | 'soft' | 'hard';
   prefixHash: string;
+}
+
+export type LoomEventKind =
+  | 'nudge_injected'
+  | 'tool_ctx_status'
+  | 'tool_ctx_prune'
+  | 'tool_ctx_fold'
+  | 'tool_ctx_search'
+  | 'tool_ctx_restore'
+  | 'tool_ctx_ledger'
+  | 'tool_ctx_cache'
+  | 'emergency_mask';
+
+export interface LoomEvent {
+  id?: number;
+  sessionId: string;
+  kind: LoomEventKind;
+  tokensBefore?: number;
+  tokensSaved?: number;
+  itemsAffected?: number;
+  detail?: string;
+  createdAt: number;
+}
+
+export interface LoomObservabilitySummary {
+  sessionId?: string;
+  nudgesInjected: number;
+  harvestedNudges: number;
+  /** Ratio of nudges followed by a ctx_prune or ctx_fold within the same session (0..1). */
+  harvestRate: number;
+  pruneCalls: number;
+  foldCalls: number;
+  statusCalls: number;
+  searchCalls: number;
+  restoreCalls: number;
+  ledgerCalls: number;
+  cacheCalls: number;
+  emergencyMasks: number;
+  totalTokensSavedByPrune: number;
+  totalTokensSavedByFold: number;
+  totalTokensSavedByEmergency: number;
 }
 
 export interface SearchHit {

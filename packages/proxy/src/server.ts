@@ -597,8 +597,19 @@ export async function startLoomProxy(
 
     // 2. Observability stats endpoints (both /__loom/stats and legacy /status compatibility)
     if (method === 'GET' && (reqUrl === '/__loom/stats' || reqUrl.startsWith('/status'))) {
+      const observability = engine.getObservabilitySummary();
+      const observability24h = engine.getObservabilitySummary({ sinceMs: Date.now() - 24 * 60 * 60 * 1000 });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, service: 'context-loom', stats, sessions: [...latestMessages.keys()] }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: 'context-loom',
+          stats,
+          observability,
+          observability24h,
+          sessions: [...latestMessages.keys()],
+        }),
+      );
       return;
     }
 
@@ -813,6 +824,7 @@ export async function startLoomProxy(
             contextWindowOverride: contextWindow,
             configOverride: modelConfigOverride,
             skipOrphanToolResultDrop: hasRemoteThreadContinuation,
+            suppressAdvisory: true,
           });
 
           prefixHash = mat.prefixHash;

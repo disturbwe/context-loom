@@ -1282,4 +1282,84 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     expect(emAgentsOut.maskedObsId).toBeUndefined();
     expect(emLogOut.maskedObsId).toBeTruthy();
   });
+
+  it('triggers mass-driven structured nudge on single-turn deep worker loops, calibrates real upstream overhead, and tracks harvest observability', async () => {
+    const { engine } = await makeTempEngine({
+      contextWindowTokens: 512_000,
+      softWatermarkRatio: 0.58,
+      hardWatermarkRatio: 0.75,
+      nudgeCompressibleTokens: 100_000,
+      nudgeGrowthTokens: 45_000,
+    });
+
+    // Single-turn deep worker: seq 1 is protected user prompt, followed by 14 heavy tool pairs (~115K tok -> ~22% of 512K)
+    const msgs: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Audit all 14 modules in the repository.' }] },
+    ];
+    let seq = 2;
+    const chunkText = 'module_implementation_line_with_symbols_and_handlers_ok\n'.repeat(650); // ~9.5K tok each
+    for (let i = 1; i <= 14; i++) {
+      msgs.push({
+        id: `a_${i}`,
+        seq: seq++,
+        role: 'assistant',
+        parts: [{ type: 'tool_call', callId: `c_${i}`, name: 'read_file', argsJson: JSON.stringify({ Path: `/repo/src/mod_${i}.ts` }) }],
+      });
+      msgs.push({
+        id: `t_${i}`,
+        seq: seq++,
+        role: 'tool',
+        parts: [{ type: 'tool_result', callId: `c_${i}`, name: 'read_file', content: chunkText }],
+      });
+    }
+
+    // 1. Even at ~25% of 512K (far below 58% soft watermark), mass-driven nudge fires with actionable seqs AND foldable spans!
+    const mat1 = engine.materialize('s_worker', msgs);
+    expect(mat1.masking.triggered).toBe(false);
+    expect(mat1.watermarkRatio).toBeLessThan(0.45);
+    expect(mat1.advisoryTier).toBe('mass');
+    expect(mat1.advisory).toBeTruthy();
+    expect(mat1.advisory).toContain('Cleanup Recommended');
+    expect(mat1.advisory).toContain('ctx_prune');
+    expect(mat1.advisory).toContain('ctx_fold');
+    expect(mat1.advisory).toContain('seq 2-');
+
+    // Record nudge delivery (as proxy/Pi does)
+    engine.recordEvent('s_worker', { kind: 'nudge_injected', tokensBefore: mat1.calibratedTokens, detail: 'tier=mass' });
+
+    // 2. Real upstream usage calibration (simulates +45K system prompt + tool schema overhead)
+    const observedPromptTotal = mat1.materializedTokens + 45_000;
+    engine.cache.recordUsage(
+      's_worker',
+      { inputTokens: 5_000, cachedTokens: observedPromptTotal - 5_000, outputTokens: 400 },
+      mat1.prefixHash,
+    );
+    expect(engine.getCalibratedOverhead('s_worker')).toBe(45_000);
+
+    // Tiny side-channel probe does NOT corrupt overhead
+    engine.cache.recordUsage('s_worker', { inputTokens: 3_000, cachedTokens: 0, outputTokens: 20 }, mat1.prefixHash);
+    expect(engine.getCalibratedOverhead('s_worker')).toBe(45_000);
+
+    // Next materialize reflects calibrated total (+45K) and respects cooldown/growth gate (no spam!)
+    const mat2 = engine.materialize('s_worker', msgs);
+    expect(mat2.calibratedTokens).toBe(mat2.materializedTokens + 45_000);
+    expect(mat2.advisory).toBeUndefined();
+
+    // 3. Model acts on the nudge by folding the suggested span starting at seq 2 -> succeeds & increments harvest!
+    const matchSpan = /seq (2-\d+)/.exec(mat1.advisory!);
+    expect(matchSpan).toBeTruthy();
+    const foldRes = executeLoomTool(engine, 's_worker', msgs, 'ctx_fold', {
+      content: `${matchSpan![1]} Audited initial modules\nReviewed mod_1..mod_10 cleanly.`,
+    });
+    expect(foldRes.isError).toBeFalsy();
+    expect(foldRes.text).toContain('1 committed');
+
+    // Observability shows 1 nudge injected, 1 harvested (100% harvest rate), and fold savings recorded
+    const obs = engine.getObservabilitySummary({ sessionId: 's_worker' });
+    expect(obs.nudgesInjected).toBe(1);
+    expect(obs.harvestedNudges).toBe(1);
+    expect(obs.harvestRate).toBe(1);
+    expect(obs.foldCalls).toBe(1);
+    expect(obs.totalTokensSavedByFold).toBeGreaterThan(20_000);
+  });
 });

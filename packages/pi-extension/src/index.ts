@@ -107,11 +107,11 @@ const TOOL_SNIPPETS: Record<string, string> = {
 };
 
 const FOLD_GUIDELINES = [
-  'Context Loom runs in model-driven mode by default (with an >=88% emergency safety net to avoid irreversible host compaction): below 88%, it does NOT silently auto-evict your tool outputs or break prompt cache behind your back.',
-  'Prefer batching cleanup when context grows past ~55% (see the tail advisory or call ctx_status): use ctx_prune({ seqs }) to offload finished logs/reads or ctx_prune({ items: [{ seq, note }] }) to keep a 1-line finding inline while archiving verbatim originals in SQLite.',
+  'Context Loom runs in model-driven mode by default (with an >=88% emergency safety net to avoid irreversible host compaction): below 88%, it does NOT silently auto-evict tool outputs behind your back — YOU own keeping context lean.',
+  'Act promptly when you see a `[ContextLoom Note: Cleanup Recommended / URGENT ...]` at the end of a turn (or after finishing a large exploration/sub-task): call `ctx_prune` on the listed finished `seq` outputs (fast discard or 1-line `note` extract) or `ctx_fold` on the listed completed `startSeq-endSeq` spans in ONE call without wasting an extra `ctx_status` turn. Skip only items actively needed for the current step.',
   'Never prune active guidance/rules/memory files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) that you still rely on.',
-  'When a multi-turn sub-task is completely done, call ctx_fold to summarize completed seq ranges while preserving exact file paths, signatures, decisions, and open objectives.',
-  'Use ctx_search before ctx_restore when you need exact details from any pruned observation (obs_...) or folded block (blk_...).',
+  'When folding with `ctx_fold`, preserve exact file paths with line numbers, function/type signatures, key numbers/error codes, decisions, and open objectives verbatim.',
+  'Everything pruned or folded is archived verbatim in SQLite FTS5; use `ctx_search` before `ctx_restore` whenever you need exact archived details.',
 ];
 
 export function createPiExtension(options: PiExtensionOptions = {}) {
@@ -125,7 +125,6 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
 
     const latestCanonicalBySession = new Map<string, CanonicalMessage[]>();
     const lastPrefixHashBySession = new Map<string, string>();
-    const lastAdvisoryTurnBySession = new Map<string, number>();
 
     const resolveSessionId = (ctx?: PiExtensionContextLike): string => {
       return ctx?.sessionManager?.getSessionId?.() || 'pi-default-session';
@@ -182,57 +181,57 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
 
       const outMessages = [...mat.messages];
 
-      // Tail-only advisory when crossing hard watermark (zero prefix cache invalidation!).
+      // Tail-only structured cleanup nudge (zero prefix cache invalidation; cooldown/backoff managed by engine).
       // In Pi tool loops, the tail message is usually `role: 'tool'` (`toolResult`), so support
       // attaching to genuine `user` turns AND `toolResult` turns, while NEVER mutating Pi special
       // host messages (`bashExecution`, `compactionSummary`, `branchSummary`, `custom`).
       if (mat.advisory) {
-        const lastAdvCount = lastAdvisoryTurnBySession.get(sid) ?? -999;
-        const minGap = mat.watermarkRatio >= (engine.config.hardWatermarkRatio ?? 0.75) ? 6 : 12;
-        if (canonical.length - lastAdvCount >= minGap) {
-          const tailIdx = outMessages.length - 1;
-          const tail = outMessages[tailIdx];
-          const tailOrig = tail?.rawVendor?.piMessage as PiAgentMessageLike | undefined;
-          const noteText = `\n\n[ContextLoom Note: ${mat.advisory}]`;
-          let delivered = false;
+        const tailIdx = outMessages.length - 1;
+        const tail = outMessages[tailIdx];
+        const tailOrig = tail?.rawVendor?.piMessage as PiAgentMessageLike | undefined;
+        const noteText = `\n\n[ContextLoom Note: ${mat.advisory}]`;
+        let delivered = false;
 
-          const isGenuineUserTail = Boolean(
-            tail &&
-              tail.role === 'user' &&
-              tail.kind !== 'folded_block' &&
-              (!tailOrig || !isPiSpecialRole(tailOrig.role)),
-          );
+        const isGenuineUserTail = Boolean(
+          tail &&
+            tail.role === 'user' &&
+            tail.kind !== 'folded_block' &&
+            (!tailOrig || !isPiSpecialRole(tailOrig.role)),
+        );
 
-          if (isGenuineUserTail && tail) {
-            outMessages[tailIdx] = {
-              ...tail,
-              parts: [...tail.parts, { type: 'text', text: noteText }],
-              rawVendor: undefined, // force re-encode of genuine user tail message only
-            };
-            delivered = true;
-          } else if (tail && tail.role === 'tool') {
-            const nextParts = [...tail.parts];
-            for (let pIdx = nextParts.length - 1; pIdx >= 0; pIdx--) {
-              const part = nextParts[pIdx]!;
-              if (part.type === 'tool_result') {
-                nextParts[pIdx] = {
-                  ...part,
-                  content: `${part.content}${noteText}`,
-                  rawVendor: undefined,
-                };
-                outMessages[tailIdx] = {
-                  ...tail,
-                  parts: nextParts,
-                };
-                delivered = true;
-                break;
-              }
+        if (isGenuineUserTail && tail) {
+          outMessages[tailIdx] = {
+            ...tail,
+            parts: [...tail.parts, { type: 'text', text: noteText }],
+            rawVendor: undefined, // force re-encode of genuine user tail message only
+          };
+          delivered = true;
+        } else if (tail && tail.role === 'tool') {
+          const nextParts = [...tail.parts];
+          for (let pIdx = nextParts.length - 1; pIdx >= 0; pIdx--) {
+            const part = nextParts[pIdx]!;
+            if (part.type === 'tool_result') {
+              nextParts[pIdx] = {
+                ...part,
+                content: `${part.content}${noteText}`,
+                rawVendor: undefined,
+              };
+              outMessages[tailIdx] = {
+                ...tail,
+                parts: nextParts,
+              };
+              delivered = true;
+              break;
             }
           }
+        }
 
-          if (delivered) {
-            lastAdvisoryTurnBySession.set(sid, canonical.length);
-          }
+        if (delivered) {
+          engine.recordEvent(sid, {
+            kind: 'nudge_injected',
+            tokensBefore: mat.calibratedTokens,
+            detail: `tier=${mat.advisoryTier ?? 'unknown'};compressible=${mat.compressibleTokens}`,
+          });
         }
       }
 
@@ -285,6 +284,7 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
           model: ctx?.model?.id,
           workspace: ctx?.cwd,
           forceMask: true,
+          suppressAdvisory: true,
         });
 
         const baseSummary = engine.buildAnchoredCompactionSummary(sid, canonical);
@@ -348,7 +348,7 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
         // Deactivate (NEVER delete!) pre-compaction blocks so old seq ranges never auto-substitute on
         // the new timeline while every historical block stays permanently restorable & searchable.
         store.deactivateBlocks(sid);
-        lastAdvisoryTurnBySession.delete(sid);
+        engine.resetSessionNudge(sid);
 
         return {
           compaction: {
@@ -398,7 +398,6 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
     // 5. Clean ephemeral caches on session shutdown
     pi.on('session_shutdown', () => {
       latestCanonicalBySession.clear();
-      lastAdvisoryTurnBySession.clear();
     });
 
     // 6. Interactive `/ctx` slash command

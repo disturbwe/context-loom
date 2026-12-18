@@ -29,7 +29,10 @@ export class CacheTracker {
   private lastRequestSeq = new Map<string, number>();
   private pendingChangeReason = new Map<string, 'epoch_mask_repay' | 'fold_repay'>();
 
-  constructor(private readonly store: LoomStore) {}
+  constructor(
+    private readonly store: LoomStore,
+    private readonly onUsageRecorded?: (sessionId: string, totalPromptTokens: number) => void,
+  ) {}
 
   markPrefixMutated(sessionId: string, reason: 'epoch_mask_repay' | 'fold_repay'): void {
     this.pendingChangeReason.set(sessionId, reason);
@@ -77,6 +80,10 @@ export class CacheTracker {
       createdAt: Date.now(),
     };
     this.store.recordCacheEvent(event);
+    const totalPromptTokens = usage.inputTokens + usage.cachedTokens;
+    if (totalPromptTokens > 0 && this.onUsageRecorded) {
+      this.onUsageRecorded(sessionId, totalPromptTokens);
+    }
     return event;
   }
 

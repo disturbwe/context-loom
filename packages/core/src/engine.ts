@@ -2,10 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CacheTracker, computePrefixHash } from './cache_tracker.js';
 import { classifyMessage } from './classifier.js';
-import { applyFoldedBlocks, commitFoldBatch, doesBlockMatchTimeline, renderFoldedMessagesReadable } from './folder.js';
+import {
+  applyFoldedBlocks,
+  commitFoldBatch,
+  doesBlockMatchTimeline,
+  renderFoldedMessagesReadable,
+} from './folder.js';
 import { AnchoredLedger } from './ledger.js';
 import { applyEpochObservationMasking, listTopPrunableOutputs, pruneObservations } from './masker.js';
-import { sanitizeProtocol } from './sanitizer.js';
+import { sanitizeProtocol, snapRangeToAtomicBounds } from './sanitizer.js';
 import type { LoomStore } from './store.js';
 import { estimateConversationTokens, estimateMessageTokens, formatTokenCount } from './tokens.js';
 import {
@@ -14,19 +19,269 @@ import {
   type ContextLoomConfig,
   type FoldBatchResult,
   type FoldRangeInput,
+  type FoldableSpan,
+  type LoomEvent,
+  type LoomObservabilitySummary,
   type MaterializeOptions,
   type MaterializeResult,
+  type PrunableOutputMeta,
   type PruneRequest,
   type PruneResult,
   type SearchHit,
 } from './types.js';
+
+interface SessionNudgeState {
+  lastNudgeMsgCount: number;
+  lastNudgeTokens: number;
+  unansweredCount: number;
+}
+
+function summarizeSpanPreview(slice: readonly CanonicalMessage[]): string {
+  for (const m of slice) {
+    if (m.kind === 'human_intent' || m.kind === 'platform_envelope' || m.role === 'user') {
+      const text = m.parts
+        .filter((p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text')
+        .map((p) => p.text)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (text) return text.slice(0, 72);
+    }
+  }
+  const toolLabels: string[] = [];
+  for (const m of slice) {
+    for (const p of m.parts) {
+      if (p.type === 'tool_call') {
+        let target = '';
+        try {
+          const args = JSON.parse(p.argsJson) as Record<string, unknown>;
+          const raw =
+            args.Path ?? args.path ?? args.file_path ?? args.CommandLine ?? args.command ?? args.query ?? '';
+          if (typeof raw === 'string' && raw.trim()) {
+            const clean = raw.trim().replace(/\s+/g, ' ');
+            const parts = clean.split('/');
+            target = clean.includes('/') ? parts.slice(-2).join('/') : clean.slice(0, 28);
+          }
+        } catch {
+          // ignore non-JSON args
+        }
+        const label = target ? `${p.name}(${target.slice(0, 28)})` : p.name;
+        if (!toolLabels.includes(label)) {
+          toolLabels.push(label);
+          if (toolLabels.length >= 3) break;
+        }
+      }
+    }
+    if (toolLabels.length >= 3) break;
+  }
+  if (toolLabels.length > 0) {
+    return toolLabels.join(', ').slice(0, 72);
+  }
+  for (const m of slice) {
+    const text = m.parts
+      .filter((p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text')
+      .map((p) => p.text)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text) return text.slice(0, 72);
+  }
+  return `[${slice[0]?.kind ?? 'span'}]`;
+}
+
+/**
+ * Find non-overlapping, atomically valid foldable spans across BOTH multi-turn conversations
+ * and single-turn deep tool loops.
+ * - Messages strictly before the latest protected human turn are eligible turn-by-turn.
+ * - Messages after the latest protected turn (e.g., 1-turn workers running dozens of tools)
+ *   are also eligible except for the hot tail (`keepTailMessages`), chunked into clean atomic spans.
+ */
+export function findFoldableSpans(
+  messages: readonly CanonicalMessage[],
+  options?: { minTokens?: number; keepTailMessages?: number; maxChunkMessages?: number; maxChunkTokens?: number },
+): FoldableSpan[] {
+  const minTokens = options?.minTokens ?? 800;
+  const keepTailMessages = options?.keepTailMessages ?? 4;
+  const maxChunkMessages = options?.maxChunkMessages ?? 20;
+  const maxChunkTokens = options?.maxChunkTokens ?? 50_000;
+
+  let lastProtectedIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.protected) {
+      lastProtectedIdx = i;
+      break;
+    }
+  }
+
+  // Messages strictly before lastProtectedIdx belong to completed earlier turns;
+  // messages after lastProtectedIdx stay hot for the final `keepTailMessages` entries.
+  const tailCutoffIdx = Math.max(0, messages.length - keepTailMessages);
+  const isEligible = (idx: number): boolean => {
+    const m = messages[idx]!;
+    if (m.protected || m.kind === 'folded_block' || m.role === 'system') return false;
+    if (lastProtectedIdx >= 0 && idx < lastProtectedIdx) return true;
+    return idx < tailCutoffIdx;
+  };
+
+  // 1. Collect contiguous runs of eligible messages, splitting on human_intent/platform_envelope turns
+  //    or when a continuous tool-loop run exceeds maxChunkMessages / maxChunkTokens.
+  const rawChunks: Array<{ startIdx: number; endIdx: number }> = [];
+  let curStart = -1;
+  let curEnd = -1;
+  let curTokens = 0;
+
+  const flush = () => {
+    if (curStart >= 0 && curEnd >= curStart) {
+      rawChunks.push({ startIdx: curStart, endIdx: curEnd });
+    }
+    curStart = -1;
+    curEnd = -1;
+    curTokens = 0;
+  };
+
+  for (let i = 0; i < messages.length; i++) {
+    if (!isEligible(i)) {
+      flush();
+      continue;
+    }
+    const m = messages[i]!;
+    const tok = m.tokenEstimate ?? estimateMessageTokens(m);
+    const isTurnBoundary = m.kind === 'human_intent' || m.kind === 'platform_envelope';
+    const exceedsChunk =
+      curStart >= 0 &&
+      (i - curStart >= maxChunkMessages || (curTokens >= maxChunkTokens && m.role === 'assistant'));
+
+    if (curStart < 0) {
+      curStart = i;
+      curEnd = i;
+      curTokens = tok;
+    } else if (isTurnBoundary || exceedsChunk) {
+      flush();
+      curStart = i;
+      curEnd = i;
+      curTokens = tok;
+    } else {
+      curEnd = i;
+      curTokens += tok;
+    }
+  }
+  flush();
+
+  // 2. Snap each chunk to atomic tool_call ↔ tool_result boundaries, ensuring no overlap or protected leak
+  const spans: FoldableSpan[] = [];
+  let minNextIdx = 0;
+
+  for (const chunk of rawChunks) {
+    const startIdx = Math.max(chunk.startIdx, minNextIdx);
+    if (startIdx > chunk.endIdx) continue;
+    const startSeq = messages[startIdx]!.seq;
+    const endSeq = messages[chunk.endIdx]!.seq;
+    const snapped = snapRangeToAtomicBounds(messages, startSeq, endSeq);
+    if (!snapped) continue;
+    if (snapped.startIdx < minNextIdx) continue;
+
+    // Validate snapped slice does not include protected/folded/system or spill into active tail
+    const slice = messages.slice(snapped.startIdx, snapped.endIdx + 1);
+    let valid = true;
+    for (let j = snapped.startIdx; j <= snapped.endIdx; j++) {
+      if (!isEligible(j)) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid || slice.length === 0) continue;
+
+    let tokens = 0;
+    let toolObsCount = 0;
+    for (const m of slice) {
+      tokens += m.tokenEstimate ?? estimateMessageTokens(m);
+      if (m.kind === 'tool_observation') toolObsCount++;
+    }
+
+    minNextIdx = snapped.endIdx + 1;
+    if (tokens < minTokens) continue;
+
+    spans.push({
+      startSeq: snapped.startSeq,
+      endSeq: snapped.endSeq,
+      tokens,
+      toolObsCount,
+      preview: summarizeSpanPreview(slice),
+    });
+  }
+
+  return spans;
+}
+
+function buildStructuredAdvisory(params: {
+  tier: 'mass' | 'soft' | 'hard';
+  watermarkRatio: number;
+  calibratedTokens: number;
+  contextWindowTokens: number;
+  compressibleTokens: number;
+  topPrunable: readonly PrunableOutputMeta[];
+  foldableSpans: readonly FoldableSpan[];
+}): string {
+  const { tier, watermarkRatio, calibratedTokens, contextWindowTokens, compressibleTokens, topPrunable, foldableSpans } =
+    params;
+  const pct = (watermarkRatio * 100).toFixed(0);
+  const header =
+    tier === 'hard'
+      ? `URGENT Cleanup Required — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Offload consumed outputs with ctx_prune or fold completed spans with ctx_fold NOW before hitting >=88% emergency archival / host compaction.`
+      : `Cleanup Recommended — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Cleaning up consumed outputs now keeps attention sharp, saves tokens, and prevents irreversible host compaction later. Everything pruned or folded is archived verbatim in SQLite (recoverable via ctx_search / ctx_restore).`;
+
+  const lines: string[] = [header];
+
+  if (topPrunable.length > 0) {
+    lines.push('\nHeavy prunable tool outputs (fast, no summary needed — call ctx_prune):');
+    const shown = topPrunable.slice(0, 6);
+    for (const h of shown) {
+      lines.push(
+        `  - seq ${h.seq} ${h.toolName}${h.target ? `(${h.target})` : ''}${h.isError ? ' [ERR]' : ''} ~${formatTokenCount(h.tokens)}`,
+      );
+    }
+    const first = shown[0]!;
+    const restSeqs = shown.slice(1, 4).map((x) => x.seq);
+    if (restSeqs.length > 0) {
+      lines.push(
+        `  Example: ctx_prune({ items: [{ seq: ${first.seq}, note: "<1-line takeaway>" }], seqs: [${restSeqs.join(', ')}] })`,
+      );
+    } else {
+      lines.push(`  Example: ctx_prune({ items: [{ seq: ${first.seq}, note: "<1-line takeaway>" }] })`);
+    }
+  }
+
+  if (foldableSpans.length > 0) {
+    lines.push(
+      '\nFoldable completed spans (call ctx_fold in ONE call; keep exact file paths:lines, symbols, values & decisions verbatim):',
+    );
+    const shown = foldableSpans.slice(0, 6);
+    for (const s of shown) {
+      lines.push(
+        `  - seq ${s.startSeq}-${s.endSeq} (~${formatTokenCount(s.tokens)}, ${s.toolObsCount} tool obs): ${s.preview}`,
+      );
+    }
+    const first = shown[0]!;
+    lines.push(
+      `  Example: ctx_fold({ content: "${first.startSeq}-${first.endSeq} <topic>\\n<self-contained summary with exact paths, symbols, decisions>" })`,
+    );
+  }
+
+  lines.push(
+    '\nSkip anything actively needed for the current step; guidance/rules files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',
+  );
+
+  return lines.join('\n');
+}
 
 export class ContextLoomEngine {
   readonly config: ContextLoomConfig;
   readonly ledger: AnchoredLedger;
   readonly cache: CacheTracker;
   private readonly sessionContextWindow = new Map<string, number>();
-  private readonly lastAdvisoryMsgCount = new Map<string, number>();
+  private readonly sessionNudgeState = new Map<string, SessionNudgeState>();
+  private readonly lastMaterializedTokens = new Map<string, number>();
+  private readonly sessionOverheadTokens = new Map<string, number>();
 
   constructor(
     readonly store: LoomStore,
@@ -38,7 +293,53 @@ export class ContextLoomEngine {
       ...partialConfig,
     };
     this.ledger = new AnchoredLedger(store);
-    this.cache = new CacheTracker(store);
+    this.cache = new CacheTracker(store, (sid, totalPromptTokens) => {
+      this.recordObservedPromptTokens(sid, totalPromptTokens);
+    });
+  }
+
+  /**
+   * Calibrate non-message prompt overhead (system instructions + tool declarations + tokenizer skew)
+   * using real upstream billing totals, so watermark % and >=88% emergency archival stay accurate.
+   */
+  recordObservedPromptTokens(sessionId: string, totalPromptTokens: number): void {
+    if (!Number.isFinite(totalPromptTokens) || totalPromptTokens < 2_000) return;
+    const lastMat = this.lastMaterializedTokens.get(sessionId);
+    if (lastMat === undefined) return;
+    // Ignore tiny side-channel probes (e.g. title generation) that don't match the main conversation payload
+    if (totalPromptTokens < lastMat * 0.7) return;
+    const win = this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
+    const rawOverhead = Math.max(0, totalPromptTokens - lastMat);
+    const maxOverhead = Math.min(140_000, Math.floor(win * 0.35));
+    this.sessionOverheadTokens.set(sessionId, Math.min(rawOverhead, maxOverhead));
+  }
+
+  getCalibratedOverhead(sessionId: string): number {
+    return this.sessionOverheadTokens.get(sessionId) ?? 0;
+  }
+
+  resetSessionNudge(sessionId: string): void {
+    this.sessionNudgeState.delete(sessionId);
+  }
+
+  recordEvent(sessionId: string, event: Omit<LoomEvent, 'sessionId' | 'createdAt'> & { createdAt?: number }): void {
+    try {
+      this.store.recordLoomEvent({
+        sessionId,
+        kind: event.kind,
+        tokensBefore: event.tokensBefore,
+        tokensSaved: event.tokensSaved,
+        itemsAffected: event.itemsAffected,
+        detail: event.detail,
+        createdAt: event.createdAt ?? Date.now(),
+      });
+    } catch {
+      // Never fail request processing on observability write errors
+    }
+  }
+
+  getObservabilitySummary(options?: { sessionId?: string; sinceMs?: number }): LoomObservabilitySummary {
+    return this.store.getObservabilitySummary(options);
   }
 
   /**
@@ -172,54 +473,113 @@ export class ContextLoomEngine {
       skipOrphanToolResultDrop: options?.skipOrphanToolResultDrop,
     });
 
-    // 5. Tier-1 Cache-Aware Epoch Observation Masking
+    // 5. Tier-1 Cache-Aware Epoch Observation Masking (calibrated with real upstream system/tools overhead)
+    const overheadTokens = this.sessionOverheadTokens.get(sessionId) ?? 0;
     const currentBeforeMask = estimateConversationTokens(sanitized);
     const { messages: masked, result: masking } = applyEpochObservationMasking(
       sessionId,
       sanitized,
       this.store,
       effectiveConfig,
-      { force: options?.forceMask, currentTotalTokens: currentBeforeMask, dryRun },
+      { force: options?.forceMask, currentTotalTokens: currentBeforeMask + overheadTokens, dryRun },
     );
 
     if (!dryRun && masking.triggered) {
       this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
+      if (masking.maskedCount > 0) {
+        this.recordEvent(sessionId, {
+          kind: 'emergency_mask',
+          tokensBefore: currentBeforeMask + overheadTokens,
+          tokensSaved: masking.tokensSaved,
+          itemsAffected: masking.maskedCount,
+          detail: `mode=${effectiveConfig.autoMaskMode ?? 'emergency'}`,
+        });
+      }
     }
 
     // Re-sanitize if anything mutated (defensive zero-cost guarantee)
     const materializedTokens = estimateConversationTokens(masked);
+    if (!dryRun) {
+      this.lastMaterializedTokens.set(sessionId, materializedTokens);
+    }
+    const calibratedTokens = materializedTokens + overheadTokens;
     const watermarkRatio =
       effectiveConfig.contextWindowTokens > 0
-        ? materializedTokens / effectiveConfig.contextWindowTokens
+        ? calibratedTokens / effectiveConfig.contextWindowTokens
         : 0;
 
-    let advisory: string | undefined;
-    if (watermarkRatio >= effectiveConfig.hardWatermarkRatio) {
-      const topHeavy = listTopPrunableOutputs(sessionId, masked, this.store, effectiveConfig, 5, 1_000);
-      const heavyHint =
-        topHeavy.length > 0
-          ? ` Heavy outputs: ${topHeavy.map((h) => `seq ${h.seq} ${h.toolName}${h.target ? `(${h.target})` : ''} ${formatTokenCount(h.tokens)}`).join(', ')}.`
-          : '';
-      advisory = `Context at ${(watermarkRatio * 100).toFixed(0)}% (${formatTokenCount(materializedTokens)} / ${formatTokenCount(effectiveConfig.contextWindowTokens)}). Call ctx_prune (seqs or items with optional 1-line note) to offload finished outputs or ctx_fold on completed spans to avoid host truncation.${heavyHint}`;
-    } else if (watermarkRatio >= effectiveConfig.softWatermarkRatio) {
-      const topHeavy = listTopPrunableOutputs(sessionId, masked, this.store, effectiveConfig, 5, 1_200);
-      const heavySum = topHeavy.reduce((acc, h) => acc + h.tokens, 0);
-      if (heavySum >= 8_000) {
-        const heavyHint = topHeavy
-          .map((h) => `seq ${h.seq} ${h.toolName}${h.target ? `(${h.target})` : ''} ${formatTokenCount(h.tokens)}`)
-          .join(', ');
-        advisory = `Context at ${(watermarkRatio * 100).toFixed(0)}% (${formatTokenCount(materializedTokens)} / ${formatTokenCount(effectiveConfig.contextWindowTokens)}). Optional cleanup: ctx_prune heavy outputs (${heavyHint}) or ctx_fold completed spans.`;
+    // 6. Dual-track structured cleanup nudge (mass-driven like billion-context + watermark-driven)
+    const topPrunableAll = listTopPrunableOutputs(sessionId, masked, this.store, effectiveConfig, 20, 800);
+    const foldableSpans = findFoldableSpans(masked, { minTokens: 800 });
+    const prunableTokens = topPrunableAll.reduce((sum, item) => sum + item.tokens, 0);
+    const foldableTokens = foldableSpans.reduce((sum, span) => sum + span.tokens, 0);
+    const compressibleTokens = Math.max(foldableTokens, prunableTokens);
+    const hasTargets = topPrunableAll.length > 0 || foldableSpans.length > 0;
+
+    const hasCustomNudgeMass =
+      cleanedOverride.nudgeCompressibleTokens !== undefined ||
+      this.config.nudgeCompressibleTokens !== DEFAULT_CONFIG.nudgeCompressibleTokens;
+    const nudgeMassThreshold = hasCustomNudgeMass
+      ? (effectiveConfig.nudgeCompressibleTokens ?? 75_000)
+      : Math.min(effectiveConfig.nudgeCompressibleTokens ?? 75_000, Math.max(40_000, Math.floor(effectiveWindow * 0.25)));
+    const nudgeGrowthFloor =
+      effectiveConfig.nudgeGrowthTokens ?? Math.max(25_000, Math.floor(nudgeMassThreshold * 0.45));
+
+    let advisoryTier: 'mass' | 'soft' | 'hard' | undefined;
+    if (!options?.suppressAdvisory) {
+      if (watermarkRatio >= effectiveConfig.hardWatermarkRatio) {
+        advisoryTier = 'hard';
+      } else if (hasTargets && compressibleTokens >= nudgeMassThreshold && calibratedTokens >= nudgeMassThreshold) {
+        advisoryTier = 'mass';
+      } else if (hasTargets && watermarkRatio >= effectiveConfig.softWatermarkRatio && compressibleTokens >= 12_000) {
+        advisoryTier = 'soft';
       }
     }
 
-    // Apply per-session advisory cooldown on live materialize calls so models are not nagged on every tool step
-    if (advisory && !options?.dryRun) {
-      const lastCount = this.lastAdvisoryMsgCount.get(sessionId) ?? -999;
-      const minGap = watermarkRatio >= effectiveConfig.hardWatermarkRatio ? 8 : 14;
-      if (classified.length - lastCount < minGap) {
-        advisory = undefined;
+    let advisory: string | undefined;
+    if (advisoryTier) {
+      let allowEmit = true;
+      if (!dryRun) {
+        const prev = this.sessionNudgeState.get(sessionId);
+        if (prev) {
+          const msgGap = classified.length - prev.lastNudgeMsgCount;
+          const tokenGrowth = calibratedTokens - prev.lastNudgeTokens;
+          if (advisoryTier === 'hard') {
+            const minGap = prev.unansweredCount >= 3 ? 16 : 8;
+            if (msgGap < minGap) allowEmit = false;
+          } else {
+            // Self-heal backoff when repeated non-urgent nudges go unanswered
+            if (prev.unansweredCount >= 4 && tokenGrowth < nudgeGrowthFloor * 2) {
+              allowEmit = false;
+            } else {
+              const minGap = prev.unansweredCount >= 2 ? 18 : prev.unansweredCount >= 1 ? 14 : 10;
+              if (msgGap < minGap || tokenGrowth < nudgeGrowthFloor) {
+                allowEmit = false;
+              }
+            }
+          }
+        }
+        if (allowEmit) {
+          this.sessionNudgeState.set(sessionId, {
+            lastNudgeMsgCount: classified.length,
+            lastNudgeTokens: calibratedTokens,
+            unansweredCount: (prev?.unansweredCount ?? 0) + 1,
+          });
+        }
+      }
+
+      if (allowEmit) {
+        advisory = buildStructuredAdvisory({
+          tier: advisoryTier,
+          watermarkRatio,
+          calibratedTokens,
+          contextWindowTokens: effectiveConfig.contextWindowTokens,
+          compressibleTokens,
+          topPrunable: topPrunableAll,
+          foldableSpans,
+        });
       } else {
-        this.lastAdvisoryMsgCount.set(sessionId, classified.length);
+        advisoryTier = undefined;
       }
     }
 
@@ -231,9 +591,12 @@ export class ContextLoomEngine {
       masking,
       originalTokens,
       materializedTokens,
+      calibratedTokens,
+      compressibleTokens,
       tokensSaved: Math.max(0, originalTokens - materializedTokens),
       watermarkRatio,
       advisory,
+      advisoryTier,
       prefixHash,
     };
   }
@@ -243,7 +606,7 @@ export class ContextLoomEngine {
     const res = commitFoldBatch(sessionId, classified, ranges, this.store, this.ledger, this.config);
     if (res.committed.length > 0) {
       this.cache.markPrefixMutated(sessionId, 'fold_repay');
-      this.lastAdvisoryMsgCount.delete(sessionId);
+      this.sessionNudgeState.delete(sessionId);
     }
     return res;
   }
@@ -254,7 +617,7 @@ export class ContextLoomEngine {
     const res = pruneObservations(sessionId, classified, req, this.store, this.config);
     if (res.pruned.length > 0) {
       this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
-      this.lastAdvisoryMsgCount.delete(sessionId);
+      this.sessionNudgeState.delete(sessionId);
     }
     return res;
   }
@@ -451,22 +814,31 @@ export class ContextLoomEngine {
     const obs = this.store.listObservationMetas(sessionId);
     const openObjs = this.ledger.list(sessionId, { kind: 'objective', status: 'open' });
     const cacheSum = this.cache.getSummary(sessionId);
+    const obsSum = this.getObservabilitySummary({ sessionId });
+    const overhead = this.getCalibratedOverhead(sessionId);
 
     const blockSummaryCount =
       historicalArchiveCount > 0
         ? `${matchingBlocks.length} active (+${historicalArchiveCount} historical archive)`
         : String(matchingBlocks.length);
 
+    const overheadNote = overhead > 0 ? ` (msgs ${formatTokenCount(mat.materializedTokens)} + sys/tools ~${formatTokenCount(overhead)})` : '';
     const lines: string[] = [
       `ContextLoom Status (session=${sessionId}, backend=${this.store.backend}, mode=${this.config.autoMaskMode ?? 'emergency'})`,
-      `- Active tokens: ${formatTokenCount(mat.materializedTokens)} / ${formatTokenCount(effectiveWindow)} (${(mat.watermarkRatio * 100).toFixed(1)}%)`,
-      `- Raw tokens: ${formatTokenCount(mat.originalTokens)} | Saved: ${formatTokenCount(mat.tokensSaved)}`,
+      `- Active tokens: ${formatTokenCount(mat.calibratedTokens)} / ${formatTokenCount(effectiveWindow)} (${(mat.watermarkRatio * 100).toFixed(1)}%)${overheadNote}`,
+      `- Raw msg tokens: ${formatTokenCount(mat.originalTokens)} | Compressible: ~${formatTokenCount(mat.compressibleTokens)} | Saved: ${formatTokenCount(mat.tokensSaved)}`,
       `- Archived observations: ${obs.length} | Folded blocks: ${blockSummaryCount} | Open objectives: ${openObjs.length}`,
       `- Prompt cache: ${(cacheSum.hitRate * 100).toFixed(1)}% hit (${cacheSum.totalRequests} reqs)`,
     ];
 
+    if (obsSum.nudgesInjected > 0 || obsSum.pruneCalls > 0 || obsSum.foldCalls > 0 || obsSum.emergencyMasks > 0) {
+      lines.push(
+        `- Cleanup telemetry: nudges=${obsSum.nudgesInjected} (harvest ${(obsSum.harvestRate * 100).toFixed(0)}%) | ctx_prune=${obsSum.pruneCalls} (-${formatTokenCount(obsSum.totalTokensSavedByPrune)}) | ctx_fold=${obsSum.foldCalls} (-${formatTokenCount(obsSum.totalTokensSavedByFold)}) | emergency=${obsSum.emergencyMasks}`,
+      );
+    }
+
     if (mat.advisory) {
-      lines.push(`- Advisory: ${mat.advisory}`);
+      lines.push(`- Advisory: ${mat.advisory.split('\n')[0]}`);
     }
 
     const topPrunable = listTopPrunableOutputs(
@@ -486,54 +858,7 @@ export class ContextLoomEngine {
       }
     }
 
-    // Group uncompressed non-folded messages into readable turn spans so the main model can pick exact fold ranges in 1 shot
-    interface SpanBucket {
-      startSeq: number;
-      endSeq: number;
-      tokens: number;
-      toolObsCount: number;
-      preview: string;
-      hasProtected: boolean;
-    }
-
-    const spans: SpanBucket[] = [];
-    let current: SpanBucket | null = null;
-    for (const m of mat.messages) {
-      if (m.kind === 'folded_block' || m.role === 'system') {
-        if (current) {
-          spans.push(current);
-          current = null;
-        }
-        continue;
-      }
-      const tok = m.tokenEstimate ?? estimateMessageTokens(m);
-      const isNewTurn = m.kind === 'human_intent' || m.kind === 'platform_envelope';
-      if (isNewTurn || !current) {
-        if (current) spans.push(current);
-        const text = m.parts
-          .filter((p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text')
-          .map((p) => p.text)
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        current = {
-          startSeq: m.seq,
-          endSeq: m.seq,
-          tokens: tok,
-          toolObsCount: m.kind === 'tool_observation' ? 1 : 0,
-          preview: text ? text.slice(0, 72) : `[${m.kind}]`,
-          hasProtected: Boolean(m.protected),
-        };
-      } else {
-        current.endSeq = m.seq;
-        current.tokens += tok;
-        if (m.kind === 'tool_observation') current.toolObsCount++;
-        if (m.protected) current.hasProtected = true;
-      }
-    }
-    if (current) spans.push(current);
-
-    const foldable = spans.filter((s) => !s.hasProtected && (verbose || s.tokens >= 800));
+    const foldable = findFoldableSpans(mat.messages, { minTokens: verbose ? 0 : 800 });
     if (foldable.length > 0) {
       lines.push('\nFoldable Spans (pass seq ranges to ctx_fold):');
       for (const s of foldable.slice(0, verbose ? 30 : 12)) {

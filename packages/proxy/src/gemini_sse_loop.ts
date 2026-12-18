@@ -32,9 +32,10 @@ export { resolveLoomToolName };
 
 const GEMINI_SYSTEM_GUIDANCE = [
   'Context management is handled by Context Loom (SQLite FTS5 archive, model-driven mode with >=88% emergency safety net).',
-  '- Below 88% capacity, Context Loom does NOT silently auto-evict tool outputs; YOU decide what to offload so prompt cache stays warm and key docs/rules are never lost.',
-  '- Call ctx_prune({ seqs }) to quickly offload noisy/finished tool outputs, or ctx_prune({ items: [{ seq, note }] }) to keep a 1-line distilled takeaway inline; call ctx_fold to summarize completed multi-turn spans.',
-  '- Every pruned or folded item is archived verbatim in SQLite FTS5; use ctx_status to inspect heavy prunable outputs & foldable seq ranges, ctx_search/ctx_restore to recover verbatim details, ctx_ledger to track objectives/constraints, and ctx_cache to inspect cache hit rates.',
+  '- Context capacity is precious: below 88%, Context Loom does NOT silently auto-evict tool outputs behind your back — YOU own keeping context lean by offloading consumed outputs in batches.',
+  '- Act promptly when you see a `[ContextLoom Note: Cleanup Recommended / URGENT ...]` at the end of a turn (or after finishing a large exploration/sub-task): use the exact `seq` numbers listed for `ctx_prune` (fast discard or 1-line `note` extract) or the exact `startSeq-endSeq` spans for `ctx_fold` in ONE call without wasting an extra `ctx_status` turn. Skip only items actively needed for the current step.',
+  '- When folding with `ctx_fold`, keep exact file paths with line numbers, function/type signatures, key numbers/error codes, and decisions verbatim.',
+  '- Everything pruned or folded is archived verbatim in SQLite FTS5 (`ctx_search` / `ctx_restore` anytime); guidance/rules docs (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',
 ].join('\n');
 
 export function appendGeminiSystemGuidance(inner: Record<string, unknown>): Record<string, unknown> {
@@ -335,6 +336,7 @@ export async function handleGeminiWithToolLoop(ctx: GeminiLoopContext): Promise<
       model: ctx.model,
       contextWindowOverride: ctx.contextWindow,
       configOverride: ctx.configOverride,
+      suppressAdvisory: loop > 0,
     });
     ctx.onStats({
       tokensSaved: loop === 0 ? mat.tokensSaved : 0,
@@ -370,6 +372,13 @@ export async function handleGeminiWithToolLoop(ctx: GeminiLoopContext): Promise<
           attachedTailNotes = candidateNotes;
           if (hasQueuedNotes) {
             pendingNotes.delete(sessionId);
+          }
+          if (mat.advisory) {
+            engine.recordEvent(sessionId, {
+              kind: 'nudge_injected',
+              tokensBefore: mat.calibratedTokens,
+              detail: `tier=${mat.advisoryTier ?? 'unknown'};compressible=${mat.compressibleTokens}`,
+            });
           }
         }
       }
