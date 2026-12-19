@@ -22,6 +22,9 @@ const PLATFORM_ENVELOPE_PATTERNS: readonly RegExp[] = [
   /^You are working inside Orca, a multi-agent IDE\./m,
   /^\[Orca rules update\]/m,
   /^<claude-mem-context>/m,
+  /^The saved chat history below provides context for the new user message that follows it\./m,
+  /^Tidy-up:\s*tidy your memory\b/im,
+  /^You have been working on the task described above but have not yet completed it\.\s*Write a continuation summary\b/im,
 ];
 
 /**
@@ -106,9 +109,10 @@ export function classifyMessage(msg: CanonicalMessage): MessageKind {
 }
 
 /**
- * Strip platform wrappers (<USER_REQUEST>, <ADDITIONAL_METADATA>, [Orca: ...], [Your SOUL.md ...],
- * agent-mail trailers, <acp ...> legacy tags) to isolate the real human instruction.
- * Returns empty string if the message is purely system/agent-mail boilerplate.
+ * Strip platform wrappers (<USER_REQUEST>, <ADDITIONAL_METADATA>, saved-chat handoff excerpts,
+ * [Your SOUL.md / MEMORY.md ...], [Orca: ...], Orca worker preambles before === TASK ===,
+ * agent-mail trailers, <acp ...> legacy tags) to isolate the real human/task instruction.
+ * Returns empty string if the message is purely system/agent-mail/housekeeping boilerplate.
  */
 export function extractCleanHumanIntent(rawText: string): string {
   let text = rawText;
@@ -125,39 +129,74 @@ export function extractCleanHumanIntent(rawText: string): string {
   // Strip trailing <ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>
   text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '').trim();
 
-  // Pure Orca agent-mail / worker_done / escalation / system notice has NO human intent
-  if (/^(?:<SYSTEM_MESSAGE>|The following is a <SYSTEM_MESSAGE>)/m.test(text)) {
-    return '';
-  }
-  if (/^────\s*From:/m.test(text) || /\[Agent mail\./.test(text)) {
-    return '';
-  }
+  // Strip `<CONTEXT_SUMMARY>...</CONTEXT_SUMMARY>`
+  text = text.replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g, '').trim();
 
-  // Strip "[Your SOUL.md was updated...]" up to the next clear blank-line human prompt or MEMORY end
-  if (/^\[Your SOUL\.md was updated/.test(text)) {
-    // If MEMORY block follows, take content after closing `>>>` and any `[Orca: ...]` banner
-    const memEnd = text.lastIndexOf('\n>>>');
-    if (memEnd !== -1) {
-      text = text.slice(memEnd + 4).trim();
+  // Strip Orca saved-chat handoff wrapper ("The saved chat history below provides context... Use the current user message for instructions.")
+  if (/^The saved chat history below provides context for the new user message that follows it\./i.test(text)) {
+    const marker = /Use the current user message for instructions\.\s*/i.exec(text);
+    if (marker) {
+      text = text.slice(marker.index + marker[0].length).trim();
     } else {
-      // Otherwise look for last [Orca: ...] banner and take what follows
-      const orcaIdx = text.lastIndexOf('[Orca:');
-      if (orcaIdx !== -1) {
-        const closeBracket = text.indexOf(']', orcaIdx);
-        text = closeBracket !== -1 ? text.slice(closeBracket + 1).trim() : '';
-      } else {
-        return '';
-      }
+      return '';
     }
   }
 
-  // Strip leading `[Orca: ...]` reminder blocks
+  // Strip leading SOUL.md / MEMORY.md update blocks and [Orca: ...] / worker-item banners
+  for (let pass = 0; pass < 6; pass++) {
+    const before = text;
+
+    if (/^\[Your (?:SOUL|MEMORY)\.md\b/.test(text)) {
+      const openFence = text.indexOf('\n<<<');
+      const closeFence = openFence !== -1 ? text.indexOf('\n>>>', openFence + 4) : -1;
+      if (closeFence !== -1) {
+        text = text.slice(closeFence + 4).trim();
+      } else {
+        const orcaIdx = text.lastIndexOf('[Orca:');
+        if (orcaIdx !== -1) {
+          const closeBracket = text.indexOf(']', orcaIdx);
+          text = closeBracket !== -1 ? text.slice(closeBracket + 1).trim() : '';
+        } else {
+          return '';
+        }
+      }
+    }
+
+    while (/^\[(?:Orca:|This worker was started for item)[^\]]*\]\s*/.test(text)) {
+      text = text.replace(/^\[(?:Orca:|This worker was started for item)[^\]]*\]\s*/, '').trim();
+    }
+
+    if (text === before) break;
+  }
+
+  // Strip Orca dispatched-worker boilerplate preamble and keep only the actual === TASK === body
+  if (/^You are working inside Orca,\s*a multi-agent IDE\./i.test(text)) {
+    const taskMarker = /^===\s*TASK\s*===\s*$/m.exec(text);
+    if (taskMarker) {
+      text = text.slice(taskMarker.index + taskMarker[0].length).trim();
+    } else {
+      return '';
+    }
+  }
+
+  // Strip any leading `[Orca: ...]` banner that appeared right after a wrapper or === TASK ===
   while (/^\[Orca:[^\]]*\]\s*/.test(text)) {
     text = text.replace(/^\[Orca:[^\]]*\]\s*/, '').trim();
   }
 
-  // Strip `<CONTEXT_SUMMARY>...</CONTEXT_SUMMARY>`
-  text = text.replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g, '').trim();
+  // Pure Orca agent-mail / worker_done / escalation / system notice / background housekeeping has NO human intent
+  if (/^(?:<SYSTEM_MESSAGE>|The following is a <SYSTEM_MESSAGE>)/m.test(text)) {
+    return '';
+  }
+  if (/^\s*────\s*From:/.test(text) || /\[Agent mail\./.test(text)) {
+    return '';
+  }
+  if (/^Tidy-up:\s*tidy your memory\b/i.test(text)) {
+    return '';
+  }
+  if (/^You have been working on the task described above but have not yet completed it\.\s*Write a continuation summary\b/i.test(text)) {
+    return '';
+  }
 
   // Strip inline `[Image #N]` / `[Attachment ...]` boilerplate lines for intent extraction
   text = text

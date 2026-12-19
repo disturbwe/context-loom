@@ -70,8 +70,12 @@ function formatStartSummary(toolName, argsObj) {
       return ['检索归档', typeof a.query === 'string' ? `"${a.query.slice(0, 32)}"` : undefined]
         .filter(Boolean)
         .join(' · ');
-    case 'ctx_ledger':
-      return ['账本', typeof a.action === 'string' ? a.action : 'list'].join(' · ');
+    case 'ctx_ledger': {
+      const act = typeof a.action === 'string' ? a.action : 'list';
+      const actLabel =
+        act === 'add' ? '新增' : act === 'complete' ? '完成' : act === 'supersede' ? '替换' : '查看';
+      return ['任务备忘', actLabel].join(' · ');
+    }
     case 'ctx_status':
       return '查看上下文状态';
     case 'ctx_cache':
@@ -158,14 +162,26 @@ function formatEndSummary(toolName, argsObj, msg) {
     case 'ctx_ledger': {
       const action = typeof a.action === 'string' ? a.action : 'list';
       const kind = typeof a.kind === 'string' ? a.kind : '';
+      const kindLabel =
+        kind === 'objective'
+          ? '目标'
+          : kind === 'decision'
+            ? '决定'
+            : kind === 'constraint'
+              ? '约束'
+              : kind === 'artifact'
+                ? '产出'
+                : kind;
       const text = typeof a.text === 'string' ? a.text.trim().slice(0, 28) : '';
       const target =
         action === 'add'
-          ? `新增${kind ? ` ${kind}` : ''}${text ? ` · ${text}` : ''}`
-          : action === 'complete' || action === 'supersede'
-            ? `${action} ${a.id || ''}`.trim()
-            : '查看账本';
-      return ['账本', target].join(' · ');
+          ? `新增${kindLabel ? ` ${kindLabel}` : ''}${text ? ` · ${text}` : ''}`
+          : action === 'complete'
+            ? `完成 ${a.id || ''}`.trim()
+            : action === 'supersede'
+              ? `替换 ${a.id || ''}`.trim()
+              : '查看';
+      return ['任务备忘', target].join(' · ');
     }
     case 'ctx_status': {
       const pct = /\((\d+(?:\.\d+)?)%\)/.exec(rawText)?.[1];

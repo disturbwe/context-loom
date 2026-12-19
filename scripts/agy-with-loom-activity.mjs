@@ -115,7 +115,7 @@ export function formatLoomActivity(event) {
       break;
     }
     case 'ledger': {
-      orcaSummary = ['账本', target || '更新'].filter(Boolean).join(' · ');
+      orcaSummary = ['任务备忘', target || '更新'].filter(Boolean).join(' · ');
       break;
     }
     case 'status': {

@@ -257,14 +257,23 @@ export function buildToolActivityEvent(
     case 'ctx_ledger': {
       const action = typeof args.action === 'string' ? args.action.trim() : 'list';
       const kind = typeof args.kind === 'string' ? args.kind.trim() : '';
+      const kindLabel: Record<string, string> = {
+        objective: '目标',
+        decision: '决定',
+        constraint: '约束',
+        artifact: '产出',
+      };
+      const label = kindLabel[kind] || kind;
       const text = typeof args.text === 'string' ? args.text.trim().slice(0, 40) : '';
       const id = typeof args.id === 'string' ? args.id.trim() : '';
       const target =
         action === 'add'
-          ? `新增${kind ? ` ${kind}` : ''}${text ? ` · ${text}` : ''}`
-          : action === 'complete' || action === 'supersede'
-            ? `${action} ${id}`
-            : '查看账本';
+          ? `新增${label ? ` ${label}` : ''}${text ? ` · ${text}` : ''}`
+          : action === 'complete'
+            ? `完成 ${id}`.trim()
+            : action === 'supersede'
+              ? `替换 ${id}`.trim()
+              : '查看';
       return {
         kind: 'ledger',
         failed: isError,

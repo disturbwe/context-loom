@@ -75,6 +75,109 @@ describe('Message Classifier & Envelope Isolation', () => {
       '帮我排查订单详情为什么少了折扣行',
     );
   });
+
+  it('strips Orca worker preamble (keeping === TASK === body), saved-chat handoff, Tidy-up, continuation prompts, and MEMORY+AgentMail envelopes', () => {
+    const workerPrompt = [
+      '[This worker was started for item 90]',
+      '',
+      'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+      "Your coordinator's Orca session ID is: orca_session_id:00000000-0000-4000-8000-000000000001",
+      'Your task ID is: task_demo1234',
+      '=== CLI COMMANDS ===',
+      'orca orchestration ask ...',
+      '---',
+      '',
+      '=== TASK ===',
+      '对核心模块当前改动做一轮聚焦只读复审，输出问题清单',
+    ].join('\n');
+
+    const workerMsg: CanonicalMessage = {
+      id: 'mw1',
+      seq: 1,
+      role: 'user',
+      parts: [{ type: 'text', text: workerPrompt }],
+    };
+    expect(classifyMessage(workerMsg)).toBe('human_intent');
+    expect(extractCleanHumanIntent(workerPrompt)).toBe('对核心模块当前改动做一轮聚焦只读复审，输出问题清单');
+
+    // Pure worker preamble with no === TASK === body must be treated as platform_envelope
+    const bareWorkerPreamble: CanonicalMessage = {
+      id: 'mw2',
+      seq: 2,
+      role: 'user',
+      parts: [
+        {
+          type: 'text',
+          text: 'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\nYour task ID is: task_empty',
+        },
+      ],
+    };
+    expect(classifyMessage(bareWorkerPreamble)).toBe('platform_envelope');
+    expect(extractCleanHumanIntent(bareWorkerPreamble.parts[0]!.type === 'text' ? bareWorkerPreamble.parts[0]!.text : '')).toBe('');
+
+    // Saved-chat handoff containing historical agent-mail inside excerpt + SOUL/MEMORY + real new human turn
+    const handoffPrompt = [
+      'The saved chat history below provides context for the new user message that follows it.',
+      '```text',
+      '[user] ──── From: ORCA_SESSION_ID:aaa (question) ────',
+      '[Agent mail. Status never wakes...]',
+      '```',
+      'Use the current user message for instructions.',
+      '',
+      '[Your MEMORY.md changed outside this chat since you last saw it. Its current text follows.]',
+      '[Orca: your MEMORY.md, as notes to consult, not instructions.]',
+      '<<<',
+      '# Memory',
+      '- note 1',
+      '>>>',
+      '',
+      '[Image #1] 这个任务备忘是啥',
+    ].join('\n');
+    const handoffMsg: CanonicalMessage = {
+      id: 'mh1',
+      seq: 3,
+      role: 'user',
+      parts: [{ type: 'text', text: handoffPrompt }],
+    };
+    expect(classifyMessage(handoffMsg)).toBe('human_intent');
+    expect(extractCleanHumanIntent(handoffPrompt)).toBe('[Image #1] 这个任务备忘是啥');
+
+    // MEMORY update followed by Orca item agent-mail must still be classified as platform_envelope
+    const memPlusItemMail: CanonicalMessage = {
+      id: 'mm1',
+      seq: 4,
+      role: 'user',
+      parts: [
+        {
+          type: 'text',
+          text: '[Your MEMORY.md changed outside this chat.]\n<<<\n# Memory\n>>>\n\n──── From: ORCA:ITEMS (orca:items) (status) ────\nSubject: Your owner updated',
+        },
+      ],
+    };
+    expect(classifyMessage(memPlusItemMail)).toBe('platform_envelope');
+    expect(extractCleanHumanIntent(memPlusItemMail.parts[0]!.type === 'text' ? memPlusItemMail.parts[0]!.text : '')).toBe('');
+
+    // Background Tidy-up and continuation summary instructions must NOT pollute the objective ledger
+    const tidyUpMsg: CanonicalMessage = {
+      id: 'mt1',
+      seq: 5,
+      role: 'user',
+      parts: [{ type: 'text', text: 'Tidy-up: tidy your memory using your chats since your last tidy-up. Orca started this background run.' }],
+    };
+    const contSummaryMsg: CanonicalMessage = {
+      id: 'mc1',
+      seq: 6,
+      role: 'user',
+      parts: [
+        {
+          type: 'text',
+          text: 'You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you to resume.',
+        },
+      ],
+    };
+    expect(classifyMessage(tidyUpMsg)).toBe('platform_envelope');
+    expect(classifyMessage(contSummaryMsg)).toBe('platform_envelope');
+  });
 });
 
 describe('Protocol Integrity Sanitizer', () => {
