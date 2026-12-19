@@ -1,6 +1,6 @@
 import type { ContextLoomEngine } from './engine.js';
 import { parseFoldInput } from './folder.js';
-import { formatTokenCount } from './tokens.js';
+import { estimateTextTokens, formatTokenCount } from './tokens.js';
 import type { CanonicalMessage, FoldRangeInput, LedgerKind, LedgerStatus, PruneItemInput } from './types.js';
 
 export interface ToolSchemaDefinition {
@@ -218,11 +218,26 @@ export function executeLoomTool(
       }
 
       const res = engine.prune(sessionId, messages, { seqs, items, throughSeq, keepSeqs, reason });
+      const discardCount = res.discardCount ?? res.pruned.filter((p) => !p.note).length;
+      const extractCount = res.extractCount ?? res.pruned.filter((p) => Boolean(p.note)).length;
+      const modeTag =
+        res.pruned.length === 0
+          ? ''
+          : discardCount > 0 && extractCount > 0
+            ? 'mixed'
+            : extractCount > 0
+              ? 'extract'
+              : 'discard';
+      const detailParts: string[] = [];
+      if (modeTag) detailParts.push(`mode=${modeTag}`, `discard=${discardCount}`, `extract=${extractCount}`);
+      if (reason) detailParts.push(`reason=${reason.slice(0, 80)}`);
+      else if (res.pruned.length > 0) detailParts.push(`seqs=${res.pruned.map((p) => p.seq).join(',')}`);
+      else detailParts.push('skipped');
       engine.recordEvent(sessionId, {
         kind: 'tool_ctx_prune',
         tokensSaved: res.totalTokensSaved,
         itemsAffected: res.pruned.length,
-        detail: reason || (res.pruned.length > 0 ? `seqs=${res.pruned.map((p) => p.seq).join(',')}` : 'skipped'),
+        detail: detailParts.join(';'),
       });
       const lines: string[] = [
         `Prune complete: ${res.pruned.length} pruned, ${res.skipped.length} skipped, ~${formatTokenCount(res.totalTokensSaved)} tokens saved.`,
@@ -276,10 +291,30 @@ export function executeLoomTool(
       const query = typeof args.query === 'string' ? args.query : '';
       const limit = typeof args.limit === 'number' ? Math.max(1, Math.min(25, args.limit)) : 8;
       const hits = engine.search(sessionId, query, limit);
+      let searchDetail = query.slice(0, 120);
+      if (hits.length > 0) {
+        let maxSpan = 0;
+        let rescuedHits = 0;
+        for (const h of hits) {
+          if (h.refType === 'observation' || h.refType === 'block') {
+            const rc = engine.classifyRecall(
+              sessionId,
+              h.refId,
+              messages,
+              h.snippet.length,
+              estimateTextTokens(h.snippet),
+              { markRestored: false },
+            );
+            if (rc.classification === 'rescued') rescuedHits++;
+            if (rc.tokensBehindHead > maxSpan) maxSpan = rc.tokensBehindHead;
+          }
+        }
+        searchDetail = `q=${query.slice(0, 60)};rescued_hits=${rescuedHits};max_span=${maxSpan}`;
+      }
       engine.recordEvent(sessionId, {
         kind: 'tool_ctx_search',
         itemsAffected: hits.length,
-        detail: query.slice(0, 120),
+        detail: searchDetail,
       });
       if (hits.length === 0) {
         return { text: `No archive matches for "${query}".` };
@@ -304,10 +339,27 @@ export function executeLoomTool(
       const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
       const toFile = typeof args.toFile === 'string' && args.toFile.trim() ? args.toFile.trim() : undefined;
       const out = engine.restore(sessionId, id, { maxChars, offset, query, toFile });
+      let restoreDetail = id;
+      if (!out.isError && (id.startsWith('obs_') || id.startsWith('blk_'))) {
+        const recalledTokens = estimateTextTokens(out.text);
+        const rc = engine.classifyRecall(sessionId, id, messages, out.text.length, recalledTokens);
+        restoreDetail = [
+          `id=${id}`,
+          `class=${rc.classification}`,
+          `reason=${rc.reason}`,
+          `span=${rc.tokensBehindHead}`,
+          `orig=${rc.currentOriginalTokens}`,
+          `win=${rc.contextWindowTokens}`,
+          `chars=${rc.recalledChars}`,
+          `tokens=${rc.recalledTokens}`,
+          `archive_orig=${rc.archivedOriginalTokens}`,
+          `archive_seq=${rc.archivedSeq}`,
+        ].join(';');
+      }
       engine.recordEvent(sessionId, {
         kind: 'tool_ctx_restore',
         itemsAffected: out.isError ? 0 : 1,
-        detail: id,
+        detail: restoreDetail,
       });
       return out;
     }

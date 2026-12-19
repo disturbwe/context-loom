@@ -9,7 +9,10 @@ import {
   executeLoomTool,
   type CanonicalMessage,
   type LoomStore,
+  type MetricsGroupBy,
+  type MetricsWindowKey,
 } from '@context-loom/core';
+import { renderDashboardHtml } from './dashboard.js';
 import {
   decodeAnthropicMessages,
   decodeGeminiContents,
@@ -628,6 +631,56 @@ export async function startLoomProxy(
       return;
     }
 
+    // 2b. Quantified metrics report API
+    if (method === 'GET' && (reqUrl === '/__loom/report' || reqUrl.startsWith('/__loom/report?'))) {
+      const parsedUrl = new URL(reqUrl, 'http://localhost');
+      const rawSince = (parsedUrl.searchParams.get('since') || '7d').toLowerCase();
+      const validSince: MetricsWindowKey[] = ['24h', '7d', '30d', 'all'];
+      const since = validSince.includes(rawSince as MetricsWindowKey)
+        ? (rawSince as MetricsWindowKey)
+        : '7d';
+      const rawBy = (parsedUrl.searchParams.get('by') || 'session').toLowerCase();
+      const validBy: MetricsGroupBy[] = ['session', 'model', 'agent'];
+      const by = validBy.includes(rawBy as MetricsGroupBy) ? (rawBy as MetricsGroupBy) : 'session';
+      const sessionParam = parsedUrl.searchParams.get('session') || undefined;
+      const rawWeight = parsedUrl.searchParams.get('cachedWeight');
+      const cachedInputWeight =
+        rawWeight !== null && rawWeight !== '' && Number.isFinite(Number(rawWeight))
+          ? Math.max(0, Math.min(1, Number(rawWeight)))
+          : undefined;
+      const rawNativeRatio = parsedUrl.searchParams.get('nativeCompactionRatio');
+      const nativeCompactionRatio =
+        rawNativeRatio !== null && rawNativeRatio !== '' && Number.isFinite(Number(rawNativeRatio))
+          ? Math.max(0.05, Math.min(1, Number(rawNativeRatio)))
+          : undefined;
+      const rawCurrency = (parsedUrl.searchParams.get('currency') || 'both').toLowerCase();
+      const currency = rawCurrency === 'usd' || rawCurrency === 'cny' ? rawCurrency : 'both';
+      const rawFxRate = parsedUrl.searchParams.get('fxRate');
+      const fxRate =
+        rawFxRate !== null && rawFxRate !== '' && Number.isFinite(Number(rawFxRate)) && Number(rawFxRate) > 0
+          ? Number(rawFxRate)
+          : undefined;
+
+      const report = engine.getMetricsReport({
+        since,
+        sessionId: sessionParam,
+        cachedInputWeight,
+        nativeCompactionRatio,
+        currency,
+        fxRate,
+      });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, by, ...report }));
+      return;
+    }
+
+    // 2c. Lightweight self-contained metrics dashboard
+    if (method === 'GET' && (reqUrl === '/__loom/dashboard' || reqUrl.startsWith('/__loom/dashboard?'))) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(renderDashboardHtml());
+      return;
+    }
+
     // 3. Local tool execution endpoint (for MCP bridge or external callers)
     if (method === 'POST' && reqUrl === '/__loom/tool') {
       try {
@@ -712,6 +765,13 @@ export async function startLoomProxy(
           if (isRetryableStatus(candidate.statusCode ?? 200) && attempt < cfg.maxPreFirstByteRetries) {
             candidate.resume();
             stats.retriesPerformed++;
+            if (sessionId !== 'unknown') {
+              try {
+                engine.recordRetry(sessionId, 1);
+              } catch {
+                // ignore telemetry error
+              }
+            }
             await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
             continue;
           }
@@ -722,6 +782,13 @@ export async function startLoomProxy(
           }
           if (isRetryableError(err) && attempt < cfg.maxPreFirstByteRetries) {
             stats.retriesPerformed++;
+            if (sessionId !== 'unknown') {
+              try {
+                engine.recordRetry(sessionId, 1);
+              } catch {
+                // ignore telemetry error
+              }
+            }
             await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
             continue;
           }

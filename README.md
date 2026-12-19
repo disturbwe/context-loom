@@ -75,6 +75,29 @@ npm run cli -- replay ~/.pi/agent/sessions/<dir>/<session>.jsonl
 | `多文件代码解析会话`（4.5MB） | 536 | `525.0K → 224.7K` (**-57.2%**) | `64.65M → 36.72M` (**-43.2%**) | 10 次（95.2% 轮次前缀零改动） | **0** |
 | `超长多轮排障会话`（35.3MB，原代理报错 51 次） | 4,775 | `5.26M → 1.14M` (**-78.4%**) | `4,697.18M → 1,164.25M` (**-75.2%**) | 160 次（~90% 轮次前缀零改动） | **0** |
 
+## 内置效果量化与本地面板
+
+Context Loom 内置 4 维量化体系：**缓存感知净省钱账单**（扣除破缓存重算罚金）、**防失忆与原生大压缩捞回**（区分普通窗口内回溯与超越宿主原生压缩线 / 跨 `<CONTEXT_SUMMARY>` 捞回的上下文，并检测未 `ctx_restore` 的重复重读）、**模型主动性**（nudge 采纳率、延迟、`discard`/`extract` 分布、`ctx_status` 绕路比）和**稳定性开销**（`materialize` P50/P95、协议修复与上游重试）。
+
+```bash
+# 只读生成终端量化报表（默认 read-only 打开 SQLite，不会修改历史库）
+npm run cli -- report --since 7d --by session --currency both
+npm run cli -- report --since 30d --by model --currency usd --json
+npm run cli -- report --since all --pricing ./pricing.json --fx-rate 7.0 --native-compaction-ratio 0.80
+```
+
+模型真实定价与汇率来源（全程零外部网络依赖，按优先级覆盖）：
+1. 显式参数 `--pricing <file>` / 环境变量 `CONTEXT_LOOM_PRICING_FILE` / `<dataDir>/pricing.json`
+2. 只读探测本机 `models.dev` 风格缓存（如 `~/.cache/magpie/models.json`，优先 `google`/`openai`/`anthropic`/`deepseek`/`xai`/`alibaba` 官方单价）
+3. 内置离线官方基准表（USD / 1M tokens，含长上下文阶梯定价如 `>272K`）
+
+汇率（USD → CNY）：`--fx-rate` / `CONTEXT_LOOM_FX_RATE` → `~/.cache/magpie/fxrate.json` → 默认 `7.0`。
+
+网关启动后自动暴露：
+- `GET /__loom/report?since=24h|7d|30d|all&session=<id>&by=session|model|agent&currency=both|usd|cny&fxRate=7.0` — 完整 JSON 量化报表（含按模型金额明细与定价元数据）
+- `GET /__loom/dashboard` — 零外部依赖单页 HTML 看板（支持深浅主题与 USD/CNY 切换）
+- 现有 `GET /__loom/health` 与 `GET /__loom/stats` 保持完全向后兼容。
+
 ## 目录结构
 
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — 业界方案调研对比与六大机制设计
@@ -82,4 +105,4 @@ npm run cli -- replay ~/.pi/agent/sessions/<dir>/<session>.jsonl
 - [`packages/codecs`](./packages/codecs) — 5 套协议编解码（OpenAI Responses / OpenAI Chat / Anthropic / Gemini & CloudCode v1internal / Pi AgentMessage）
 - [`packages/pi-extension`](./packages/pi-extension) — Pi 1.10+ 原生进程内扩展
 - [`packages/proxy`](./packages/proxy) — 通用多协议本地 HTTP 网关
-- [`packages/cli`](./packages/cli) — `serve` / `doctor` / `env` / `install` / `replay` 命令行工具
+- [`packages/cli`](./packages/cli) — `serve` / `doctor` / `env` / `install` / `report` / `replay` 命令行工具

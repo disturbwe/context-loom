@@ -1033,5 +1033,7 @@ export function pruneObservations(
     }
   });
 
-  return { pruned, skipped, totalTokensSaved };
+  const discardCount = pruned.filter((p) => !p.note).length;
+  const extractCount = pruned.filter((p) => Boolean(p.note)).length;
+  return { pruned, skipped, totalTokensSaved, discardCount, extractCount };
 }

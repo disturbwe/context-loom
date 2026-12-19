@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   ArchivedObservation,
+  BlockMeta,
   CacheEvent,
   CacheSummary,
   FoldedBlock,
@@ -14,6 +15,8 @@ import type {
   LoomEventKind,
   LoomObservabilitySummary,
   SearchHit,
+  SessionRecord,
+  TurnMetric,
 } from './types.js';
 import { renderFoldedMessagesReadable } from './folder.js';
 
@@ -29,14 +32,16 @@ interface SqliteDatabase {
   close(): void;
 }
 
-let cachedNodeSqlite: { DatabaseSync: new (path: string) => SqliteDatabase } | null | undefined;
+type DatabaseSyncCtor = new (path: string, options?: { readOnly?: boolean }) => SqliteDatabase;
 
-async function loadNodeSqlite(): Promise<{ DatabaseSync: new (path: string) => SqliteDatabase } | null> {
+let cachedNodeSqlite: { DatabaseSync: DatabaseSyncCtor } | null | undefined;
+
+async function loadNodeSqlite(): Promise<{ DatabaseSync: DatabaseSyncCtor } | null> {
   if (cachedNodeSqlite !== undefined) return cachedNodeSqlite;
   try {
     // Dynamic specifier avoids static bundler issues while using Node 22.5+ built-in sqlite
     const modName = 'node:sqlite';
-    const mod = (await import(modName)) as { DatabaseSync?: new (path: string) => SqliteDatabase };
+    const mod = (await import(modName)) as { DatabaseSync?: DatabaseSyncCtor };
     cachedNodeSqlite = mod.DatabaseSync ? { DatabaseSync: mod.DatabaseSync } : null;
   } catch {
     cachedNodeSqlite = null;
@@ -76,8 +81,15 @@ export interface LoomStore {
   listLedger(sessionId: string, filter?: { status?: LedgerStatus; kind?: LedgerKind }): LedgerEntry[];
   recordCacheEvent(ev: CacheEvent): void;
   getCacheSummary(sessionId: string): CacheSummary;
+  listCacheEvents(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): CacheEvent[];
   recordLoomEvent(ev: LoomEvent): void;
+  listLoomEvents(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): LoomEvent[];
   getObservabilitySummary(options?: { sessionId?: string; sinceMs?: number }): LoomObservabilitySummary;
+  recordTurnMetric(metric: TurnMetric): void;
+  listTurnMetrics(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): TurnMetric[];
+  listSessions(): SessionRecord[];
+  listAllObservationMetas(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): ObservationMeta[];
+  listAllBlocksMeta(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): BlockMeta[];
   search(sessionId: string, query: string, limit?: number): SearchHit[];
   writeBlob(content: string | Buffer, ext: string): string;
   readBlob(blobPath: string): Buffer | undefined;
@@ -95,9 +107,26 @@ export async function createLoomStore(dataDir?: string): Promise<LoomStore> {
 
   const sqlite = await loadNodeSqlite();
   if (sqlite) {
-    return new SqliteLoomStore(dir, sqlite.DatabaseSync);
+    return new SqliteLoomStore(dir, sqlite.DatabaseSync, false);
   }
   return new MemoryLoomStore(dir);
+}
+
+/**
+ * Open an existing SQLite LoomStore in strict read-only mode (no mkdir, no WAL pragma, no schema migrations).
+ * Returns null if the database file does not exist or node:sqlite is unavailable.
+ */
+export async function openReadOnlyLoomStore(dataDir?: string): Promise<LoomStore | null> {
+  const dir = dataDir || resolveDefaultDataDir();
+  const dbPath = path.join(dir, 'loom.sqlite');
+  if (!fs.existsSync(dbPath)) {
+    return null;
+  }
+  const sqlite = await loadNodeSqlite();
+  if (!sqlite) {
+    return null;
+  }
+  return new SqliteLoomStore(dir, sqlite.DatabaseSync, true);
 }
 
 /**
@@ -116,12 +145,50 @@ class SqliteLoomStore implements LoomStore {
   private ftsAvailable = true;
   private txDepth = 0;
   private savepointSeq = 0;
+  private readonly readOnly: boolean;
+  private readonly existingTables = new Set<string>();
 
-  constructor(dataDir: string, DatabaseSyncCtor: new (p: string) => SqliteDatabase) {
+  constructor(dataDir: string, DatabaseSyncCtorImpl: DatabaseSyncCtor, readOnly = false) {
     this.dataDir = dataDir;
+    this.readOnly = readOnly;
     const dbPath = path.join(dataDir, 'loom.sqlite');
-    this.db = new DatabaseSyncCtor(dbPath);
-    this.initSchema();
+    this.db = readOnly
+      ? new DatabaseSyncCtorImpl(dbPath, { readOnly: true })
+      : new DatabaseSyncCtorImpl(dbPath);
+    if (readOnly) {
+      this.refreshExistingTables();
+      this.ftsAvailable = this.existingTables.has('archive_fts');
+    } else {
+      this.initSchema();
+      this.refreshExistingTables();
+    }
+  }
+
+  private refreshExistingTables(): void {
+    this.existingTables.clear();
+    try {
+      const rows = this.db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all();
+      for (const r of rows) {
+        if (r.name) this.existingTables.add(String(r.name));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private hasTable(name: string): boolean {
+    if (!this.readOnly) return true;
+    return this.existingTables.has(name);
+  }
+
+  private getTableColumns(name: string): Set<string> {
+    if (!this.hasTable(name)) return new Set();
+    try {
+      const cols = this.db.prepare(`PRAGMA table_info(${name})`).all();
+      return new Set(cols.map((c) => String(c.name)));
+    } catch {
+      return new Set();
+    }
   }
 
   private initSchema(): void {
@@ -212,7 +279,48 @@ class SqliteLoomStore implements LoomStore {
       );
       CREATE INDEX IF NOT EXISTS idx_loom_events_session ON loom_events(session_id, id);
       CREATE INDEX IF NOT EXISTS idx_loom_events_kind_time ON loom_events(kind, created_at);
+
+      CREATE TABLE IF NOT EXISTS turn_metrics (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        request_seq INTEGER NOT NULL,
+        agent TEXT,
+        model TEXT,
+        original_tokens INTEGER NOT NULL DEFAULT 0,
+        materialized_tokens INTEGER NOT NULL DEFAULT 0,
+        calibrated_tokens INTEGER NOT NULL DEFAULT 0,
+        saved_tokens INTEGER NOT NULL DEFAULT 0,
+        compressible_tokens INTEGER NOT NULL DEFAULT 0,
+        watermark_ratio REAL NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        prefix_hash TEXT NOT NULL,
+        prefix_mutated INTEGER NOT NULL DEFAULT 0,
+        mutation_reason TEXT,
+        repay_tokens INTEGER NOT NULL DEFAULT 0,
+        materialize_ms REAL NOT NULL DEFAULT 0,
+        synthesized_tool_results INTEGER NOT NULL DEFAULT 0,
+        dropped_orphan_tool_results INTEGER NOT NULL DEFAULT 0,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        host_summary_count INTEGER NOT NULL DEFAULT 0,
+        redundant_reread_count INTEGER NOT NULL DEFAULT 0,
+        context_window_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_turn_metrics_session ON turn_metrics(session_id, id);
+      CREATE INDEX IF NOT EXISTS idx_turn_metrics_time ON turn_metrics(created_at);
+      CREATE INDEX IF NOT EXISTS idx_turn_metrics_model ON turn_metrics(model, created_at);
     `);
+    try {
+      const tmCols = this.db.prepare(`PRAGMA table_info(turn_metrics)`).all();
+      const tmNames = new Set(tmCols.map((c) => String(c.name)));
+      if (!tmNames.has('context_window_tokens')) {
+        this.db.exec(`ALTER TABLE turn_metrics ADD COLUMN context_window_tokens INTEGER NOT NULL DEFAULT 0`);
+      }
+    } catch {
+      // ignore if table inspection unsupported
+    }
 
     // Idempotent migrations for existing databases created before `active` / `span_hash` columns existed
     const blockCols = this.db.prepare(`PRAGMA table_info(blocks)`).all();
@@ -517,10 +625,35 @@ class SqliteLoomStore implements LoomStore {
   }
 
   getCacheSummary(sessionId: string): CacheSummary {
+    if (!this.hasTable('cache_events')) {
+      return summarizeCacheRows([]);
+    }
     const rows = this.db
       .prepare(`SELECT * FROM cache_events WHERE session_id = ?`)
       .all(sessionId);
     return summarizeCacheRows(rows);
+  }
+
+  listCacheEvents(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): CacheEvent[] {
+    if (!this.hasTable('cache_events')) return [];
+    const { where, params } = buildFilterWhere(options);
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, request_seq, input_tokens, cached_tokens, output_tokens, prefix_hash, miss_reason, repay_tokens, created_at
+         FROM cache_events ${where} ORDER BY id ASC`,
+      )
+      .all(...params);
+    return rows.map((r) => ({
+      sessionId: String(r.session_id),
+      requestSeq: Number(r.request_seq ?? 0),
+      inputTokens: Number(r.input_tokens ?? 0),
+      cachedTokens: Number(r.cached_tokens ?? 0),
+      outputTokens: Number(r.output_tokens ?? 0),
+      prefixHash: String(r.prefix_hash ?? ''),
+      missReason: String(r.miss_reason ?? 'new_tail_only') as CacheEvent['missReason'],
+      repayTokens: Number(r.repay_tokens ?? 0),
+      createdAt: Number(r.created_at ?? 0),
+    }));
   }
 
   recordLoomEvent(ev: LoomEvent): void {
@@ -541,18 +674,32 @@ class SqliteLoomStore implements LoomStore {
       );
   }
 
+  listLoomEvents(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): LoomEvent[] {
+    if (!this.hasTable('loom_events')) return [];
+    const { where, params } = buildFilterWhere(options);
+    const rows = this.db
+      .prepare(
+        `SELECT id, session_id, kind, tokens_before, tokens_saved, items_affected, detail, created_at
+         FROM loom_events ${where} ORDER BY id ASC`,
+      )
+      .all(...params);
+    return rows.map((r) => ({
+      id: r.id !== undefined ? Number(r.id) : undefined,
+      sessionId: String(r.session_id),
+      kind: String(r.kind) as LoomEventKind,
+      tokensBefore: Number(r.tokens_before ?? 0),
+      tokensSaved: Number(r.tokens_saved ?? 0),
+      itemsAffected: Number(r.items_affected ?? 0),
+      detail: r.detail ? String(r.detail) : undefined,
+      createdAt: Number(r.created_at ?? 0),
+    }));
+  }
+
   getObservabilitySummary(options?: { sessionId?: string; sinceMs?: number }): LoomObservabilitySummary {
-    const clauses: string[] = [];
-    const params: unknown[] = [];
-    if (options?.sessionId) {
-      clauses.push('session_id = ?');
-      params.push(options.sessionId);
+    if (!this.hasTable('loom_events')) {
+      return summarizeLoomEventRows([], options?.sessionId);
     }
-    if (typeof options?.sinceMs === 'number' && Number.isFinite(options.sinceMs) && options.sinceMs > 0) {
-      clauses.push('created_at >= ?');
-      params.push(options.sinceMs);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildFilterWhere(options);
     const rows = this.db
       .prepare(
         `SELECT session_id, kind, tokens_before, tokens_saved, items_affected, created_at
@@ -560,6 +707,147 @@ class SqliteLoomStore implements LoomStore {
       )
       .all(...params);
     return summarizeLoomEventRows(rows, options?.sessionId);
+  }
+
+  recordTurnMetric(metric: TurnMetric): void {
+    this.ensureSession(metric.sessionId, { agent: metric.agent, model: metric.model });
+    this.db
+      .prepare(
+        `INSERT INTO turn_metrics (
+           session_id, request_seq, agent, model,
+           original_tokens, materialized_tokens, calibrated_tokens, saved_tokens, compressible_tokens, watermark_ratio,
+           input_tokens, cached_tokens, output_tokens,
+           prefix_hash, prefix_mutated, mutation_reason, repay_tokens,
+           materialize_ms, synthesized_tool_results, dropped_orphan_tool_results,
+           retry_count, host_summary_count, redundant_reread_count, context_window_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        metric.sessionId,
+        Math.max(1, Math.round(metric.requestSeq)),
+        metric.agent ?? null,
+        metric.model ?? null,
+        Math.max(0, Math.round(metric.originalTokens)),
+        Math.max(0, Math.round(metric.materializedTokens)),
+        Math.max(0, Math.round(metric.calibratedTokens)),
+        Math.max(0, Math.round(metric.savedTokens)),
+        Math.max(0, Math.round(metric.compressibleTokens)),
+        Number.isFinite(metric.watermarkRatio) ? metric.watermarkRatio : 0,
+        Math.max(0, Math.round(metric.inputTokens)),
+        Math.max(0, Math.round(metric.cachedTokens)),
+        Math.max(0, Math.round(metric.outputTokens)),
+        metric.prefixHash || 'init',
+        metric.prefixMutated ? 1 : 0,
+        metric.mutationReason ?? null,
+        Math.max(0, Math.round(metric.repayTokens)),
+        Number.isFinite(metric.materializeMs) ? Math.max(0, metric.materializeMs) : 0,
+        Math.max(0, Math.round(metric.synthesizedToolResults)),
+        Math.max(0, Math.round(metric.droppedOrphanToolResults)),
+        Math.max(0, Math.round(metric.retryCount)),
+        Math.max(0, Math.round(metric.hostSummaryCount)),
+        Math.max(0, Math.round(metric.redundantRereadCount)),
+        Math.max(0, Math.round(metric.contextWindowTokens ?? 0)),
+        metric.createdAt,
+      );
+  }
+
+  listTurnMetrics(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): TurnMetric[] {
+    if (!this.hasTable('turn_metrics')) return [];
+    const { where, params } = buildFilterWhere(options);
+    const rows = this.db
+      .prepare(`SELECT * FROM turn_metrics ${where} ORDER BY id ASC`)
+      .all(...params);
+    return rows.map((r) => ({
+      id: r.id !== undefined ? Number(r.id) : undefined,
+      sessionId: String(r.session_id),
+      requestSeq: Number(r.request_seq ?? 0),
+      agent: r.agent ? String(r.agent) : undefined,
+      model: r.model ? String(r.model) : undefined,
+      originalTokens: Number(r.original_tokens ?? 0),
+      materializedTokens: Number(r.materialized_tokens ?? 0),
+      calibratedTokens: Number(r.calibrated_tokens ?? 0),
+      savedTokens: Number(r.saved_tokens ?? 0),
+      compressibleTokens: Number(r.compressible_tokens ?? 0),
+      watermarkRatio: Number(r.watermark_ratio ?? 0),
+      inputTokens: Number(r.input_tokens ?? 0),
+      cachedTokens: Number(r.cached_tokens ?? 0),
+      outputTokens: Number(r.output_tokens ?? 0),
+      prefixHash: String(r.prefix_hash ?? ''),
+      prefixMutated: Number(r.prefix_mutated ?? 0) !== 0,
+      mutationReason: r.mutation_reason ? String(r.mutation_reason) : undefined,
+      repayTokens: Number(r.repay_tokens ?? 0),
+      materializeMs: Number(r.materialize_ms ?? 0),
+      synthesizedToolResults: Number(r.synthesized_tool_results ?? 0),
+      droppedOrphanToolResults: Number(r.dropped_orphan_tool_results ?? 0),
+      retryCount: Number(r.retry_count ?? 0),
+      hostSummaryCount: Number(r.host_summary_count ?? 0),
+      redundantRereadCount: Number(r.redundant_reread_count ?? 0),
+      contextWindowTokens: Number(r.context_window_tokens ?? 0),
+      createdAt: Number(r.created_at ?? 0),
+    }));
+  }
+
+  listSessions(): SessionRecord[] {
+    if (!this.hasTable('sessions')) return [];
+    const rows = this.db
+      .prepare(`SELECT session_id, agent, model, workspace, created_at, updated_at FROM sessions ORDER BY updated_at DESC`)
+      .all();
+    return rows.map((r) => ({
+      sessionId: String(r.session_id),
+      agent: r.agent ? String(r.agent) : undefined,
+      model: r.model ? String(r.model) : undefined,
+      workspace: r.workspace ? String(r.workspace) : undefined,
+      createdAt: Number(r.created_at ?? 0),
+      updatedAt: Number(r.updated_at ?? 0),
+    }));
+  }
+
+  listAllObservationMetas(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): ObservationMeta[] {
+    if (!this.hasTable('observations')) return [];
+    const { where, params } = buildFilterWhere(options);
+    const rows = this.db
+      .prepare(
+        `SELECT obs_id, session_id, msg_seq, tool_name, call_id, summary_line, original_tokens, stub_tokens, blob_path, created_at
+         FROM observations ${where} ORDER BY created_at ASC, msg_seq ASC`,
+      )
+      .all(...params);
+    return rows.map((r) => ({
+      obsId: String(r.obs_id),
+      sessionId: String(r.session_id),
+      msgSeq: Number(r.msg_seq),
+      toolName: String(r.tool_name),
+      callId: String(r.call_id),
+      summaryLine: String(r.summary_line),
+      originalTokens: Number(r.original_tokens),
+      stubTokens: Number(r.stub_tokens),
+      blobPath: r.blob_path ? String(r.blob_path) : undefined,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  listAllBlocksMeta(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): BlockMeta[] {
+    if (!this.hasTable('blocks')) return [];
+    const cols = this.getTableColumns('blocks');
+    const activeExpr = cols.has('active') ? 'active' : '1 AS active';
+    const { where, params } = buildFilterWhere(options);
+    const rows = this.db
+      .prepare(
+        `SELECT block_id, session_id, start_seq, end_seq, topic, original_tokens, summary_tokens, tier, created_at, ${activeExpr}
+         FROM blocks ${where} ORDER BY created_at ASC, start_seq ASC`,
+      )
+      .all(...params);
+    return rows.map((r) => ({
+      blockId: String(r.block_id),
+      sessionId: String(r.session_id),
+      startSeq: Number(r.start_seq),
+      endSeq: Number(r.end_seq),
+      topic: String(r.topic),
+      originalTokens: Number(r.original_tokens),
+      summaryTokens: Number(r.summary_tokens),
+      tier: Number(r.tier ?? 1),
+      createdAt: Number(r.created_at),
+      active: r.active === undefined || r.active === null ? true : Number(r.active) !== 0,
+    }));
   }
 
   search(sessionId: string, query: string, limit = 8): SearchHit[] {
@@ -664,12 +952,13 @@ class SqliteLoomStore implements LoomStore {
 class MemoryLoomStore implements LoomStore {
   readonly backend = 'memory' as const;
   readonly dataDir: string;
-  private sessions = new Map<string, number>();
+  private sessions = new Map<string, SessionRecord>();
   private observations = new Map<string, Map<string, ArchivedObservation>>();
   private blocks = new Map<string, Map<string, FoldedBlock>>();
   private ledger = new Map<string, Map<string, LedgerEntry>>();
   private cacheEvents = new Map<string, CacheEvent[]>();
   private loomEvents: LoomEvent[] = [];
+  private turnMetrics: TurnMetric[] = [];
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -679,16 +968,25 @@ class MemoryLoomStore implements LoomStore {
     return fn();
   }
 
-  ensureSession(sessionId: string): void {
-    this.sessions.set(sessionId, Date.now());
+  ensureSession(sessionId: string, meta?: { agent?: string; model?: string; workspace?: string }): void {
+    const now = Date.now();
+    const prev = this.sessions.get(sessionId);
+    this.sessions.set(sessionId, {
+      sessionId,
+      agent: meta?.agent ?? prev?.agent,
+      model: meta?.model ?? prev?.model,
+      workspace: meta?.workspace ?? prev?.workspace,
+      createdAt: prev?.createdAt ?? now,
+      updatedAt: now,
+    });
   }
 
   getLatestSessionId(): string | undefined {
     let latestId: string | undefined;
     let latestTs = -1;
-    for (const [sid, ts] of this.sessions.entries()) {
-      if (ts >= latestTs) {
-        latestTs = ts;
+    for (const [sid, rec] of this.sessions.entries()) {
+      if (rec.updatedAt >= latestTs) {
+        latestTs = rec.updatedAt;
         latestId = sid;
       }
     }
@@ -790,9 +1088,27 @@ class MemoryLoomStore implements LoomStore {
     );
   }
 
+  listCacheEvents(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): CacheEvent[] {
+    const all: CacheEvent[] = [];
+    if (options?.sessionId) {
+      all.push(...(this.cacheEvents.get(options.sessionId) ?? []));
+    } else {
+      for (const arr of this.cacheEvents.values()) all.push(...arr);
+    }
+    return all
+      .filter((e) => matchesFilter(e.sessionId, e.createdAt, options))
+      .sort((a, b) => a.createdAt - b.createdAt || a.requestSeq - b.requestSeq);
+  }
+
   recordLoomEvent(ev: LoomEvent): void {
     this.ensureSession(ev.sessionId);
     this.loomEvents.push({ ...ev, id: this.loomEvents.length + 1 });
+  }
+
+  listLoomEvents(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): LoomEvent[] {
+    return this.loomEvents
+      .filter((e) => matchesFilter(e.sessionId, e.createdAt, options))
+      .sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
   }
 
   getObservabilitySummary(options?: { sessionId?: string; sinceMs?: number }): LoomObservabilitySummary {
@@ -812,6 +1128,65 @@ class MemoryLoomStore implements LoomStore {
       })),
       options?.sessionId,
     );
+  }
+
+  recordTurnMetric(metric: TurnMetric): void {
+    this.ensureSession(metric.sessionId, { agent: metric.agent, model: metric.model });
+    this.turnMetrics.push({ ...metric, id: this.turnMetrics.length + 1 });
+  }
+
+  listTurnMetrics(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): TurnMetric[] {
+    return this.turnMetrics
+      .filter((m) => matchesFilter(m.sessionId, m.createdAt, options))
+      .sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
+  }
+
+  listSessions(): SessionRecord[] {
+    return [...this.sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  listAllObservationMetas(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): ObservationMeta[] {
+    const all: ObservationMeta[] = [];
+    const maps = options?.sessionId
+      ? [this.observations.get(options.sessionId)].filter(Boolean)
+      : [...this.observations.values()];
+    for (const m of maps) {
+      if (!m) continue;
+      for (const obs of m.values()) {
+        if (matchesFilter(obs.sessionId, obs.createdAt, options)) {
+          const { contentText: _ignored, ...meta } = obs;
+          all.push(meta);
+        }
+      }
+    }
+    return all.sort((a, b) => a.createdAt - b.createdAt || a.msgSeq - b.msgSeq);
+  }
+
+  listAllBlocksMeta(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): BlockMeta[] {
+    const all: BlockMeta[] = [];
+    const maps = options?.sessionId
+      ? [this.blocks.get(options.sessionId)].filter(Boolean)
+      : [...this.blocks.values()];
+    for (const m of maps) {
+      if (!m) continue;
+      for (const b of m.values()) {
+        if (matchesFilter(b.sessionId, b.createdAt, options)) {
+          all.push({
+            blockId: b.blockId,
+            sessionId: b.sessionId,
+            startSeq: b.startSeq,
+            endSeq: b.endSeq,
+            topic: b.topic,
+            originalTokens: b.originalTokens,
+            summaryTokens: b.summaryTokens,
+            tier: b.tier,
+            createdAt: b.createdAt,
+            active: b.active !== false,
+          });
+        }
+      }
+    }
+    return all.sort((a, b) => a.createdAt - b.createdAt || a.startSeq - b.startSeq);
   }
 
   search(sessionId: string, query: string, limit = 8): SearchHit[] {
@@ -1036,6 +1411,45 @@ function summarizeLoomEventRows(
     totalTokensSavedByFold,
     totalTokensSavedByEmergency,
   };
+}
+
+function buildFilterWhere(options?: { sessionId?: string; sinceMs?: number; untilMs?: number }): {
+  where: string;
+  params: unknown[];
+} {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (options?.sessionId) {
+    clauses.push('session_id = ?');
+    params.push(options.sessionId);
+  }
+  if (typeof options?.sinceMs === 'number' && Number.isFinite(options.sinceMs) && options.sinceMs > 0) {
+    clauses.push('created_at >= ?');
+    params.push(options.sinceMs);
+  }
+  if (typeof options?.untilMs === 'number' && Number.isFinite(options.untilMs) && options.untilMs > 0) {
+    clauses.push('created_at <= ?');
+    params.push(options.untilMs);
+  }
+  return {
+    where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+    params,
+  };
+}
+
+function matchesFilter(
+  sessionId: string,
+  createdAt: number,
+  options?: { sessionId?: string; sinceMs?: number; untilMs?: number },
+): boolean {
+  if (options?.sessionId && sessionId !== options.sessionId) return false;
+  if (typeof options?.sinceMs === 'number' && Number.isFinite(options.sinceMs) && options.sinceMs > 0) {
+    if (createdAt < options.sinceMs) return false;
+  }
+  if (typeof options?.untilMs === 'number' && Number.isFinite(options.untilMs) && options.untilMs > 0) {
+    if (createdAt > options.untilMs) return false;
+  }
+  return true;
 }
 
 function extractSnippet(text: string, query: string): string {

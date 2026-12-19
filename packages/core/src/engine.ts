@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { CacheTracker, computePrefixHash } from './cache_tracker.js';
 import { classifyMessage } from './classifier.js';
 import {
@@ -10,11 +12,23 @@ import {
 } from './folder.js';
 import { AnchoredLedger } from './ledger.js';
 import { applyEpochObservationMasking, listTopPrunableOutputs, pruneObservations } from './masker.js';
+import {
+  computeMetricsReport,
+  computeToolCallSignature,
+  extractMutatedFilePaths,
+  extractSignatureFilePath,
+  extractSignatureFromSummaryLine,
+} from './metrics.js';
 import { sanitizeProtocol, snapRangeToAtomicBounds } from './sanitizer.js';
 import type { LoomStore } from './store.js';
-import { estimateConversationTokens, estimateMessageTokens, formatTokenCount } from './tokens.js';
+import {
+  estimateConversationTokens,
+  estimateMessageTokens,
+  formatTokenCount,
+} from './tokens.js';
 import {
   DEFAULT_CONFIG,
+  type CacheEvent,
   type CanonicalMessage,
   type ContextLoomConfig,
   type FoldBatchResult,
@@ -24,9 +38,12 @@ import {
   type LoomObservabilitySummary,
   type MaterializeOptions,
   type MaterializeResult,
+  type MetricsReport,
+  type MetricsReportOptions,
   type PrunableOutputMeta,
   type PruneRequest,
   type PruneResult,
+  type RecallClassification,
   type SearchHit,
 } from './types.js';
 
@@ -34,6 +51,44 @@ interface SessionNudgeState {
   lastNudgeMsgCount: number;
   lastNudgeTokens: number;
   unansweredCount: number;
+}
+
+interface PendingTurnContext {
+  agent?: string;
+  model?: string;
+  originalTokens: number;
+  materializedTokens: number;
+  calibratedTokens: number;
+  savedTokens: number;
+  compressibleTokens: number;
+  watermarkRatio: number;
+  contextWindowTokens: number;
+  materializeMs: number;
+  synthesizedToolResults: number;
+  droppedOrphanToolResults: number;
+  hostSummaryCount: number;
+  redundantRereadCount: number;
+  retryCount: number;
+  prefixHash: string;
+}
+
+interface ArchivedSigEntry {
+  sig: string;
+  archivedSeq: number;
+  refId: string;
+  filePath?: string;
+}
+
+interface SessionMemoryTracker {
+  hydrated: boolean;
+  archivedCallIds: Set<string>;
+  archivedSignatures: Map<string, ArchivedSigEntry>;
+  archivedOriginalTokens: Map<string, number>;
+  restoredIds: Set<string>;
+  detectedRereadCallIds: Set<string>;
+  detectedHostSummaryKeys: Set<string>;
+  hostSummarySeqs: number[];
+  hostSummaryTimestamps: number[];
 }
 
 function summarizeSpanPreview(slice: readonly CanonicalMessage[]): string {
@@ -281,7 +336,10 @@ export class ContextLoomEngine {
   private readonly sessionContextWindow = new Map<string, number>();
   private readonly sessionNudgeState = new Map<string, SessionNudgeState>();
   private readonly lastMaterializedTokens = new Map<string, number>();
+  private readonly lastOriginalTokens = new Map<string, number>();
   private readonly sessionOverheadTokens = new Map<string, number>();
+  private readonly pendingTurnContext = new Map<string, PendingTurnContext>();
+  private readonly sessionMemoryTrackers = new Map<string, SessionMemoryTracker>();
 
   constructor(
     readonly store: LoomStore,
@@ -293,9 +351,414 @@ export class ContextLoomEngine {
       ...partialConfig,
     };
     this.ledger = new AnchoredLedger(store);
-    this.cache = new CacheTracker(store, (sid, totalPromptTokens) => {
-      this.recordObservedPromptTokens(sid, totalPromptTokens);
+    this.cache = new CacheTracker(
+      store,
+      (sid, totalPromptTokens) => {
+        this.recordObservedPromptTokens(sid, totalPromptTokens);
+      },
+      (event) => {
+        this.recordTurnMetricFromCacheEvent(event);
+      },
+    );
+  }
+
+  private getOrCreateMemoryTracker(sessionId: string): SessionMemoryTracker {
+    let tracker = this.sessionMemoryTrackers.get(sessionId);
+    if (!tracker) {
+      tracker = {
+        hydrated: false,
+        archivedCallIds: new Set(),
+        archivedSignatures: new Map(),
+        archivedOriginalTokens: new Map(),
+        restoredIds: new Set(),
+        detectedRereadCallIds: new Set(),
+        detectedHostSummaryKeys: new Set(),
+        hostSummarySeqs: [],
+        hostSummaryTimestamps: [],
+      };
+      this.sessionMemoryTrackers.set(sessionId, tracker);
+    }
+    if (!tracker.hydrated) {
+      tracker.hydrated = true;
+      try {
+        for (const obs of this.store.listObservationMetas(sessionId)) {
+          if (obs.callId) tracker.archivedCallIds.add(obs.callId);
+          const sig = extractSignatureFromSummaryLine(obs.toolName, obs.summaryLine);
+          if (sig) {
+            const prev = tracker.archivedSignatures.get(sig);
+            if (!prev || obs.msgSeq > prev.archivedSeq) {
+              tracker.archivedSignatures.set(sig, {
+                sig,
+                archivedSeq: obs.msgSeq,
+                refId: obs.obsId,
+                filePath: extractSignatureFilePath(sig),
+              });
+            }
+          }
+        }
+        for (const ev of this.store.listLoomEvents({ sessionId })) {
+          if (ev.kind === 'tool_ctx_restore' && ev.itemsAffected && ev.detail) {
+            const idMatch = /^((?:obs|blk)_[a-zA-Z0-9_-]+)/.exec(ev.detail) ?? /(?:^|;)id=((?:obs|blk)_[a-zA-Z0-9_-]+)/.exec(ev.detail);
+            if (idMatch?.[1]) tracker.restoredIds.add(idMatch[1]);
+          } else if (ev.kind === 'host_summary_detected') {
+            tracker.hostSummaryTimestamps.push(ev.createdAt);
+          }
+        }
+      } catch {
+        // Ignore hydration errors on older/readonly schemas
+      }
+    }
+    return tracker;
+  }
+
+  private recordTurnMetricFromCacheEvent(event: CacheEvent): void {
+    const pending = this.pendingTurnContext.get(event.sessionId);
+    // Only proactive Context Loom mutations count toward prefix-repay penalty.
+    // Upstream TTL expiry / server-side rewrites are tracked separately.
+    const prefixMutated =
+      event.missReason === 'epoch_mask_repay' ||
+      event.missReason === 'fold_repay';
+    const ctxWin =
+      pending?.contextWindowTokens ??
+      this.sessionContextWindow.get(event.sessionId) ??
+      this.config.contextWindowTokens;
+    this.store.recordTurnMetric({
+      sessionId: event.sessionId,
+      requestSeq: event.requestSeq,
+      agent: pending?.agent,
+      model: pending?.model,
+      originalTokens: pending?.originalTokens ?? 0,
+      materializedTokens: pending?.materializedTokens ?? 0,
+      calibratedTokens: pending?.calibratedTokens ?? 0,
+      savedTokens: pending?.savedTokens ?? 0,
+      compressibleTokens: pending?.compressibleTokens ?? 0,
+      watermarkRatio: pending?.watermarkRatio ?? 0,
+      inputTokens: event.inputTokens,
+      cachedTokens: event.cachedTokens,
+      outputTokens: event.outputTokens,
+      prefixHash: event.prefixHash || pending?.prefixHash || 'init',
+      prefixMutated,
+      mutationReason: event.missReason,
+      repayTokens: event.repayTokens,
+      materializeMs: pending?.materializeMs ?? 0,
+      synthesizedToolResults: pending?.synthesizedToolResults ?? 0,
+      droppedOrphanToolResults: pending?.droppedOrphanToolResults ?? 0,
+      retryCount: pending?.retryCount ?? 0,
+      hostSummaryCount: pending?.hostSummaryCount ?? 0,
+      redundantRereadCount: pending?.redundantRereadCount ?? 0,
+      contextWindowTokens: ctxWin,
+      createdAt: event.createdAt,
     });
+    if (pending) {
+      pending.retryCount = 0;
+      pending.hostSummaryCount = 0;
+      pending.redundantRereadCount = 0;
+    }
+  }
+
+  recordRetry(sessionId: string, count = 1): void {
+    if (!sessionId || count <= 0) return;
+    const pending = this.pendingTurnContext.get(sessionId);
+    if (pending) {
+      pending.retryCount += count;
+    } else {
+      this.pendingTurnContext.set(sessionId, {
+        originalTokens: 0,
+        materializedTokens: 0,
+        calibratedTokens: 0,
+        savedTokens: 0,
+        compressibleTokens: 0,
+        watermarkRatio: 0,
+        contextWindowTokens: this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens,
+        materializeMs: 0,
+        synthesizedToolResults: 0,
+        droppedOrphanToolResults: 0,
+        hostSummaryCount: 0,
+        redundantRereadCount: 0,
+        retryCount: count,
+        prefixHash: 'init',
+      });
+    }
+  }
+
+  getMetricsReport(options?: MetricsReportOptions): MetricsReport {
+    return computeMetricsReport(this.store, {
+      cachedInputWeight: this.config.cachedInputWeight,
+      nativeCompactionRatio: this.config.nativeCompactionRatio,
+      nativeCompactionTailRatio: this.config.nativeCompactionTailRatio,
+      ...options,
+    });
+  }
+
+  /**
+   * Register tool calls belonging to archived messages so subsequent un-restored identical
+   * calls can be detected as suspected amnesia (`redundant_reread`).
+   */
+  private registerArchivedCalls(
+    sessionId: string,
+    messages: readonly CanonicalMessage[],
+    archivedBySeq: ReadonlyMap<number, string>,
+    archivedOriginalTokensAtCall?: number,
+  ): void {
+    const tracker = this.getOrCreateMemoryTracker(sessionId);
+    const callLookup = new Map<string, { name: string; argsJson: string; seq: number }>();
+    for (const msg of messages) {
+      for (const p of msg.parts) {
+        if (p.type === 'tool_call' && p.callId) {
+          callLookup.set(p.callId, { name: p.name, argsJson: p.argsJson, seq: msg.seq });
+        }
+      }
+    }
+    for (const msg of messages) {
+      const refId = archivedBySeq.get(msg.seq);
+      if (!refId) continue;
+      if (archivedOriginalTokensAtCall !== undefined) {
+        tracker.archivedOriginalTokens.set(refId, archivedOriginalTokensAtCall);
+      }
+      for (const p of msg.parts) {
+        if (p.type === 'tool_call' && p.callId) {
+          tracker.archivedCallIds.add(p.callId);
+          const sig = computeToolCallSignature(p.name, p.argsJson);
+          if (sig) {
+            const prev = tracker.archivedSignatures.get(sig);
+            if (!prev || msg.seq > prev.archivedSeq) {
+              tracker.archivedSignatures.set(sig, {
+                sig,
+                archivedSeq: msg.seq,
+                refId,
+                filePath: extractSignatureFilePath(sig),
+              });
+            }
+          }
+        } else if (p.type === 'tool_result' && p.callId) {
+          tracker.archivedCallIds.add(p.callId);
+          const call = callLookup.get(p.callId);
+          if (call) {
+            const sig = computeToolCallSignature(call.name, call.argsJson);
+            if (sig) {
+              const prev = tracker.archivedSignatures.get(sig);
+              if (!prev || msg.seq > prev.archivedSeq) {
+                tracker.archivedSignatures.set(sig, {
+                  sig,
+                  archivedSeq: msg.seq,
+                  refId,
+                  filePath: extractSignatureFilePath(sig),
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Classify a recall (`ctx_restore` or hitting `ctx_search` reference) as either:
+   * - `in_window`: host native window likely still held the original verbatim
+   * - `rescued`: recovered past the host native compaction line or after a host_summary compaction
+   */
+  classifyRecall(
+    sessionId: string,
+    refId: string,
+    messages: readonly CanonicalMessage[],
+    recalledChars: number,
+    recalledTokens: number,
+    options?: { markRestored?: boolean },
+  ): RecallClassification {
+    const markRestored = options?.markRestored !== false;
+    const tracker = this.getOrCreateMemoryTracker(sessionId);
+    const contextWindowTokens = this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
+    const nativeRatio = this.config.nativeCompactionRatio ?? 0.80;
+    const tailRatio = this.config.nativeCompactionTailRatio ?? 0.25;
+
+    let archivedSeq = 0;
+    let archivedCallId: string | undefined;
+    let archivedCreatedAt = 0;
+    let archivedOrigTok = tracker.archivedOriginalTokens.get(refId) ?? 0;
+
+    if (refId.startsWith('obs_')) {
+      const obs = this.store.getObservation(sessionId, refId);
+      if (obs) {
+        archivedSeq = obs.msgSeq;
+        archivedCallId = obs.callId;
+        archivedCreatedAt = obs.createdAt;
+      }
+    } else if (refId.startsWith('blk_')) {
+      const blk = this.store.getBlock(sessionId, refId);
+      if (blk) {
+        archivedSeq = blk.endSeq;
+        archivedCreatedAt = blk.createdAt;
+      }
+    }
+
+    // Calculate cumulative original tokens from the live message list (plus any archived obs/block deltas)
+    const classified = messages.length > 0 ? this.classifyAndProtectMessages(messages) : [];
+    let currentOriginalTokens = Math.max(
+      this.lastOriginalTokens.get(sessionId) ?? 0,
+      estimateConversationTokens(classified),
+    );
+
+    if (classified.length > 0) {
+      let running = 0;
+      let prefixBeforeArchived = 0;
+      let sawHostSummaryAfter = false;
+      const truncatedReset = archivedSeq > 0 && classified.length < archivedSeq;
+      const archivedAnchorPresent =
+        archivedSeq > 0 &&
+        classified.some((m) => {
+          if (m.seq !== archivedSeq || m.kind === 'host_summary') return false;
+          if (archivedCallId) {
+            return m.parts.some((p) => p.type === 'tool_result' && p.callId === archivedCallId);
+          }
+          return true;
+        });
+
+      for (const m of classified) {
+        const tok = m.tokenEstimate ?? estimateMessageTokens(m);
+        running += tok;
+        if (archivedSeq > 0 && m.seq <= archivedSeq) {
+          prefixBeforeArchived = running;
+        }
+        if (
+          archivedSeq > 0 &&
+          m.kind === 'host_summary' &&
+          (m.seq > archivedSeq || truncatedReset || (m.seq < archivedSeq && !archivedAnchorPresent))
+        ) {
+          sawHostSummaryAfter = true;
+        }
+      }
+      if (running > currentOriginalTokens) currentOriginalTokens = running;
+      if (archivedOrigTok === 0 && prefixBeforeArchived > 0 && !truncatedReset && archivedAnchorPresent) {
+        archivedOrigTok = prefixBeforeArchived;
+      }
+      if (sawHostSummaryAfter) {
+        if (markRestored) tracker.restoredIds.add(refId);
+        return {
+          id: refId,
+          classification: 'rescued',
+          reason:
+            currentOriginalTokens >= contextWindowTokens * nativeRatio &&
+            Math.max(0, currentOriginalTokens - archivedOrigTok) >= contextWindowTokens * tailRatio
+              ? 'both'
+              : 'crossed_host_summary',
+          tokensBehindHead: Math.max(0, currentOriginalTokens - archivedOrigTok),
+          currentOriginalTokens,
+          archivedOriginalTokens: archivedOrigTok,
+          contextWindowTokens,
+          archivedSeq,
+          recalledChars,
+          recalledTokens,
+          crossedHostSummary: true,
+        };
+      }
+    }
+
+    const crossedHostSummary =
+      (archivedSeq > 0 && tracker.hostSummarySeqs.some((seq) => seq > archivedSeq)) ||
+      (archivedCreatedAt > 0 && tracker.hostSummaryTimestamps.some((ts) => ts >= archivedCreatedAt));
+
+    const tokensBehindHead = Math.max(0, currentOriginalTokens - archivedOrigTok);
+    const thresholdTokens = contextWindowTokens * nativeRatio;
+    const tailTokens = contextWindowTokens * tailRatio;
+    const beyondThreshold =
+      currentOriginalTokens >= thresholdTokens && tokensBehindHead >= tailTokens;
+
+    let classification: 'rescued' | 'in_window' = 'in_window';
+    let reason: RecallClassification['reason'] = 'in_window';
+    if (beyondThreshold && crossedHostSummary) {
+      classification = 'rescued';
+      reason = 'both';
+    } else if (beyondThreshold) {
+      classification = 'rescued';
+      reason = 'beyond_threshold';
+    } else if (crossedHostSummary) {
+      classification = 'rescued';
+      reason = 'crossed_host_summary';
+    }
+
+    if (markRestored) tracker.restoredIds.add(refId);
+    return {
+      id: refId,
+      classification,
+      reason,
+      tokensBehindHead,
+      currentOriginalTokens,
+      archivedOriginalTokens: archivedOrigTok,
+      contextWindowTokens,
+      archivedSeq,
+      recalledChars,
+      recalledTokens,
+      crossedHostSummary,
+    };
+  }
+
+  private detectMemorySignals(
+    sessionId: string,
+    classified: readonly CanonicalMessage[],
+  ): { hostSummaryDelta: number; redundantRereadDelta: number } {
+    const tracker = this.getOrCreateMemoryTracker(sessionId);
+    let hostSummaryDelta = 0;
+    let redundantRereadDelta = 0;
+
+    for (const msg of classified) {
+      if (msg.kind === 'host_summary') {
+        const text = msg.parts
+          .filter((p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text')
+          .map((p) => p.text)
+          .join('\n')
+          .slice(0, 2000);
+        const key = createHash('sha256').update(`${msg.seq}:${text}`).digest('hex').slice(0, 16);
+        if (!tracker.detectedHostSummaryKeys.has(key)) {
+          tracker.detectedHostSummaryKeys.add(key);
+          tracker.hostSummarySeqs.push(msg.seq);
+          tracker.hostSummaryTimestamps.push(Date.now());
+          hostSummaryDelta++;
+          this.recordEvent(sessionId, {
+            kind: 'host_summary_detected',
+            itemsAffected: 1,
+            detail: `seq=${msg.seq}`,
+          });
+        }
+      }
+
+      if (tracker.archivedSignatures.size === 0) continue;
+
+      // First invalidate archived read entries for any file mutated in this message
+      // when the read was archived strictly before this edit message.
+      for (const p of msg.parts) {
+        if (p.type !== 'tool_call') continue;
+        const mutatedPaths = extractMutatedFilePaths(p.name, p.argsJson);
+        if (mutatedPaths.length === 0) continue;
+        const mutatedSet = new Set(mutatedPaths);
+        for (const [sig, entry] of tracker.archivedSignatures) {
+          if (entry.filePath && entry.archivedSeq < msg.seq && mutatedSet.has(entry.filePath)) {
+            tracker.archivedSignatures.delete(sig);
+          }
+        }
+      }
+
+      if (tracker.archivedSignatures.size === 0) continue;
+      for (const p of msg.parts) {
+        if (p.type !== 'tool_call') continue;
+        const callKey = p.callId || `seq:${msg.seq}:${p.name}:${p.argsJson.slice(0, 48)}`;
+        if (tracker.archivedCallIds.has(callKey) || tracker.detectedRereadCallIds.has(callKey)) continue;
+        const sig = computeToolCallSignature(p.name, p.argsJson);
+        if (!sig) continue;
+        const archived = tracker.archivedSignatures.get(sig);
+        if (!archived) continue;
+        if (msg.seq <= archived.archivedSeq) continue;
+        if (tracker.restoredIds.has(archived.refId)) continue;
+        tracker.detectedRereadCallIds.add(callKey);
+        redundantRereadDelta++;
+        this.recordEvent(sessionId, {
+          kind: 'redundant_reread',
+          itemsAffected: 1,
+          detail: `${sig}|archived=${archived.refId}`,
+        });
+      }
+    }
+
+    return { hostSummaryDelta, redundantRereadDelta };
   }
 
   /**
@@ -417,6 +880,7 @@ export class ContextLoomEngine {
     rawMessages: readonly CanonicalMessage[],
     options?: MaterializeOptions,
   ): MaterializeResult {
+    const startMs = performance.now();
     const dryRun = Boolean(options?.dryRun);
 
     if (!dryRun) {
@@ -458,6 +922,14 @@ export class ContextLoomEngine {
     // 1. Classify + compute token estimates + protect the latest human turn
     const classified = this.classifyAndProtectMessages(rawMessages);
     const originalTokens = estimateConversationTokens(classified);
+    if (!dryRun) {
+      this.lastOriginalTokens.set(sessionId, originalTokens);
+    }
+
+    // 1b. Track host compaction summaries & redundant rereads (amnesia signals)
+    const memorySignals = dryRun
+      ? { hostSummaryDelta: 0, redundantRereadDelta: 0 }
+      : this.detectMemorySignals(sessionId, classified);
 
     // 2. Track real human intents into the bounded Anchored Ledger (ignoring envelopes & host summaries)
     if (!dryRun && effectiveConfig.autoTrackObjectives) {
@@ -487,6 +959,16 @@ export class ContextLoomEngine {
     if (!dryRun && masking.triggered) {
       this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
       if (masking.maskedCount > 0) {
+        const tracker = this.getOrCreateMemoryTracker(sessionId);
+        const archivedBySeq = new Map<number, string>();
+        for (const obs of this.store.listObservationMetas(sessionId)) {
+          if (!tracker.archivedOriginalTokens.has(obs.obsId)) {
+            archivedBySeq.set(obs.msgSeq, obs.obsId);
+          }
+        }
+        if (archivedBySeq.size > 0) {
+          this.registerArchivedCalls(sessionId, sanitized, archivedBySeq, originalTokens);
+        }
         this.recordEvent(sessionId, {
           kind: 'emergency_mask',
           tokensBefore: currentBeforeMask + overheadTokens,
@@ -584,6 +1066,30 @@ export class ContextLoomEngine {
     }
 
     const prefixHash = computePrefixHash(masked);
+    const materializeMs = Number(Math.max(0, performance.now() - startMs).toFixed(2));
+    const tokensSaved = Math.max(0, originalTokens - materializedTokens);
+
+    if (!dryRun) {
+      const prevPending = this.pendingTurnContext.get(sessionId);
+      this.pendingTurnContext.set(sessionId, {
+        agent: options?.agent ?? prevPending?.agent,
+        model: options?.model ?? prevPending?.model,
+        originalTokens,
+        materializedTokens,
+        calibratedTokens,
+        savedTokens: tokensSaved,
+        compressibleTokens,
+        watermarkRatio,
+        contextWindowTokens: effectiveConfig.contextWindowTokens,
+        materializeMs,
+        synthesizedToolResults: sanitizer.synthesizedToolResults,
+        droppedOrphanToolResults: sanitizer.droppedOrphanToolResults,
+        hostSummaryCount: memorySignals.hostSummaryDelta,
+        redundantRereadCount: memorySignals.redundantRereadDelta,
+        retryCount: prevPending?.retryCount ?? 0,
+        prefixHash,
+      });
+    }
 
     return {
       messages: masked,
@@ -593,18 +1099,33 @@ export class ContextLoomEngine {
       materializedTokens,
       calibratedTokens,
       compressibleTokens,
-      tokensSaved: Math.max(0, originalTokens - materializedTokens),
+      tokensSaved,
       watermarkRatio,
       advisory,
       advisoryTier,
       prefixHash,
+      materializeMs,
     };
   }
 
   fold(sessionId: string, messages: readonly CanonicalMessage[], ranges: readonly FoldRangeInput[]): FoldBatchResult {
     const classified = this.classifyAndProtectMessages(messages);
+    const origAtArchive = Math.max(
+      this.lastOriginalTokens.get(sessionId) ?? 0,
+      estimateConversationTokens(classified),
+    );
     const res = commitFoldBatch(sessionId, classified, ranges, this.store, this.ledger, this.config);
     if (res.committed.length > 0) {
+      const archivedBySeq = new Map<number, string>();
+      for (const c of res.committed) {
+        if (!c.blockId) continue;
+        for (const m of classified) {
+          if (m.seq >= c.startSeq && m.seq <= c.endSeq) {
+            archivedBySeq.set(m.seq, c.blockId);
+          }
+        }
+      }
+      this.registerArchivedCalls(sessionId, classified, archivedBySeq, origAtArchive);
       this.cache.markPrefixMutated(sessionId, 'fold_repay');
       const postTokens =
         Math.max(0, (this.lastMaterializedTokens.get(sessionId) ?? estimateConversationTokens(classified)) - res.totalTokensSaved) +
@@ -621,8 +1142,17 @@ export class ContextLoomEngine {
   prune(sessionId: string, messages: readonly CanonicalMessage[], req: PruneRequest): PruneResult {
     this.store.ensureSession(sessionId);
     const classified = this.classifyAndProtectMessages(messages);
+    const origAtArchive = Math.max(
+      this.lastOriginalTokens.get(sessionId) ?? 0,
+      estimateConversationTokens(classified),
+    );
     const res = pruneObservations(sessionId, classified, req, this.store, this.config);
     if (res.pruned.length > 0) {
+      const archivedBySeq = new Map<number, string>();
+      for (const p of res.pruned) {
+        if (p.obsId) archivedBySeq.set(p.seq, p.obsId);
+      }
+      this.registerArchivedCalls(sessionId, classified, archivedBySeq, origAtArchive);
       this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
       const postTokens =
         Math.max(0, (this.lastMaterializedTokens.get(sessionId) ?? estimateConversationTokens(classified)) - res.totalTokensSaved) +

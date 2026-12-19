@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createLoomStore } from '@context-loom/core';
+import {
+  computeMetricsReport,
+  createLoomStore,
+  formatMetricsReport,
+  openReadOnlyLoomStore,
+  resolveDefaultDataDir,
+  type CurrencyDisplay,
+  type MetricsGroupBy,
+  type MetricsWindowKey,
+} from '@context-loom/core';
 import { loadProxyConfig, startLoomProxy, type ProxyGatewayConfig } from '@context-loom/proxy';
 import { runMcpStdioServer } from './mcp.js';
 import { formatReplayReport, replaySessionFile } from './replay.js';
@@ -18,6 +27,7 @@ Usage:
   context-loom env <pi|agy|claude|codex|opencode> [--port 18890]
   context-loom install pi [--apply]
   context-loom install claude [--apply] [--port 18890] [--upstream https://api.anthropic.com]
+  context-loom report [--since 24h|7d|30d|all] [--session <id>] [--by session|model|agent] [--currency both|usd|cny] [--pricing <file>] [--fx-rate <num>] [--cached-weight <0..1>] [--native-compaction-ratio <0..1>] [--json] [--data-dir <path>]
   context-loom replay <session.jsonl> [--window 272000]
 `);
 }
@@ -335,6 +345,89 @@ export async function runCli(args: string[]): Promise<void> {
     return;
   }
 
+  if (cmd === 'report') {
+    const dataDir = getArg(args, '--data-dir') || resolveDefaultDataDir();
+    const rawSince = (getArg(args, '--since') || '7d').toLowerCase();
+    const validSince: MetricsWindowKey[] = ['24h', '7d', '30d', 'all'];
+    if (!validSince.includes(rawSince as MetricsWindowKey)) {
+      console.error(`Invalid --since value "${rawSince}": expected one of ${validSince.join(', ')}.`);
+      process.exitCode = 1;
+      return;
+    }
+    const rawBy = (getArg(args, '--by') || 'session').toLowerCase();
+    const validBy: MetricsGroupBy[] = ['session', 'model', 'agent'];
+    if (!validBy.includes(rawBy as MetricsGroupBy)) {
+      console.error(`Invalid --by value "${rawBy}": expected one of ${validBy.join(', ')}.`);
+      process.exitCode = 1;
+      return;
+    }
+    const sessionId = getArg(args, '--session');
+    const rawWeight = getArg(args, '--cached-weight');
+    const cachedInputWeight = rawWeight !== undefined ? Number(rawWeight) : undefined;
+    if (cachedInputWeight !== undefined && (!Number.isFinite(cachedInputWeight) || cachedInputWeight < 0 || cachedInputWeight > 1)) {
+      console.error(`Invalid --cached-weight value "${rawWeight}": expected a number between 0 and 1.`);
+      process.exitCode = 1;
+      return;
+    }
+    const rawCurrency = (getArg(args, '--currency') || 'both').toLowerCase();
+    const validCurrency: CurrencyDisplay[] = ['both', 'usd', 'cny'];
+    if (!validCurrency.includes(rawCurrency as CurrencyDisplay)) {
+      console.error(`Invalid --currency value "${rawCurrency}": expected one of ${validCurrency.join(', ')}.`);
+      process.exitCode = 1;
+      return;
+    }
+    const pricingFile = getArg(args, '--pricing');
+    const rawFxRate = getArg(args, '--fx-rate');
+    const fxRate = rawFxRate !== undefined ? Number(rawFxRate) : undefined;
+    if (fxRate !== undefined && (!Number.isFinite(fxRate) || fxRate <= 0)) {
+      console.error(`Invalid --fx-rate value "${rawFxRate}": expected a positive number.`);
+      process.exitCode = 1;
+      return;
+    }
+    const rawNativeRatio = getArg(args, '--native-compaction-ratio');
+    const nativeCompactionRatio = rawNativeRatio !== undefined ? Number(rawNativeRatio) : undefined;
+    if (
+      nativeCompactionRatio !== undefined &&
+      (!Number.isFinite(nativeCompactionRatio) || nativeCompactionRatio <= 0 || nativeCompactionRatio > 1)
+    ) {
+      console.error(`Invalid --native-compaction-ratio value "${rawNativeRatio}": expected a number in (0, 1].`);
+      process.exitCode = 1;
+      return;
+    }
+    const asJson = args.includes('--json');
+
+    const store = await openReadOnlyLoomStore(dataDir);
+    if (!store) {
+      console.error(`No readable loom.sqlite found in ${dataDir} (read-only mode; requires Node 22.5+).`);
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      const report = computeMetricsReport(store, {
+        since: rawSince as MetricsWindowKey,
+        sessionId,
+        cachedInputWeight,
+        nativeCompactionRatio,
+        currency: rawCurrency as CurrencyDisplay,
+        pricingFile,
+        fxRate,
+      });
+      if (asJson) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(
+          formatMetricsReport(report, {
+            by: rawBy as MetricsGroupBy,
+            currency: rawCurrency as CurrencyDisplay,
+          }),
+        );
+      }
+    } finally {
+      store.close();
+    }
+    return;
+  }
+
   if (cmd === 'replay') {
     const target = args[1];
     if (!target) {
@@ -372,7 +465,9 @@ export async function runCli(args: string[]): Promise<void> {
 
     const handle = await startLoomProxy(overrides);
     console.log(`Context Loom gateway listening on ${handle.url} (store=${handle.engine.store.backend})`);
-    console.log(`Health: ${handle.url}/__loom/health | Stats: ${handle.url}/__loom/stats`);
+    console.log(
+      `Health: ${handle.url}/__loom/health | Stats: ${handle.url}/__loom/stats | Report: ${handle.url}/__loom/report | Dashboard: ${handle.url}/__loom/dashboard`,
+    );
     process.on('SIGINT', async () => {
       await handle.close();
       process.exit(0);

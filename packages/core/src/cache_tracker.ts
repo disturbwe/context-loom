@@ -32,6 +32,7 @@ export class CacheTracker {
   constructor(
     private readonly store: LoomStore,
     private readonly onUsageRecorded?: (sessionId: string, totalPromptTokens: number) => void,
+    private readonly onCacheEventRecorded?: (event: CacheEvent) => void,
   ) {}
 
   markPrefixMutated(sessionId: string, reason: 'epoch_mask_repay' | 'fold_repay'): void {
@@ -83,6 +84,13 @@ export class CacheTracker {
     const totalPromptTokens = usage.inputTokens + usage.cachedTokens;
     if (totalPromptTokens > 0 && this.onUsageRecorded) {
       this.onUsageRecorded(sessionId, totalPromptTokens);
+    }
+    if (this.onCacheEventRecorded) {
+      try {
+        this.onCacheEventRecorded(event);
+      } catch {
+        // Never fail usage tracking on metrics sink error
+      }
     }
     return event;
   }

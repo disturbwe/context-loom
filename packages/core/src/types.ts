@@ -202,6 +202,8 @@ export interface PruneResult {
   pruned: PruneEntryResult[];
   skipped: PruneEntryResult[];
   totalTokensSaved: number;
+  discardCount?: number;
+  extractCount?: number;
 }
 
 export interface PrunableOutputMeta {
@@ -309,6 +311,20 @@ export interface ContextLoomConfig {
    * (prevents nagging while context size is flat).
    */
   nudgeGrowthTokens?: number;
+  /**
+   * Relative billing weight of cached input tokens compared to uncached input tokens (default 0.1).
+   * Used by the cache-aware net economics calculator (gross savings vs prefix-repay penalty).
+   */
+  cachedInputWeight?: number;
+  /**
+   * Estimated host native compaction trigger ratio of the context window (default 0.80).
+   * Used to distinguish ordinary in-window recalls from recalls rescued beyond native compaction.
+   */
+  nativeCompactionRatio?: number;
+  /**
+   * Estimated fraction of context window retained in the recent hot tail after native compaction (default 0.25).
+   */
+  nativeCompactionTailRatio?: number;
 }
 
 export const DEFAULT_CONFIG: ContextLoomConfig = {
@@ -320,6 +336,9 @@ export const DEFAULT_CONFIG: ContextLoomConfig = {
   emergencyWatermarkRatio: 0.88,
   nudgeCompressibleTokens: 75_000,
   nudgeGrowthTokens: 40_000,
+  cachedInputWeight: 0.1,
+  nativeCompactionRatio: 0.80,
+  nativeCompactionTailRatio: 0.25,
   minMaskContextRatio: 0.35,
   minMaskContextTokens: 110_000,
   minToolsBetweenEpochs: 10,
@@ -393,6 +412,7 @@ export interface MaterializeResult {
   advisory?: string;
   advisoryTier?: 'mass' | 'soft' | 'hard';
   prefixHash: string;
+  materializeMs?: number;
 }
 
 export type LoomEventKind =
@@ -404,7 +424,422 @@ export type LoomEventKind =
   | 'tool_ctx_restore'
   | 'tool_ctx_ledger'
   | 'tool_ctx_cache'
-  | 'emergency_mask';
+  | 'emergency_mask'
+  | 'redundant_reread'
+  | 'host_summary_detected';
+
+export interface SessionRecord {
+  sessionId: string;
+  agent?: string;
+  model?: string;
+  workspace?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BlockMeta {
+  blockId: string;
+  sessionId: string;
+  startSeq: number;
+  endSeq: number;
+  topic: string;
+  originalTokens: number;
+  summaryTokens: number;
+  tier: number;
+  createdAt: number;
+  active: boolean;
+}
+
+export interface TurnMetric {
+  id?: number;
+  sessionId: string;
+  requestSeq: number;
+  agent?: string;
+  model?: string;
+  originalTokens: number;
+  materializedTokens: number;
+  calibratedTokens: number;
+  savedTokens: number;
+  compressibleTokens: number;
+  watermarkRatio: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  prefixHash: string;
+  prefixMutated: boolean;
+  mutationReason?: string;
+  repayTokens: number;
+  materializeMs: number;
+  synthesizedToolResults: number;
+  droppedOrphanToolResults: number;
+  retryCount: number;
+  hostSummaryCount: number;
+  redundantRereadCount: number;
+  contextWindowTokens?: number;
+  createdAt: number;
+}
+
+export type MetricsWindowKey = '24h' | '7d' | '30d' | 'all';
+export type MetricsGroupBy = 'session' | 'model' | 'agent';
+export type MetricsDataQuality = 'exact' | 'estimated_legacy' | 'mixed';
+export type SessionRoiStatus = 'profitable' | 'negative' | 'neutral' | 'inactive';
+
+export interface RecallClassification {
+  id: string;
+  classification: 'rescued' | 'in_window';
+  reason: 'beyond_threshold' | 'crossed_host_summary' | 'both' | 'in_window';
+  tokensBehindHead: number;
+  currentOriginalTokens: number;
+  archivedOriginalTokens: number;
+  contextWindowTokens: number;
+  archivedSeq: number;
+  recalledChars: number;
+  recalledTokens: number;
+  crossedHostSummary: boolean;
+}
+
+import type { CurrencyDisplay, FxRateInfo, ModelPricing } from './pricing.js';
+
+export interface MetricsReportOptions {
+  since?: MetricsWindowKey;
+  sinceMs?: number;
+  untilMs?: number;
+  sessionId?: string;
+  cachedInputWeight?: number;
+  nativeCompactionRatio?: number;
+  nativeCompactionTailRatio?: number;
+  currency?: CurrencyDisplay;
+  pricingFile?: string;
+  fxRate?: number;
+  localCatalogPath?: string | false;
+  localFxPath?: string | false;
+  nowMs?: number;
+}
+
+export interface MetricsCostSummary {
+  pricedSessions: number;
+  unpricedSessions: number;
+  actualInputUsd: number;
+  actualOutputUsd: number;
+  actualTotalUsd: number;
+  baselineInputUsd: number;
+  baselineTotalUsd: number;
+  grossSavedUsd: number;
+  tierAvoidanceUsd: number;
+  repayPenaltyUsd: number;
+  netSavedUsd: number;
+  netSavedCny: number;
+  actualTotalCny: number;
+  baselineTotalCny: number;
+  netSavingsRate: number;
+  netInputSavingsRate: number;
+}
+
+export interface MetricsPricingMeta {
+  currency: CurrencyDisplay;
+  fx: FxRateInfo;
+  customFile?: string;
+  localCatalogFile?: string;
+  builtinCount: number;
+  overrideCount: number;
+  localCatalogCount: number;
+  autoCacheWeightUsed: boolean;
+}
+
+export interface CacheHealthSummary {
+  /** Global weighted cache hit rate = cachedTokens / (inputTokens + cachedTokens). */
+  cacheHitRate: number;
+  /** Warm steady-state cache hit rate excluding cold starts (requestSeq === 1 / cold_start). */
+  warmCacheHitRate: number;
+  /** Fraction of warm requests that hit the prompt cache cleanly (hitRequestCount / warmRequestCount). */
+  cacheHitRequestRate: number;
+  warmRequestCount: number;
+  hitRequestCount: number;
+  coldStartCount: number;
+  coldStartTokens: number;
+  proactiveRepayCount: number;
+  proactiveRepayTokens: number;
+  upstreamMissCount: number;
+  upstreamRepayTokens: number;
+}
+
+export interface DailyMetricPoint {
+  /** Local calendar date (YYYY-MM-DD). */
+  date: string;
+  requests: number;
+  sessions: number;
+  inputTokens: number;
+  cachedTokens: number;
+  warmRequests: number;
+  hitRequests: number;
+  warmInputTokens: number;
+  warmCachedTokens: number;
+  cacheHitRate: number;
+  warmCacheHitRate: number;
+  cacheHitRequestRate: number;
+  actualTotalUsd: number;
+  netSavedUsd: number;
+  repayPenaltyUsd: number;
+  rescuedRecallCount: number;
+  redundantRereadCount: number;
+}
+
+export interface MetricsEconomicsSummary {
+  totalRequests: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalOutputTokens: number;
+  hitRate: number;
+  warmCacheHitRate: number;
+  cacheHitRequestRate: number;
+  warmRequestCount: number;
+  hitRequestCount: number;
+  warmInputTokens: number;
+  warmCachedTokens: number;
+  coldStartCount: number;
+  coldStartTokens: number;
+  proactiveRepayCount: number;
+  rawSavedTokens: number;
+  grossSavedEquivTokens: number;
+  epochMaskRepayTokens: number;
+  foldRepayTokens: number;
+  proactiveRepayTokens: number;
+  repayPenaltyEquivTokens: number;
+  netSavedEquivTokens: number;
+  actualEquivInputTokens: number;
+  baselineEquivInputTokens: number;
+  netSavingsRate: number;
+  upstreamMissCount: number;
+  upstreamRepayTokens: number;
+  profitableSessions: number;
+  negativeRoiSessions: number;
+  neutralSessions: number;
+  inactiveSessions: number;
+  profitableSessionRate: number;
+}
+
+export interface MetricsMemorySummary {
+  redundantRereadCount: number;
+  archivedObservationsCount: number;
+  archivedBlocksCount: number;
+  totalArchivedCount: number;
+  searchCalls: number;
+  searchHits: number;
+  searchHitRate: number;
+  restoreCalls: number;
+  restoreSuccessCalls: number;
+  restoreRate: number;
+  emergencyMaskCount: number;
+  hostSummaryCount: number;
+  avgPostMutationTurns: number;
+  mutationCountWithFollowup: number;
+  inWindowRecallCount: number;
+  rescuedRecallCount: number;
+  rescuedRecallChars: number;
+  rescuedRecallTokens: number;
+  maxRecallSpanTokens: number;
+  avgRecallSpanTokens: number;
+  estimatedNativeCompactionsAvoided: number;
+}
+
+export interface MetricsAgencySummary {
+  nudgesInjected: number;
+  harvestedNudges: number;
+  harvestRate: number;
+  avgHarvestLagTurns: number;
+  harvestLagSamples: number;
+  prune: {
+    calls: number;
+    tokensSaved: number;
+    discardCalls: number;
+    extractCalls: number;
+    mixedCalls: number;
+    unspecifiedCalls: number;
+    discardItems: number;
+    extractItems: number;
+  };
+  fold: {
+    calls: number;
+    tokensSaved: number;
+  };
+  emergencyMask: {
+    calls: number;
+    tokensSaved: number;
+  };
+  statusCalls: number;
+  statusDetourCount: number;
+  directCleanupCount: number;
+  directCleanupRate: number;
+}
+
+export interface MetricsReliabilitySummary {
+  materializeSamples: number;
+  materializeAvgMs: number;
+  materializeP50Ms: number;
+  materializeP95Ms: number;
+  synthesizedToolResults: number;
+  droppedOrphanToolResults: number;
+  retryCount: number;
+  watermarkSamples: number;
+  avgWatermarkRatio: number;
+  peakWatermarkRatio: number;
+}
+
+export interface MetricsGroupRow {
+  key: string;
+  sessionCount: number;
+  totalRequests: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  warmInputTokens: number;
+  warmCachedTokens: number;
+  hitRate: number;
+  warmCacheHitRate: number;
+  cacheHitRequestRate: number;
+  warmRequestCount: number;
+  hitRequestCount: number;
+  coldStartCount: number;
+  coldStartTokens: number;
+  proactiveRepayCount: number;
+  proactiveRepayTokens: number;
+  upstreamMissCount: number;
+  upstreamRepayTokens: number;
+  grossSavedEquivTokens: number;
+  repayPenaltyEquivTokens: number;
+  netSavedEquivTokens: number;
+  actualEquivInputTokens: number;
+  baselineEquivInputTokens: number;
+  netSavingsRate: number;
+  redundantRereadCount: number;
+  hostSummaryCount: number;
+  nudgesInjected: number;
+  harvestedNudges: number;
+  harvestRate: number;
+  peakWatermarkRatio: number;
+  avgWatermarkRatio: number;
+  profitableSessions: number;
+  negativeRoiSessions: number;
+  priced: boolean;
+  pricedSessions: number;
+  unpricedSessions: number;
+  normalizedModel?: string;
+  pricingSource?: ModelPricing['source'];
+  priceLabel?: string;
+  effectiveCacheReadWeight?: number;
+  actualInputUsd: number;
+  actualOutputUsd: number;
+  actualTotalUsd: number;
+  baselineInputUsd: number;
+  baselineTotalUsd: number;
+  grossSavedUsd: number;
+  tierAvoidanceUsd: number;
+  repayPenaltyUsd: number;
+  netSavedUsd: number;
+  netSavedCny: number;
+  actualTotalCny: number;
+  netCostSavingsRate: number;
+  netInputCostSavingsRate: number;
+}
+
+export interface MetricsSessionRow {
+  sessionId: string;
+  agent: string;
+  model: string;
+  updatedAt: number;
+  dataQuality: 'exact' | 'estimated_legacy';
+  totalRequests: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalOutputTokens: number;
+  warmInputTokens: number;
+  warmCachedTokens: number;
+  hitRate: number;
+  warmCacheHitRate: number;
+  recentWarmCacheHitRate: number;
+  cacheHitRequestRate: number;
+  warmRequestCount: number;
+  hitRequestCount: number;
+  coldStartCount: number;
+  coldStartTokens: number;
+  proactiveRepayCount: number;
+  proactiveRepayTokens: number;
+  upstreamRepayTokens: number;
+  grossSavedEquivTokens: number;
+  repayPenaltyEquivTokens: number;
+  netSavedEquivTokens: number;
+  actualEquivInputTokens: number;
+  baselineEquivInputTokens: number;
+  netSavingsRate: number;
+  roiStatus: SessionRoiStatus;
+  archivedCount: number;
+  restoreSuccessCalls: number;
+  inWindowRecallCount: number;
+  rescuedRecallCount: number;
+  rescuedRecallTokens: number;
+  maxRecallSpanTokens: number;
+  estimatedNativeCompactionsAvoided: number;
+  redundantRereadCount: number;
+  hostSummaryCount: number;
+  emergencyMaskCount: number;
+  nudgesInjected: number;
+  harvestedNudges: number;
+  harvestRate: number;
+  avgPostMutationTurns: number;
+  avgWatermarkRatio: number;
+  peakWatermarkRatio: number;
+  upstreamMissCount: number;
+  priced: boolean;
+  normalizedModel?: string;
+  pricingSource?: ModelPricing['source'];
+  priceLabel?: string;
+  effectiveCacheReadWeight: number;
+  actualInputUsd: number;
+  actualOutputUsd: number;
+  actualTotalUsd: number;
+  baselineInputUsd: number;
+  baselineTotalUsd: number;
+  grossSavedUsd: number;
+  tierAvoidanceUsd: number;
+  repayPenaltyUsd: number;
+  netSavedUsd: number;
+  netSavedCny: number;
+  actualTotalCny: number;
+  netCostSavingsRate: number;
+}
+
+export interface MetricsReport {
+  generatedAt: number;
+  window: {
+    since: MetricsWindowKey;
+    sinceMs?: number;
+    untilMs: number;
+    sessionId?: string;
+  };
+  config: {
+    cachedInputWeight: number;
+    nativeCompactionRatio: number;
+    nativeCompactionTailRatio: number;
+  };
+  pricing: MetricsPricingMeta;
+  cost: MetricsCostSummary;
+  dataQuality: MetricsDataQuality;
+  notes: string[];
+  sessionCount: number;
+  economics: MetricsEconomicsSummary;
+  cacheHealth: CacheHealthSummary;
+  dailyTrend: DailyMetricPoint[];
+  memory: MetricsMemorySummary;
+  agency: MetricsAgencySummary;
+  reliability: MetricsReliabilitySummary;
+  byModel: MetricsGroupRow[];
+  byAgent: MetricsGroupRow[];
+  bySession: MetricsSessionRow[];
+  highlights: {
+    negativeRoiSessions: MetricsSessionRow[];
+    amnesiaSessions: MetricsSessionRow[];
+    topSavingSessions: MetricsSessionRow[];
+  };
+}
 
 export interface LoomEvent {
   id?: number;

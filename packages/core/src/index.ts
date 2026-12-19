@@ -7,5 +7,7 @@ export * from './ledger.js';
 export * from './masker.js';
 export * from './folder.js';
 export * from './cache_tracker.js';
+export * from './pricing.js';
+export * from './metrics.js';
 export * from './tools.js';
 export * from './engine.js';
