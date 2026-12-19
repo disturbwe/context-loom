@@ -27,7 +27,12 @@ import {
   extractUsageOpenAIResponses,
   unwrapGeminiBody,
 } from '@context-loom/codecs';
-import { buildMaskActivityEvent, emitLoomActivity, type ActivityChannel } from './activity.js';
+import {
+  buildFirstTimeOffloadActivityEvent,
+  buildMaskActivityEvent,
+  emitLoomActivity,
+  type ActivityChannel,
+} from './activity.js';
 import { handleAnthropicWithToolLoop, type AnthropicLoopParams } from './anthropic_sse_loop.js';
 import {
   loadProxyConfig,
@@ -919,6 +924,13 @@ export async function startLoomProxy(
           stats.totalTokensSaved += mat.tokensSaved;
           stats.sanitizerRepairs +=
             mat.sanitizer.synthesizedToolResults + mat.sanitizer.droppedOrphanToolResults;
+          const ftoEv = buildFirstTimeOffloadActivityEvent(
+            mat.firstTimeOffloadCount,
+            mat.firstTimeOffloadTokensSaved,
+          );
+          if (ftoEv) {
+            emitLoomActivity(target.activityChannel, ftoEv);
+          }
           const maskEv = buildMaskActivityEvent(mat.masking);
           if (maskEv) {
             emitLoomActivity(target.activityChannel, maskEv);

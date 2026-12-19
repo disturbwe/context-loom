@@ -15,6 +15,7 @@ import {
   type AnthropicPayload,
 } from '@context-loom/codecs';
 import {
+  buildFirstTimeOffloadActivityEvent,
   buildMaskActivityEvent,
   buildToolActivityEvent,
   emitLoomActivity,
@@ -369,6 +370,13 @@ export async function handleAnthropicWithToolLoop(params: AnthropicLoopParams): 
       toolLoops: loop > 0 ? 1 : 0,
     });
     if (loop === 0) {
+      const ftoEv = buildFirstTimeOffloadActivityEvent(
+        mat.firstTimeOffloadCount,
+        mat.firstTimeOffloadTokensSaved,
+      );
+      if (ftoEv) {
+        emitLoomActivity(params.activityChannel, ftoEv);
+      }
       const maskEv = buildMaskActivityEvent(mat.masking);
       if (maskEv) {
         emitLoomActivity(params.activityChannel, maskEv);

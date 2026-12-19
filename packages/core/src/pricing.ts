@@ -198,6 +198,21 @@ export function normalizeModelId(rawModel?: string): string {
   return id.trim();
 }
 
+const PREFIX_SENSITIVE_MODEL_RE =
+  /^(?:gpt-6(?:\.[123])?-(?:astra|sol)|gpt-5\.4|gpt-5\.3-codex|o3|o4)(?:$|[-_])/;
+
+/**
+ * Identify OpenAI frontier reasoning models (e.g. gpt-6.3-astra, gpt-6.2-sol, gpt-5.4, o3/o4)
+ * that invalidate prompt cache prefixes AND discard subsequent reasoning items when earlier
+ * history is rewritten. These models should batch cleanup into large passes near the tier cliff
+ * and prefer first-time offload before outputs enter the prefix.
+ */
+export function isPrefixSensitiveReasoningModel(model?: string): boolean {
+  const norm = normalizeModelId(model);
+  if (!norm) return false;
+  return PREFIX_SENSITIVE_MODEL_RE.test(norm);
+}
+
 /**
  * Pick the effective price tier for a given prompt token count (inputTokens + cachedTokens).
  */

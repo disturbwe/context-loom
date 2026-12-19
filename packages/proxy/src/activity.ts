@@ -9,7 +9,16 @@ export interface ActivityChannel {
   hostSessionId?: string;
 }
 
-export type LoomActivityKind = 'mask' | 'prune' | 'fold' | 'restore' | 'search' | 'ledger' | 'status' | 'cache';
+export type LoomActivityKind =
+  | 'mask'
+  | 'first_time_offload'
+  | 'prune'
+  | 'fold'
+  | 'restore'
+  | 'search'
+  | 'ledger'
+  | 'status'
+  | 'cache';
 
 export interface LoomActivityEvent {
   kind: LoomActivityKind;
@@ -159,6 +168,22 @@ export function buildMaskActivityEvent(masking: MaskEpochResult): LoomActivityEv
     count: newCount,
     estimatedSaved: newSaved,
     detail: detailLines.join('\n'),
+  };
+}
+
+export function buildFirstTimeOffloadActivityEvent(
+  count: number,
+  tokensSaved: number,
+): LoomActivityEvent | null {
+  if (count <= 0 || tokensSaved <= 0) return null;
+  const summary = `首次直存 ${count} 条大日志 · 零破前缀 · 省 ${tokensSaved.toLocaleString('en-US')} tokens`;
+  return {
+    kind: 'first_time_offload',
+    failed: false,
+    count,
+    estimatedSaved: tokensSaved,
+    summary,
+    detail: summary,
   };
 }
 

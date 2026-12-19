@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   DEFAULT_CONFIG,
   getDefaultPricingCatalog,
+  isPrefixSensitiveReasoningModel,
   normalizeModelId,
   resolveDefaultDataDir,
   type ContextLoomConfig,
@@ -37,12 +38,12 @@ export interface ProxyGatewayConfig {
 }
 
 export const DEFAULT_MODEL_OVERRIDES: Record<string, ModelOverrideConfig> = {
-  // OpenAI (hold 272K tier-cliff line)
-  'gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
-  'codex/gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
-  'gpt-6.2-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
-  'gpt-6.2-sol': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
-  'gpt-5.4': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  // OpenAI frontier reasoning (keep prefix unchanged: hold until ~72% of 272K tier cliff, batch in large passes)
+  'gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.72, epochMinSavingsTokens: 45_000, nudgeCompressibleTokens: 115_000, nudgeGrowthTokens: 70_000 },
+  'codex/gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.72, epochMinSavingsTokens: 45_000, nudgeCompressibleTokens: 115_000, nudgeGrowthTokens: 70_000 },
+  'gpt-6.2-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.72, epochMinSavingsTokens: 45_000, nudgeCompressibleTokens: 115_000, nudgeGrowthTokens: 70_000 },
+  'gpt-6.2-sol': { contextWindowTokens: 272_000, softWatermarkRatio: 0.72, epochMinSavingsTokens: 45_000, nudgeCompressibleTokens: 115_000, nudgeGrowthTokens: 70_000 },
+  'gpt-5.4': { contextWindowTokens: 272_000, softWatermarkRatio: 0.72, epochMinSavingsTokens: 45_000, nudgeCompressibleTokens: 115_000, nudgeGrowthTokens: 70_000 },
 
   // Google Gemini (conservative 512K effective window & 100K nudge floor; keeps legacy suffix keys)
   'gemini-4-neon': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
@@ -233,23 +234,48 @@ export function resolveModelEngineConfig(
     const resolvedPrice = (catalog ?? getDefaultPricingCatalog()).resolve(model);
     if (resolvedPrice) {
       const firstTier = resolvedPrice.pricing.tiers?.[0];
+      const prefixSensitive = isPrefixSensitiveReasoningModel(model);
       if (firstTier && firstTier.minPromptTokens > 0) {
         const tierCap = Math.min(firstTier.minPromptTokens, 512_000);
-        applyFallbackOverride(merged, cfg.engine, {
-          contextWindowTokens: tierCap,
-          softWatermarkRatio: 0.62,
-          epochMinSavingsTokens: 30_000,
-          nudgeCompressibleTokens: tierCap >= 400_000 ? 100_000 : 60_000,
-          nudgeGrowthTokens: tierCap >= 400_000 ? 45_000 : 30_000,
-        });
+        applyFallbackOverride(
+          merged,
+          cfg.engine,
+          prefixSensitive
+            ? {
+                contextWindowTokens: tierCap,
+                softWatermarkRatio: 0.72,
+                epochMinSavingsTokens: 45_000,
+                nudgeCompressibleTokens: 115_000,
+                nudgeGrowthTokens: 70_000,
+              }
+            : {
+                contextWindowTokens: tierCap,
+                softWatermarkRatio: 0.62,
+                epochMinSavingsTokens: 30_000,
+                nudgeCompressibleTokens: tierCap >= 400_000 ? 100_000 : 60_000,
+                nudgeGrowthTokens: tierCap >= 400_000 ? 45_000 : 30_000,
+              },
+        );
       } else if ((resolvedPrice.contextWindowTokens ?? 0) >= 512_000) {
-        applyFallbackOverride(merged, cfg.engine, {
-          contextWindowTokens: 512_000,
-          softWatermarkRatio: 0.58,
-          epochMinSavingsTokens: 35_000,
-          nudgeCompressibleTokens: 100_000,
-          nudgeGrowthTokens: 45_000,
-        });
+        applyFallbackOverride(
+          merged,
+          cfg.engine,
+          prefixSensitive
+            ? {
+                contextWindowTokens: 512_000,
+                softWatermarkRatio: 0.72,
+                epochMinSavingsTokens: 45_000,
+                nudgeCompressibleTokens: 115_000,
+                nudgeGrowthTokens: 70_000,
+              }
+            : {
+                contextWindowTokens: 512_000,
+                softWatermarkRatio: 0.58,
+                epochMinSavingsTokens: 35_000,
+                nudgeCompressibleTokens: 100_000,
+                nudgeGrowthTokens: 45_000,
+              },
+        );
       }
     }
   }

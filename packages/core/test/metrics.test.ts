@@ -10,6 +10,7 @@ import {
   createLoomStore,
   executeLoomTool,
   formatMetricsReport,
+  isPrefixSensitiveReasoningModel,
   listTopPrunableOutputs,
   openReadOnlyLoomStore,
   pruneObservations,
@@ -1473,6 +1474,327 @@ describe('Metrics & Evaluation System', () => {
     ];
     const braked = engine.materialize('s-brake', grown);
     expect(braked.advisoryTier).toBeUndefined();
+    store.close();
+  });
+
+  it('applies large-batch prefix-sensitive strategy for GPT-6.3 Astra / Sol models', async () => {
+    expect(isPrefixSensitiveReasoningModel('codex/gpt-6.3-astra-high')).toBe(true);
+    expect(isPrefixSensitiveReasoningModel('openai/gpt-6.2-sol-fast')).toBe(true);
+    expect(isPrefixSensitiveReasoningModel('gpt-5.4')).toBe(true);
+    expect(isPrefixSensitiveReasoningModel('o3-mini')).toBe(true);
+    expect(isPrefixSensitiveReasoningModel('o4-mini')).toBe(true);
+    expect(isPrefixSensitiveReasoningModel('gemini-helium-high')).toBe(false);
+    expect(isPrefixSensitiveReasoningModel('claude-sonnet-4-6')).toBe(false);
+
+    const store = await createLoomStore(makeTempDir());
+    const engine = new ContextLoomEngine(store, {
+      contextWindowTokens: 272_000,
+    });
+
+    const chunk32k = 'row value alpha beta gamma delta\n'.repeat(3_500); // ~31K tok
+    const buildMsgs = (count: number): CanonicalMessage[] => {
+      const out: CanonicalMessage[] = [
+        { id: 'm1', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Audit' }] },
+      ];
+      let seq = 2;
+      for (let i = 0; i < count; i++) {
+        out.push({
+          id: `mc${i}`,
+          seq: seq++,
+          role: 'assistant',
+          kind: 'tool_call',
+          protected: false,
+          parts: [{ type: 'tool_call', callId: `c${i}`, name: 'read_file', argsJson: `{"Path":"/repo/f${i}.ts"}` }],
+        });
+        out.push({
+          id: `mt${i}`,
+          seq: seq++,
+          role: 'tool',
+          kind: 'tool_observation',
+          protected: false,
+          parts: [{ type: 'tool_result', callId: `c${i}`, name: 'read_file', content: chunk32k }],
+        });
+      }
+      out.push({ id: 'mend', seq, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Next' }] });
+      return out;
+    };
+
+    // ~62K compressible (old 60K threshold would nudge, new 115K threshold stays silent!)
+    const mid = engine.materialize('s-astra', buildMsgs(2), { model: 'codex/gpt-6.3-astra' });
+    expect(mid.advisoryTier).toBeUndefined();
+
+    // ~124K compressible (>115K threshold) triggers batch nudge with prefix-stability warning
+    const high = engine.materialize('s-astra', buildMsgs(4), { model: 'codex/gpt-6.3-astra' });
+    expect(high.advisoryTier).toBe('mass');
+    expect(high.advisory).toContain('drops cached prefixes and subsequent reasoning items');
+    expect(high.advisory).toContain('batch cleanup into one pass before the tier cliff');
+    store.close();
+  });
+
+  it('first-time offloads trailing huge command logs byte-stably while ignoring read_file and history', async () => {
+    const store = await createLoomStore(makeTempDir());
+    const engine = new ContextLoomEngine(store, {
+      contextWindowTokens: 272_000,
+    });
+
+    const makeLog = (prefix: string, lines: number) =>
+      Array.from({ length: lines }, (_, i) => `${prefix} line ${i + 1}: ok item`).join('\n');
+
+    const hugeCmdLog = makeLog('BUILD', 2_800); // ~20K+ tokens, short lines so full head 40 + tail 60 fit in 6K preview
+    const oldCmdLog = makeLog('OLDCMD', 2_800); // ~20K+ tokens in history
+    const hugeReadBody = makeLog('SOURCE', 2_800); // ~20K+ tokens read_file
+
+    // 1. Historical command output (idx < lastAssistantIdx) must NOT be rewritten
+    const withOldHistory: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Run old build' }] },
+      { id: 'a1', seq: 2, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c_old', name: 'run_command', argsJson: '{"CommandLine":"make old"}' }] },
+      { id: 't1', seq: 3, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c_old', name: 'run_command', content: oldCmdLog }] },
+      { id: 'a2', seq: 4, role: 'assistant', kind: 'assistant_text', protected: false, parts: [{ type: 'text', text: 'Old build analyzed.' }] },
+      { id: 'u2', seq: 5, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Read file' }] },
+      // Trailing huge read_file must NOT be first-time offloaded
+      { id: 'a3', seq: 6, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c_read', name: 'read_file', argsJson: '{"Path":"/repo/big.ts"}' }] },
+      { id: 't2', seq: 7, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c_read', name: 'read_file', content: hugeReadBody }] },
+    ];
+    const matHist = engine.materialize('s-fto', withOldHistory, { model: 'gpt-6.3-astra' });
+    expect(matHist.firstTimeOffloadCount).toBe(0);
+    const oldPart = matHist.messages.find((m) => m.seq === 3)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    const readPart = matHist.messages.find((m) => m.seq === 7)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(oldPart.content).toBe(oldCmdLog);
+    expect(readPart.content).toBe(hugeReadBody);
+
+    // 2. Trailing huge run_command IS first-time offloaded on Turn 1 with zero prefix mutation
+    const turn1Msgs: CanonicalMessage[] = [
+      ...withOldHistory,
+      { id: 'a4', seq: 8, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c_new', name: 'run_command', argsJson: '{"CommandLine":"npm run build"}' }] },
+      { id: 't3', seq: 9, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c_new', name: 'run_command', content: hugeCmdLog }] },
+    ];
+    const mat1 = engine.materialize('s-fto', turn1Msgs, { model: 'gpt-6.3-astra' });
+    expect(mat1.firstTimeOffloadCount).toBe(1);
+    expect(mat1.firstTimeOffloadTokensSaved).toBeGreaterThan(10_000);
+    const cacheSum = engine.cache.getSummary('s-fto');
+    expect(cacheSum.epochMaskRepayTokens).toBe(0);
+    expect(cacheSum.foldRepayTokens).toBe(0);
+    // Verify markPrefixMutated was never called: recording usage with the new prefixHash yields cold_start (repay 0)
+    const ev1 = engine.cache.recordUsage(
+      's-fto',
+      {
+        inputTokens: 4_000,
+        cachedTokens: 0,
+        outputTokens: 100,
+      },
+      mat1.prefixHash,
+    );
+    expect(ev1.missReason).toBe('cold_start');
+    expect(ev1.repayTokens).toBe(0);
+
+    const preview1Part = mat1.messages.find((m) => m.seq === 9)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(preview1Part.maskedObsId).toBeTruthy();
+    expect(preview1Part.content).toContain('BUILD line 1:');
+    expect(preview1Part.content).toContain('BUILD line 40:');
+    expect(preview1Part.content).toContain('BUILD line 2741:');
+    expect(preview1Part.content).toContain('BUILD line 2800:');
+    expect(preview1Part.content).toContain('omitted 2700 lines');
+    expect(preview1Part.content).toContain(`ctx_restore(id="${preview1Part.maskedObsId}"`);
+
+    // Full original text is 100% recoverable via ctx_restore (query or offset for large blobs)
+    const restoredMid = engine.restore('s-fto', preview1Part.maskedObsId!, { query: 'BUILD line 1400:' });
+    expect(restoredMid.text).toContain('BUILD line 1400:');
+    const restoredTail = engine.restore('s-fto', preview1Part.maskedObsId!, { query: 'BUILD line 2800:' });
+    expect(restoredTail.text).toContain('BUILD line 2800:');
+
+    // 3. Turn 2 and Turn 3 replay the EXACT byte-identical preview (even after moving into history!)
+    const turn2Msgs: CanonicalMessage[] = [
+      ...turn1Msgs,
+      { id: 'a5', seq: 10, role: 'assistant', kind: 'assistant_text', protected: false, parts: [{ type: 'text', text: 'Saw the build tail.' }] },
+      { id: 'u3', seq: 11, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Check tests' }] },
+    ];
+    const mat2 = engine.materialize('s-fto', turn2Msgs, { model: 'gpt-6.3-astra' });
+    expect(mat2.firstTimeOffloadCount).toBe(0);
+    const preview2Part = mat2.messages.find((m) => m.seq === 9)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(preview2Part.content).toBe(preview1Part.content);
+
+    const turn3Msgs: CanonicalMessage[] = [
+      ...turn2Msgs,
+      { id: 'a6', seq: 12, role: 'assistant', kind: 'assistant_text', protected: false, parts: [{ type: 'text', text: 'Done.' }] },
+      { id: 'u4', seq: 13, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Summary' }] },
+    ];
+    const mat3 = engine.materialize('s-fto', turn3Msgs, { model: 'gpt-6.3-astra' });
+    const preview3Part = mat3.messages.find((m) => m.seq === 9)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(preview3Part.content).toBe(preview1Part.content);
+
+    // Metrics count first_time_offload without inflating repayPenalty
+    const report = engine.getMetricsReport({ since: 'all' });
+    expect(report.agency.firstTimeOffloadCount).toBe(1);
+    expect(report.agency.firstTimeOffloadTokensSaved).toBe(mat1.firstTimeOffloadTokensSaved);
+    expect(report.economics.repayPenaltyEquivTokens).toBe(0);
+    store.close();
+  });
+
+  it('migrates legacy SQLite observations table lacking stub_text column idempotently', async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'loom.sqlite');
+    const sqliteMod = (await import('node:sqlite')) as { DatabaseSync: new (p: string) => any };
+    const rawDb = new sqliteMod.DatabaseSync(dbPath);
+    rawDb.exec(`
+      CREATE TABLE sessions (
+        session_id TEXT PRIMARY KEY,
+        agent TEXT,
+        model TEXT,
+        workspace TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE observations (
+        obs_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        msg_seq INTEGER NOT NULL,
+        tool_name TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        summary_line TEXT NOT NULL,
+        content_text TEXT NOT NULL,
+        original_tokens INTEGER NOT NULL,
+        stub_tokens INTEGER NOT NULL,
+        blob_path TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, obs_id)
+      );
+      INSERT INTO sessions VALUES ('legacy-s', 'codex', 'gpt-6.3-astra', '/repo', 1, 1);
+      INSERT INTO observations VALUES ('obs_legacy', 'legacy-s', 2, 'run_command', 'c0', 'legacy summary', 'legacy body', 5000, 80, NULL, 1);
+    `);
+    rawDb.close();
+
+    const store = await createLoomStore(dir);
+    const oldObs = store.getObservation('legacy-s', 'obs_legacy');
+    expect(oldObs?.contentText).toBe('legacy body');
+    expect(oldObs?.stubText).toBeUndefined();
+
+    store.saveObservation({
+      obsId: 'obs_new_fto',
+      sessionId: 'legacy-s',
+      msgSeq: 4,
+      toolName: 'run_command',
+      callId: 'c1',
+      summaryLine: 'new summary',
+      contentText: 'full output',
+      originalTokens: 20_000,
+      stubTokens: 600,
+      stubText: 'stable head+tail preview',
+      createdAt: 2,
+    });
+    const newObs = store.getObservation('legacy-s', 'obs_new_fto');
+    expect(newObs?.stubText).toBe('stable head+tail preview');
+    const metas = store.listObservationMetas('legacy-s');
+    expect(metas.find((m) => m.obsId === 'obs_legacy')?.stubText).toBeUndefined();
+    expect(metas.find((m) => m.obsId === 'obs_new_fto')?.stubText).toBe('stable head+tail preview');
+    store.close();
+  });
+
+  it('extracts buried middle error/failure anchor blocks with ±3 context and original line numbers', async () => {
+    const store = await createLoomStore(makeTempDir());
+    const engine = new ContextLoomEngine(store, { contextWindowTokens: 272_000 });
+
+    const lines: string[] = [];
+    for (let i = 1; i <= 3_000; i++) {
+      if (i <= 100) {
+        lines.push(`startup step ${i}: initializing worker ok`);
+      } else if (i === 1_198) {
+        lines.push('running suite packages/auth.test.ts');
+      } else if (i === 1_199) {
+        lines.push('  token refresh case');
+      } else if (i === 1_200) {
+        lines.push('FAIL packages/auth.test.ts');
+      } else if (i === 1_201) {
+        lines.push('AssertionError: Expected 200 Received 500');
+      } else if (i === 1_202) {
+        lines.push('  at verifyRefresh (packages/auth.test.ts:44:12)');
+      } else if (i > 2_900) {
+        lines.push(`summary tail ${i}: cleanup complete`);
+      } else {
+        lines.push(`worker tick ${i}: module check ok`);
+      }
+    }
+    const rawLog = lines.join('\n');
+
+    const turn1: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Run full test suite' }] },
+      { id: 'a1', seq: 2, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c_test', name: 'run_command', argsJson: '{"CommandLine":"npm test"}' }] },
+      { id: 't1', seq: 3, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c_test', name: 'run_command', content: rawLog }] },
+    ];
+
+    const mat1 = engine.materialize('s-mid-err', turn1, { model: 'gpt-6.3-astra' });
+    expect(mat1.firstTimeOffloadCount).toBe(1);
+    const p1 = mat1.messages.find((m) => m.seq === 3)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(p1.content).toContain('Middle Error/Failure Excerpts');
+    expect(p1.content).toContain('L1198: running suite packages/auth.test.ts');
+    expect(p1.content).toContain('L1200: FAIL packages/auth.test.ts');
+    expect(p1.content).toContain('L1201: AssertionError: Expected 200 Received 500');
+    expect(p1.content).toContain('L1202:   at verifyRefresh (packages/auth.test.ts:44:12)');
+    expect(p1.content).toContain('startup step 1:');
+    expect(p1.content).toContain('summary tail 3000:');
+
+    // Turn 2 historical replay is byte-identical with 0 repay penalty
+    const turn2: CanonicalMessage[] = [
+      ...turn1,
+      { id: 'a2', seq: 4, role: 'assistant', kind: 'assistant_text', protected: false, parts: [{ type: 'text', text: 'Found auth test failure.' }] },
+      { id: 'u2', seq: 5, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Fix it' }] },
+    ];
+    const mat2 = engine.materialize('s-mid-err', turn2, { model: 'gpt-6.3-astra' });
+    const p2 = mat2.messages.find((m) => m.seq === 3)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(p2.content).toBe(p1.content);
+    expect(engine.cache.getSummary('s-mid-err').epochMaskRepayTokens).toBe(0);
+
+    // Full raw log remains 100% recoverable via ctx_restore
+    const restored = engine.restore('s-mid-err', p1.maskedObsId!, { query: 'worker tick 2000:' });
+    expect(restored.text).toContain('worker tick 2000: module check ok');
+    store.close();
+  });
+
+  it('folds repeated spam lines and \\r progress bars while keeping uncollapsed raw output in SQLite', async () => {
+    const store = await createLoomStore(makeTempDir());
+    const engine = new ContextLoomEngine(store, { contextWindowTokens: 272_000 });
+
+    const lines: string[] = [
+      'starting asset upload',
+      'progress 10%\rprogress 45%\rprogress 100%',
+    ];
+    for (let i = 1; i <= 2_500; i++) {
+      lines.push(`[2026-12-19T23:20:${String(i % 60).padStart(2, '0')}Z] waiting for worker heartbeat ${Math.min(99, (i % 100))}%`);
+    }
+    lines.push('upload completed successfully');
+    const rawSpam = lines.join('\n');
+
+    const turn1: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Deploy assets' }] },
+      { id: 'a1', seq: 2, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c_spam', name: 'bash', argsJson: '{"command":"./upload.sh"}' }] },
+      { id: 't1', seq: 3, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c_spam', name: 'bash', content: rawSpam }] },
+    ];
+
+    const mat1 = engine.materialize('s-dedup', turn1, { model: 'gpt-6.3-astra' });
+    expect(mat1.firstTimeOffloadCount).toBe(1);
+    expect(mat1.firstTimeOffloadTokensSaved).toBeGreaterThan(10_000);
+    const p1 = mat1.messages.find((m) => m.seq === 3)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(p1.content).toContain('first-time deduped');
+    expect(p1.content).toContain('progress 100%');
+    expect(p1.content).not.toContain('progress 10%');
+    expect(p1.content).toContain('[×2500 repeats]');
+    expect(p1.content).toContain('upload completed successfully');
+
+    // Byte-identical across turns and 0 repay penalty
+    const turn2: CanonicalMessage[] = [
+      ...turn1,
+      { id: 'a2', seq: 4, role: 'assistant', kind: 'assistant_text', protected: false, parts: [{ type: 'text', text: 'Upload finished.' }] },
+      { id: 'u2', seq: 5, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Verify' }] },
+    ];
+    const mat2 = engine.materialize('s-dedup', turn2, { model: 'gpt-6.3-astra' });
+    const p2 = mat2.messages.find((m) => m.seq === 3)!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>;
+    expect(p2.content).toBe(p1.content);
+    expect(engine.cache.getSummary('s-dedup').epochMaskRepayTokens).toBe(0);
+
+    // Raw uncollapsed output is 100% preserved in SQLite/blob storage
+    const restoredCr = engine.restore('s-dedup', p1.maskedObsId!, { query: 'progress 10%' });
+    expect(restoredCr.text).toContain('progress 10%');
+    const restoredMid = engine.restore('s-dedup', p1.maskedObsId!, { query: 'heartbeat 50%' });
+    expect(restoredMid.text).toContain('heartbeat 50%');
     store.close();
   });
 });

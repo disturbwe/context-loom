@@ -3,7 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createPricingCatalog } from '@context-loom/core';
-import { DEFAULT_MODEL_OVERRIDES, resolveModelEngineConfig, startLoomProxy } from '../src/index.js';
+import {
+  buildFirstTimeOffloadActivityEvent,
+  DEFAULT_MODEL_OVERRIDES,
+  resolveModelEngineConfig,
+  startLoomProxy,
+} from '../src/index.js';
 
 const cleanup: Array<() => Promise<void> | void> = [];
 
@@ -164,7 +169,21 @@ describe('Proxy metrics endpoints', () => {
 
     const solFast = resolveModelEngineConfig(baseCfg, 'codex/gpt-6.2-sol-fast', undefined, catalog);
     expect(solFast.contextWindowTokens).toBe(272_000);
-    expect(solFast.nudgeCompressibleTokens).toBe(60_000);
+    expect(solFast.softWatermarkRatio).toBe(0.72);
+    expect(solFast.nudgeCompressibleTokens).toBe(115_000);
+    expect(solFast.nudgeGrowthTokens).toBe(70_000);
+
+    const astra = resolveModelEngineConfig(baseCfg, 'codex/gpt-6.3-astra', undefined, catalog);
+    expect(astra.contextWindowTokens).toBe(272_000);
+    expect(astra.softWatermarkRatio).toBe(0.72);
+    expect(astra.nudgeCompressibleTokens).toBe(115_000);
+    expect(astra.nudgeGrowthTokens).toBe(70_000);
+
+    const ftoEv = buildFirstTimeOffloadActivityEvent(1, 18_500);
+    expect(ftoEv?.kind).toBe('first_time_offload');
+    expect(ftoEv?.summary).toContain('首次直存 1 条大日志');
+    expect(ftoEv?.summary).toContain('零破前缀');
+    expect(ftoEv?.summary).toContain('18,500 tokens');
 
     // Unknown large-window model uses catalog fallback instead of dropping to 200K
     const future1m = resolveModelEngineConfig(baseCfg, 'acme/future-coder-1m', undefined, catalog);

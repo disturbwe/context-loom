@@ -13,6 +13,7 @@ import {
   injectToolsGemini,
 } from '@context-loom/codecs';
 import {
+  buildFirstTimeOffloadActivityEvent,
   buildMaskActivityEvent,
   buildToolActivityEvent,
   emitLoomActivity,
@@ -344,6 +345,13 @@ export async function handleGeminiWithToolLoop(ctx: GeminiLoopContext): Promise<
       toolLoops: loop > 0 ? 1 : 0,
     });
     if (loop === 0) {
+      const ftoEv = buildFirstTimeOffloadActivityEvent(
+        mat.firstTimeOffloadCount,
+        mat.firstTimeOffloadTokensSaved,
+      );
+      if (ftoEv) {
+        emitLoomActivity(ctx.activityChannel, ftoEv);
+      }
       const maskEv = buildMaskActivityEvent(mat.masking);
       if (maskEv) {
         emitLoomActivity(ctx.activityChannel, maskEv);

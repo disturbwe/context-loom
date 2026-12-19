@@ -90,6 +90,15 @@ export function formatLoomActivity(event) {
       orcaSummary = [n, savings].filter(Boolean).join(' · ');
       break;
     }
+    case 'first_time_offload': {
+      const n = count && count > 0 ? `首次直存 ${count} 条大日志` : '首次直存大日志';
+      const savedNum =
+        Number.isSafeInteger(event.estimatedSaved) && event.estimatedSaved > 0
+          ? `省 ${event.estimatedSaved.toLocaleString('en-US')} tokens`
+          : undefined;
+      orcaSummary = [n, '零破前缀', savedNum].filter(Boolean).join(' · ');
+      break;
+    }
     case 'prune': {
       const n = count && count > 0 ? `卸载 ${count} 条输出` : '卸载输出';
       const outcome = failed ? (count && count > 0 ? '部分成功' : '失败') : undefined;

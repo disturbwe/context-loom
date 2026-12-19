@@ -298,4 +298,46 @@ describe('Native Pi Extension (In-Process, Zero HTTP Proxy)', () => {
 
     engine.store.close();
   });
+
+  it('caps Pi contextWindow for codex/gpt-6.3-astra at its 272K pricing cliff unless explicitly overridden', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-pi-tier-cap-'));
+    tempDirs.push(dir);
+    const handlers = new Map<string, (ev: any, ctx: any) => any>();
+    const ext = createPiExtension({ dataDir: dir });
+    const { engine } = await ext({
+      on(event, fn) {
+        handlers.set(event, fn);
+      },
+      registerTool() {},
+      registerCommand() {},
+    });
+
+    const astraCtx = {
+      cwd: '/repo',
+      model: { id: 'codex/gpt-6.3-astra', provider: 'openai', contextWindow: 1_050_000 },
+      sessionManager: { getSessionId: () => 'pi_astra_cap' },
+    };
+
+    // ~65K compressible tokens must stay silent under large-batch strategy while window caps at 272K
+    const chunk = 'payload token data line\n'.repeat(3_500);
+    const out = handlers.get('context')!(
+      {
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Check logs' }], timestamp: 1 },
+          { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'read_file', arguments: { Path: '/repo/a.ts' } }], timestamp: 2 },
+          { role: 'toolResult', toolCallId: 'c1', toolName: 'read_file', content: [{ type: 'text', text: chunk }], timestamp: 3 },
+          { role: 'user', content: [{ type: 'text', text: 'Next' }], timestamp: 4 },
+        ],
+      },
+      astraCtx,
+    );
+    expect(out.messages.length).toBe(4);
+    const report = engine.getMetricsReport({ since: 'all' });
+    // Session recorded without error and no premature nudge injected
+    expect(report.agency.nudgesInjected).toBe(0);
+    // Verify effective window stored on engine via formatStatus
+    const status = engine.formatStatus('pi_astra_cap', []);
+    expect(status).toContain('/ 272.0K');
+    engine.store.close();
+  });
 });

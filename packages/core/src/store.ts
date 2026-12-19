@@ -59,6 +59,7 @@ export interface ObservationMeta {
   originalTokens: number;
   stubTokens: number;
   blobPath?: string;
+  stubText?: string;
   createdAt: number;
 }
 
@@ -217,6 +218,7 @@ class SqliteLoomStore implements LoomStore {
         original_tokens INTEGER NOT NULL,
         stub_tokens INTEGER NOT NULL,
         blob_path TEXT,
+        stub_text TEXT,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (session_id, obs_id)
       );
@@ -317,6 +319,17 @@ class SqliteLoomStore implements LoomStore {
       const tmNames = new Set(tmCols.map((c) => String(c.name)));
       if (!tmNames.has('context_window_tokens')) {
         this.db.exec(`ALTER TABLE turn_metrics ADD COLUMN context_window_tokens INTEGER NOT NULL DEFAULT 0`);
+      }
+    } catch {
+      // ignore if table inspection unsupported
+    }
+
+    // Idempotent migration for existing databases created before `stub_text` existed on `observations`
+    try {
+      const obsCols = this.db.prepare(`PRAGMA table_info(observations)`).all();
+      const obsColNames = new Set(obsCols.map((c) => String(c.name)));
+      if (!obsColNames.has('stub_text')) {
+        this.db.exec(`ALTER TABLE observations ADD COLUMN stub_text TEXT`);
       }
     } catch {
       // ignore if table inspection unsupported
@@ -431,8 +444,8 @@ class SqliteLoomStore implements LoomStore {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO observations
-         (obs_id, session_id, msg_seq, tool_name, call_id, summary_line, content_text, original_tokens, stub_tokens, blob_path, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (obs_id, session_id, msg_seq, tool_name, call_id, summary_line, content_text, original_tokens, stub_tokens, blob_path, stub_text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         obs.obsId,
@@ -445,6 +458,7 @@ class SqliteLoomStore implements LoomStore {
         obs.originalTokens,
         obs.stubTokens,
         obs.blobPath ?? null,
+        obs.stubText ?? null,
         obs.createdAt,
       );
     this.upsertFts(obs.sessionId, obs.obsId, 'observation', `${obs.toolName} ${obs.summaryLine}`, obs.contentText);
@@ -466,9 +480,11 @@ class SqliteLoomStore implements LoomStore {
   }
 
   listObservationMetas(sessionId: string): ObservationMeta[] {
+    const obsCols = this.getTableColumns('observations');
+    const stubSelect = obsCols.has('stub_text') ? 'stub_text' : 'NULL AS stub_text';
     const rows = this.db
       .prepare(
-        `SELECT obs_id, session_id, msg_seq, tool_name, call_id, summary_line, original_tokens, stub_tokens, blob_path, created_at
+        `SELECT obs_id, session_id, msg_seq, tool_name, call_id, summary_line, original_tokens, stub_tokens, blob_path, ${stubSelect}, created_at
          FROM observations WHERE session_id = ? ORDER BY msg_seq ASC`,
       )
       .all(sessionId);
@@ -482,6 +498,7 @@ class SqliteLoomStore implements LoomStore {
       originalTokens: Number(r.original_tokens),
       stubTokens: Number(r.stub_tokens),
       blobPath: r.blob_path ? String(r.blob_path) : undefined,
+      stubText: r.stub_text ? String(r.stub_text) : undefined,
       createdAt: Number(r.created_at),
     }));
   }
@@ -1269,6 +1286,7 @@ function mapObservationRow(r: Record<string, unknown>): ArchivedObservation {
     originalTokens: Number(r.original_tokens),
     stubTokens: Number(r.stub_tokens),
     blobPath: r.blob_path ? String(r.blob_path) : undefined,
+    stubText: r.stub_text ? String(r.stub_text) : undefined,
     createdAt: Number(r.created_at),
   };
 }

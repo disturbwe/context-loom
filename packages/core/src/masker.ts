@@ -53,6 +53,534 @@ const NOISE_WEIGHTS: Record<NoiseTag, number> = {
   code: 0.7,
 };
 
+const FIRST_TIME_OFFLOAD_TOOLS = new Set([
+  'run_command',
+  'bash',
+  'sh',
+  'shell',
+  'exec',
+  'execute',
+  'execute_command',
+  'terminal',
+  'command',
+]);
+
+export interface FirstTimeOffloadResult {
+  count: number;
+  tokensSaved: number;
+  obsIds: string[];
+  summaries: string[];
+}
+
+interface DedupedLineEntry {
+  text: string;
+  origLineNo: number; // 1-based line number in raw untouched output
+}
+
+interface DedupCommandNoiseResult {
+  entries: DedupedLineEntry[];
+  text: string;
+  origLineCount: number;
+  collapsedRuns: number;
+  collapsedLines: number;
+  crOverwriteCount: number;
+  changed: boolean;
+}
+
+const ISO_TS_PREFIX_RE = /^\s*(?:\[\s*)?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s*\])?\s*/;
+const TIME_TS_PREFIX_RE = /^\s*(?:\[\s*)?\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*\])?\s*/;
+const PROGRESS_PCT_RE = /\b\d{1,3}(?:\.\d+)?%/g;
+
+const MIDDLE_ERROR_LINE_RE =
+  /(?:\b(?:ERROR|FATAL|PANIC|FAIL|FAILED|FAILURE|AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Exception|BUILD FAILED)\b|Traceback \(most recent call last\)|error\s+TS\d+|error\[E\d+\]|Caused by:|---\s*FAIL:|\bExpected:|\bReceived:|[\u2715\u2717]|segmentation fault|exit code\s+[1-9]\d*)/i;
+
+const STRICT_CASE_ERROR_KEYWORDS_RE =
+  /\b(?:ERROR|FATAL|PANIC|FAIL|FAILED|FAILURE|BUILD FAILED|AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Exception)\b|Traceback \(most recent call last\)|error\s+TS\d+|error\[E\d+\]|Caused by:|---\s*FAIL:|\bExpected:|\bReceived:|[\u2715\u2717]|segmentation fault|exit code\s+[1-9]\d*/;
+
+function isHighSignalErrorLine(line: string): boolean {
+  if (!MIDDLE_ERROR_LINE_RE.test(line)) return false;
+  if (STRICT_CASE_ERROR_KEYWORDS_RE.test(line)) return true;
+  // Allow case-insensitive match for specific explicit failure phrases only
+  return /segmentation fault|exit code\s+[1-9]\d*|traceback \(most recent call last\)|caused by:/i.test(line);
+}
+
+function normalizeDedupKey(line: string): string {
+  const withoutTs = line.replace(ISO_TS_PREFIX_RE, '').replace(TIME_TS_PREFIX_RE, '');
+  return withoutTs.replace(PROGRESS_PCT_RE, '<PCT>').trimEnd();
+}
+
+/**
+ * Lightweight noise & progress-bar folding applied ONLY when generating the model-visible
+ * preview for oversized command outputs (>= firstTimeOffloadMinTokens). The untouched raw
+ * output is always persisted verbatim in SQLite / blob storage first.
+ */
+function dedupeCommandNoise(rawContent: string): DedupCommandNoiseResult {
+  const rawLines = rawContent.split('\n');
+  const origLineCount = rawLines.length;
+  let crOverwriteCount = 0;
+
+  const cleaned: DedupedLineEntry[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    let line = rawLines[i]!;
+    // Strip standard Windows CRLF trailing CR
+    if (line.endsWith('\r')) {
+      line = line.slice(0, -1);
+    }
+    if (line.includes('\r')) {
+      const segments = line.split('\r');
+      let lastNonEmpty = '';
+      for (let s = segments.length - 1; s >= 0; s--) {
+        if (segments[s]!.length > 0) {
+          lastNonEmpty = segments[s]!;
+          break;
+        }
+      }
+      line = lastNonEmpty;
+      crOverwriteCount++;
+    }
+    cleaned.push({ text: line, origLineNo: i + 1 });
+  }
+
+  const entries: DedupedLineEntry[] = [];
+  let collapsedRuns = 0;
+  let collapsedLines = 0;
+  let idx = 0;
+
+  while (idx < cleaned.length) {
+    const startKey = normalizeDedupKey(cleaned[idx]!.text);
+    if (!startKey) {
+      entries.push(cleaned[idx]!);
+      idx++;
+      continue;
+    }
+    let end = idx + 1;
+    while (end < cleaned.length && normalizeDedupKey(cleaned[end]!.text) === startKey) {
+      end++;
+    }
+    const runLen = end - idx;
+    if (runLen >= 4) {
+      const last = cleaned[end - 1]!;
+      entries.push({
+        text: `${last.text} [×${runLen} repeats]`,
+        origLineNo: cleaned[idx]!.origLineNo,
+      });
+      collapsedRuns++;
+      collapsedLines += runLen - 1;
+    } else {
+      for (let j = idx; j < end; j++) {
+        entries.push(cleaned[j]!);
+      }
+    }
+    idx = end;
+  }
+
+  const text = entries.map((e) => e.text).join('\n');
+  return {
+    entries,
+    text,
+    origLineCount,
+    collapsedRuns,
+    collapsedLines,
+    crOverwriteCount,
+    changed: collapsedLines > 0 || crOverwriteCount > 0,
+  };
+}
+
+interface MiddleExcerptResult {
+  blockText: string;
+  totalMatches: number;
+  shownLines: number;
+}
+
+const MIDDLE_EXCERPT_MAX_LINES = 30;
+const MIDDLE_EXCERPT_MAX_CHARS = 2_400;
+const MIDDLE_EXCERPT_CONTEXT_LINES = 3;
+
+function extractMiddleErrorExcerpts(
+  entries: readonly DedupedLineEntry[],
+  middleStart: number,
+  middleEnd: number,
+): MiddleExcerptResult | null {
+  if (middleStart >= middleEnd) return null;
+
+  const matchIndices: number[] = [];
+  for (let i = middleStart; i < middleEnd; i++) {
+    if (isHighSignalErrorLine(entries[i]!.text)) {
+      matchIndices.push(i);
+    }
+  }
+  if (matchIndices.length === 0) return null;
+
+  // Build ±3 context windows and merge adjacent/overlapping spans
+  const merged: Array<{ start: number; end: number; matchCount: number }> = [];
+  for (const idx of matchIndices) {
+    const start = Math.max(middleStart, idx - MIDDLE_EXCERPT_CONTEXT_LINES);
+    const end = Math.min(middleEnd - 1, idx + MIDDLE_EXCERPT_CONTEXT_LINES);
+    const prev = merged[merged.length - 1];
+    if (prev && start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, end);
+      prev.matchCount++;
+    } else {
+      merged.push({ start, end, matchCount: 1 });
+    }
+  }
+
+  const formatBlockLines = (span: { start: number; end: number }): string[] => {
+    const out: string[] = [];
+    for (let i = span.start; i <= span.end; i++) {
+      const e = entries[i]!;
+      out.push(`L${e.origLineNo}: ${e.text}`);
+    }
+    return out;
+  };
+
+  // Prioritize earliest root-cause blocks + last 1-2 blocks when matches exceed budget
+  const totalLinesAll = merged.reduce((sum, s) => sum + (s.end - s.start + 1), 0);
+  const selectedIndices = new Set<number>();
+  let usedLines = 0;
+  let usedChars = 0;
+
+  const trySelect = (spanIdx: number): boolean => {
+    if (selectedIndices.has(spanIdx)) return true;
+    const lines = formatBlockLines(merged[spanIdx]!);
+    const charCost = lines.reduce((sum, l) => sum + l.length + 1, 0);
+    if (usedLines + lines.length > MIDDLE_EXCERPT_MAX_LINES || usedChars + charCost > MIDDLE_EXCERPT_MAX_CHARS) {
+      return false;
+    }
+    selectedIndices.add(spanIdx);
+    usedLines += lines.length;
+    usedChars += charCost;
+    return true;
+  };
+
+  if (totalLinesAll <= MIDDLE_EXCERPT_MAX_LINES) {
+    for (let i = 0; i < merged.length; i++) {
+      if (!trySelect(i)) break;
+    }
+  } else {
+    // Reserve room for the final 1-2 failure blocks when multiple spans exist
+    const tailReserveIndices: number[] = [];
+    if (merged.length >= 2) tailReserveIndices.push(merged.length - 1);
+    if (merged.length >= 4) tailReserveIndices.push(merged.length - 2);
+    for (const ti of tailReserveIndices.reverse()) {
+      trySelect(ti);
+    }
+    for (let i = 0; i < merged.length; i++) {
+      if (!trySelect(i)) break;
+    }
+  }
+
+  const orderedSelected = [...selectedIndices].sort((a, b) => a - b);
+  let shownLines = 0;
+  let shownMatches = 0;
+  const bodyParts: string[] = [];
+
+  if (orderedSelected.length > 0) {
+    for (let k = 0; k < orderedSelected.length; k++) {
+      const spanIdx = orderedSelected[k]!;
+      if (k > 0 && spanIdx > orderedSelected[k - 1]! + 1) {
+        bodyParts.push('...');
+      }
+      const span = merged[spanIdx]!;
+      shownMatches += span.matchCount;
+      const lines = formatBlockLines(span);
+      shownLines += lines.length;
+      bodyParts.push(...lines);
+    }
+  } else {
+    // Single massive merged span exceeds budget: slice the first lines up to budget
+    const firstMatch = matchIndices[0]!;
+    const sliceStart = Math.max(middleStart, firstMatch - 1);
+    for (let i = sliceStart; i < middleEnd && shownLines < MIDDLE_EXCERPT_MAX_LINES; i++) {
+      const e = entries[i]!;
+      const lineStr = `L${e.origLineNo}: ${e.text.length > 240 ? `${e.text.slice(0, 240)}…` : e.text}`;
+      if (usedChars + lineStr.length + 1 > MIDDLE_EXCERPT_MAX_CHARS) break;
+      bodyParts.push(lineStr);
+      usedChars += lineStr.length + 1;
+      shownLines++;
+      if (isHighSignalErrorLine(e.text)) shownMatches++;
+    }
+  }
+
+  const omittedMatches = Math.max(0, matchIndices.length - shownMatches);
+  const header =
+    `--- [Middle Error/Failure Excerpts: ${matchIndices.length} matches, showing ${shownLines} lines` +
+    `${omittedMatches > 0 ? `, ${omittedMatches} matches omitted` : ''}] ---`;
+
+  return {
+    blockText: [header, ...bodyParts].join('\n'),
+    totalMatches: matchIndices.length,
+    shownLines,
+  };
+}
+
+function buildFirstTimeOffloadPreview(params: {
+  obsId: string;
+  toolName: string;
+  content: string;
+  originalTokens: number;
+  blobPath?: string;
+  headLines: number;
+  tailLines: number;
+  maxPreviewChars: number;
+  callTarget?: string;
+}): string {
+  const { obsId, toolName, content, originalTokens, blobPath, headLines, tailLines, maxPreviewChars, callTarget } =
+    params;
+  const deduped = dedupeCommandNoise(content);
+  const targetSuffix = callTarget ? ` (${callTarget})` : '';
+  const blobSuffix = blobPath ? ` | file=${blobPath}` : '';
+  const footer = `[Restore verbatim or search: ctx_restore(id="${obsId}", query="...")]`;
+
+  // Fast path: if progress-bar / repeat folding alone shrank the output substantially under budget,
+  // keep the full deduped text cleanly without head/tail truncation.
+  const dedupedTokens = estimateTextTokens(deduped.text);
+  if (
+    deduped.changed &&
+    dedupedTokens < originalTokens * 0.6 &&
+    deduped.text.length <= Math.max(400, maxPreviewChars - 320)
+  ) {
+    const header =
+      `[ContextLoom first-time deduped ${obsId} | ${toolName}${targetSuffix} | ` +
+      `${deduped.origLineCount}L -> ${deduped.entries.length}L ` +
+      `(${deduped.collapsedLines} repeated / ${deduped.crOverwriteCount} progress lines folded) / ` +
+      `~${formatTokenCount(originalTokens)} tok${blobSuffix}]`;
+    return [header, deduped.text, footer].join('\n');
+  }
+
+  const entries = deduped.entries;
+  const totalLines = entries.length;
+  const dedupNote = deduped.changed
+    ? ` | deduped ${deduped.origLineCount}L->${totalLines}L`
+    : ` | ${totalLines}L`;
+  const header = `[ContextLoom first-time offloaded ${obsId} | ${toolName}${targetSuffix}${dedupNote} / ~${formatTokenCount(originalTokens)} tok${blobSuffix}]`;
+
+  const middleAvailable =
+    totalLines > headLines + tailLines
+      ? extractMiddleErrorExcerpts(entries, headLines, totalLines - tailLines)
+      : null;
+
+  const middleCharReserve = middleAvailable ? middleAvailable.blockText.length + 120 : 0;
+  const overhead = header.length + footer.length + 160 + middleCharReserve;
+  const bodyBudget = Math.max(400, maxPreviewChars - overhead);
+  const headBudget = Math.floor(bodyBudget * 0.42);
+  const tailBudget = Math.max(200, bodyBudget - headBudget);
+
+  let headText = '';
+  let keptHead = 0;
+  if (totalLines <= headLines + tailLines) {
+    headText = deduped.text.slice(0, headBudget);
+    keptHead = headText.split('\n').length;
+  } else {
+    const rawHead = entries
+      .slice(0, headLines)
+      .map((e) => e.text)
+      .join('\n');
+    headText = rawHead.length > headBudget ? `${rawHead.slice(0, headBudget)}…` : rawHead;
+    keptHead = headText.split('\n').length;
+  }
+
+  let tailText = '';
+  let keptTail = 0;
+  if (totalLines > headLines + tailLines) {
+    const rawTail = entries
+      .slice(-tailLines)
+      .map((e) => e.text)
+      .join('\n');
+    tailText = rawTail.length > tailBudget ? `…${rawTail.slice(-tailBudget)}` : rawTail;
+    keptTail = tailText.split('\n').length;
+  } else if (deduped.text.length > headBudget) {
+    const tailSlice = deduped.text.slice(-tailBudget);
+    tailText = `…${tailSlice}`;
+    keptTail = tailSlice.split('\n').length;
+  }
+
+  const omittedLines = Math.max(0, totalLines - keptHead - keptTail);
+  const omittedChars = Math.max(0, deduped.text.length - headText.length - tailText.length);
+  const omittedTokens = estimateTextTokens('x'.repeat(omittedChars));
+  const divider = `... [omitted ${omittedLines} lines / ${omittedChars} chars / ~${formatTokenCount(omittedTokens)} tok] ...`;
+
+  const sections = [header, headText];
+  if (middleAvailable) {
+    sections.push(divider, middleAvailable.blockText);
+  } else {
+    sections.push(divider);
+  }
+  if (tailText) sections.push(tailText);
+  sections.push(footer);
+  return sections.join('\n');
+}
+
+/**
+ * First-Time Command Log Offload (OpenAI "Keep the prefix unchanged" compliant):
+ * Only intercepts brand-new trailing command/terminal outputs (`idx > lastAssistantIdx`)
+ * BEFORE they enter the model prefix for the first time. Emits a byte-stable head+tail
+ * preview stored in `obs.stubText` so subsequent turns replay the exact same bytes with
+ * zero prefix invalidation and zero dropped reasoning items.
+ */
+export function applyFirstTimeCommandOffload(
+  sessionId: string,
+  messages: readonly CanonicalMessage[],
+  store: LoomStore,
+  config: ContextLoomConfig,
+  options: { dryRun?: boolean } = {},
+): { messages: CanonicalMessage[]; result: FirstTimeOffloadResult } {
+  const empty: FirstTimeOffloadResult = { count: 0, tokensSaved: 0, obsIds: [], summaries: [] };
+  if (config.firstTimeOffloadEnabled === false) {
+    return { messages: messages as CanonicalMessage[], result: empty };
+  }
+
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]!.role === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  // If no trailing messages follow the last assistant message, nothing is brand-new.
+  if (lastAssistantIdx >= messages.length - 1) {
+    return { messages: messages as CanonicalMessage[], result: empty };
+  }
+
+  const minTokens = config.firstTimeOffloadMinTokens ?? 16_000;
+  const headLines = Math.max(1, config.firstTimeOffloadHeadLines ?? 40);
+  const tailLines = Math.max(1, config.firstTimeOffloadTailLines ?? 60);
+  const maxPreviewChars = Math.max(800, config.firstTimeOffloadMaxPreviewChars ?? 8_000);
+
+  const callTargets = new Map<string, string>();
+  for (const msg of messages) {
+    for (const p of msg.parts) {
+      if (p.type === 'tool_call' && p.callId) {
+        const info = extractCallTargetInfo(p.argsJson);
+        if (info.concise) callTargets.set(p.callId, info.concise);
+      }
+    }
+  }
+
+  const existingByObsId = new Map<string, ObservationMeta>();
+  for (const obs of store.listObservationMetas(sessionId)) {
+    existingByObsId.set(obs.obsId, obs);
+  }
+
+  let count = 0;
+  let tokensSaved = 0;
+  const obsIds: string[] = [];
+  const summaries: string[] = [];
+  let anyMsgChanged = false;
+
+  const outMessages: CanonicalMessage[] = messages.map((msg, msgIdx) => {
+    // Strictly trailing tool outputs not yet seen by the upstream model
+    if (msgIdx <= lastAssistantIdx || msg.protected || msg.kind === 'folded_block') {
+      return msg;
+    }
+
+    let msgChanged = false;
+    const newParts = msg.parts.map((part) => {
+      if (part.type !== 'tool_result' || part.maskedObsId) return part;
+      const lowerName = part.name.trim().toLowerCase();
+      if (!FIRST_TIME_OFFLOAD_TOOLS.has(lowerName)) return part;
+
+      const origTokens = estimateTextTokens(part.content);
+      if (origTokens < minTokens) return part;
+
+      const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+      const obsId = deterministicObsId(
+        sessionId,
+        part.name,
+        part.content,
+        part.isError,
+        part.images,
+        callTarget,
+        part.rawVendor,
+      );
+
+      const existing = existingByObsId.get(obsId);
+      if (existing?.stubText) {
+        msgChanged = true;
+        anyMsgChanged = true;
+        return {
+          ...part,
+          content: existing.stubText,
+          maskedObsId: existing.obsId,
+          originalTokens: existing.originalTokens,
+        };
+      }
+
+      const { archiveText, blobPath } = buildArchivePayloadForToolResult(part, store, Boolean(options.dryRun));
+      const previewText = buildFirstTimeOffloadPreview({
+        obsId,
+        toolName: part.name,
+        content: part.content,
+        originalTokens: origTokens,
+        blobPath,
+        headLines,
+        tailLines,
+        maxPreviewChars,
+        callTarget,
+      });
+      const previewTokens = estimateTextTokens(previewText);
+      // Net-savings guard: skip if preview is not meaningfully smaller (< 60% of original)
+      if (previewTokens >= origTokens * 0.6) {
+        return part;
+      }
+
+      const summaryLine = summarizeObservationLine(
+        part.name,
+        part.content,
+        part.isError,
+        callTarget,
+        part.images?.length ?? 0,
+      );
+      const inlineContentText = blobPath ? archiveText.slice(0, 32_768) : archiveText;
+      const fullObs: ArchivedObservation = {
+        obsId,
+        sessionId,
+        msgSeq: msg.seq,
+        toolName: part.name,
+        callId: part.callId ?? '',
+        summaryLine,
+        contentText: inlineContentText,
+        originalTokens: origTokens,
+        stubTokens: previewTokens,
+        blobPath,
+        stubText: previewText,
+        createdAt: Date.now(),
+      };
+      if (!options.dryRun) {
+        store.saveObservation(fullObs);
+      }
+      existingByObsId.set(obsId, fullObs);
+
+      const saved = Math.max(0, origTokens - previewTokens);
+      count++;
+      tokensSaved += saved;
+      obsIds.push(obsId);
+      if (summaries.length < 6) {
+        summaries.push(`${obsId} ${part.name}${callTarget ? `(${callTarget})` : ''} -${formatTokenCount(saved)} tok`);
+      }
+
+      msgChanged = true;
+      anyMsgChanged = true;
+      return {
+        ...part,
+        content: previewText,
+        maskedObsId: obsId,
+        originalTokens: origTokens,
+      };
+    });
+
+    if (!msgChanged) return msg;
+    const updated: CanonicalMessage = { ...msg, parts: newParts };
+    updated.tokenEstimate = estimateMessageTokens(updated);
+    return updated;
+  });
+
+  return {
+    messages: anyMsgChanged ? outMessages : (messages as CanonicalMessage[]),
+    result: { count, tokensSaved, obsIds, summaries },
+  };
+}
+
 function normalizePathKey(raw: string): string {
   const normalized = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
   return normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
@@ -791,7 +1319,7 @@ export function applyEpochObservationMasking(
         existingByObsId.set(obs.obsId, obs);
       }
 
-      const stub = buildMaskStub(obs.obsId, obs.summaryLine, obs.originalTokens, obs.blobPath);
+      const stub = obs.stubText ?? buildMaskStub(obs.obsId, obs.summaryLine, obs.originalTokens, obs.blobPath);
       const savedForItem = Math.max(0, obs.originalTokens - obs.stubTokens);
       maskedCount++;
       tokensSaved += savedForItem;

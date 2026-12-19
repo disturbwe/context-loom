@@ -112,6 +112,8 @@ export interface ArchivedObservation {
   originalTokens: number;
   stubTokens: number;
   blobPath?: string;
+  /** Optional stable verbatim preview text (used by first-time command log offload for byte-identical replay). */
+  stubText?: string;
   createdAt: number;
 }
 
@@ -348,6 +350,19 @@ export interface ContextLoomConfig {
    * Estimated fraction of context window retained in the recent hot tail after native compaction (default 0.25).
    */
   nativeCompactionTailRatio?: number;
+  /**
+   * Archive oversized command/terminal outputs BEFORE they enter the model prefix for the first time,
+   * emitting a byte-stable head+tail preview that never mutates historical prefixes (default true).
+   */
+  firstTimeOffloadEnabled?: boolean;
+  /** Minimum tokens for a fresh command/terminal output to trigger first-time offload (default 16_000). */
+  firstTimeOffloadMinTokens?: number;
+  /** Number of leading lines kept verbatim in first-time offload preview (default 40). */
+  firstTimeOffloadHeadLines?: number;
+  /** Number of trailing lines kept verbatim in first-time offload preview (default 60). */
+  firstTimeOffloadTailLines?: number;
+  /** Maximum characters for first-time offload preview text (default 8_000). */
+  firstTimeOffloadMaxPreviewChars?: number;
 }
 
 export const DEFAULT_CONFIG: ContextLoomConfig = {
@@ -362,6 +377,11 @@ export const DEFAULT_CONFIG: ContextLoomConfig = {
   cachedInputWeight: 0.1,
   nativeCompactionRatio: 0.80,
   nativeCompactionTailRatio: 0.25,
+  firstTimeOffloadEnabled: true,
+  firstTimeOffloadMinTokens: 16_000,
+  firstTimeOffloadHeadLines: 40,
+  firstTimeOffloadTailLines: 60,
+  firstTimeOffloadMaxPreviewChars: 8_000,
   minMaskContextRatio: 0.35,
   minMaskContextTokens: 110_000,
   minToolsBetweenEpochs: 10,
@@ -436,6 +456,10 @@ export interface MaterializeResult {
   advisoryTier?: 'mass' | 'soft' | 'hard';
   prefixHash: string;
   materializeMs?: number;
+  /** Number of brand-new trailing command outputs offloaded before first entering the model prefix. */
+  firstTimeOffloadCount: number;
+  /** Tokens saved by first-time command log offload (zero prefix breakage, zero repay penalty). */
+  firstTimeOffloadTokensSaved: number;
 }
 
 export type LoomEventKind =
@@ -448,6 +472,7 @@ export type LoomEventKind =
   | 'tool_ctx_ledger'
   | 'tool_ctx_cache'
   | 'emergency_mask'
+  | 'first_time_offload'
   | 'redundant_reread'
   | 'host_summary_detected';
 
@@ -689,6 +714,8 @@ export interface MetricsAgencySummary {
     calls: number;
     tokensSaved: number;
   };
+  firstTimeOffloadCount: number;
+  firstTimeOffloadTokensSaved: number;
   statusCalls: number;
   statusDetourCount: number;
   directCleanupCount: number;

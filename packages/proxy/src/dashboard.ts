@@ -960,6 +960,7 @@ export function renderDashboardHtml(): string {
           nudgeSub: (h, t, lag) => h + '/' + t + ' 次 · 平均 ' + lag + ' 轮',
           directClean: '直达清理率',
           latencyLabel: '代理耗时 P50 / P95',
+          ftoLabel: (n, tok) => '首次直存 ' + n + ' 条（省 ' + tok + ' tok · 零破前缀）',
           modelTableTitle: '按模型费用与缓存明细',
           colModel: '模型',
           colPrice: '单价 ($/1M)',
@@ -1062,6 +1063,7 @@ export function renderDashboardHtml(): string {
           nudgeSub: (h, t, lag) => h + '/' + t + ' · avg ' + lag + 't',
           directClean: 'Direct cleanup',
           latencyLabel: 'Proxy P50 / P95',
+          ftoLabel: (n, tok) => 'First-time offload ' + n + ' (' + tok + ' tok · 0 repay)',
           modelTableTitle: 'By-Model Cost & Cache Breakdown',
           colModel: 'Model',
           colPrice: 'Unit Price ($/1M)',
@@ -1763,6 +1765,11 @@ export function renderDashboardHtml(): string {
           el('span', { text: tr.latencyLabel }),
           el('strong', { className: 'mono', text: 'P50 ' + r.materializeP50Ms + 'ms · P95 ' + r.materializeP95Ms + 'ms' }),
         ]));
+        if ((a.firstTimeOffloadCount || 0) > 0) {
+          ops.appendChild(el('div', { className: 'ops-latency', style: 'padding-top:4px;border-top:none' }, [
+            el('span', { className: 'good-text', text: tr.ftoLabel(a.firstTimeOffloadCount, fmtTok(a.firstTimeOffloadTokensSaved || 0)) }),
+          ]));
+        }
       }
 
       function renderModelTable(report) {

@@ -9,6 +9,7 @@ import {
   estimateConversationTokens,
   estimateTextTokens,
   executeLoomTool,
+  getDefaultPricingCatalog,
   getLoomToolSchemas,
   resolveDefaultDataDir,
   type CanonicalMessage,
@@ -159,10 +160,25 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
       const canonical = decodePiMessages(rawPiMessages);
       latestCanonicalBySession.set(sid, canonical);
 
-      const contextWindow =
+      const rawContextWindow =
         typeof ctx?.model?.contextWindow === 'number' && ctx.model.contextWindow > 0
           ? ctx.model.contextWindow
           : undefined;
+
+      // Guard against long-context pricing cliffs (e.g. codex/gpt-6.3-astra reporting 1.05M
+      // window when pricing doubles after 272K) unless caller explicitly overrode contextWindowTokens.
+      let contextWindow = rawContextWindow;
+      if (
+        rawContextWindow !== undefined &&
+        options.config?.contextWindowTokens === undefined &&
+        ctx?.model?.id
+      ) {
+        const resolvedPrice = getDefaultPricingCatalog().resolve(ctx.model.id);
+        const firstTier = resolvedPrice?.pricing.tiers?.[0];
+        if (firstTier && firstTier.minPromptTokens > 0 && rawContextWindow > firstTier.minPromptTokens) {
+          contextWindow = Math.min(rawContextWindow, firstTier.minPromptTokens);
+        }
+      }
 
       const mat = engine.materialize(sid, canonical, {
         agent: 'pi',

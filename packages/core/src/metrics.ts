@@ -993,6 +993,8 @@ export function computeMetricsReport(store: LoomStore, options: MetricsReportOpt
   let foldCalls = 0;
   let foldTokensSaved = 0;
   let emergencyTokensSaved = 0;
+  let firstTimeOffloadCount = 0;
+  let firstTimeOffloadTokensSaved = 0;
   let statusCalls = 0;
   let statusDetourCount = 0;
   let directCleanupCount = 0;
@@ -1469,6 +1471,10 @@ export function computeMetricsReport(store: LoomStore, options: MetricsReportOpt
             mutationEventTimestamps.push(ev.createdAt);
           }
           break;
+        case 'first_time_offload':
+          firstTimeOffloadCount += Math.max(1, affected);
+          firstTimeOffloadTokensSaved += saved;
+          break;
         case 'redundant_reread': {
           const cnt = Math.max(1, affected);
           sRereadsFromEvents += cnt;
@@ -1836,6 +1842,8 @@ export function computeMetricsReport(store: LoomStore, options: MetricsReportOpt
       calls: emergencyMaskCount,
       tokensSaved: emergencyTokensSaved,
     },
+    firstTimeOffloadCount,
+    firstTimeOffloadTokensSaved,
     statusCalls,
     statusDetourCount,
     directCleanupCount,
@@ -2039,7 +2047,7 @@ export function formatMetricsReport(
     '3. Model Agency & Nudge Efficiency',
     `   - Nudges: ${a.nudgesInjected} injected -> ${a.harvestedNudges} harvested (${fmtPct(a.harvestRate)}) | Avg harvest lag: ${a.avgHarvestLagTurns.toFixed(1)} turns (${a.harvestLagSamples} samples)`,
     `   - ctx_prune: ${a.prune.calls} calls (-${formatTokenCount(a.prune.tokensSaved)} tok) [discard=${a.prune.discardCalls}, extract=${a.prune.extractCalls}, mixed=${a.prune.mixedCalls}, legacy=${a.prune.unspecifiedCalls}]`,
-    `   - ctx_fold: ${a.fold.calls} calls (-${formatTokenCount(a.fold.tokensSaved)} tok) | emergency_mask: ${a.emergencyMask.calls} calls (-${formatTokenCount(a.emergencyMask.tokensSaved)} tok)`,
+    `   - ctx_fold: ${a.fold.calls} calls (-${formatTokenCount(a.fold.tokensSaved)} tok) | emergency_mask: ${a.emergencyMask.calls} calls (-${formatTokenCount(a.emergencyMask.tokensSaved)} tok) | first_time_offload: ${a.firstTimeOffloadCount} (-${formatTokenCount(a.firstTimeOffloadTokensSaved)} tok, 0 repay)`,
     `   - Cleanup path: direct=${a.directCleanupCount}, via ctx_status=${a.statusDetourCount} (${fmtPct(a.directCleanupRate)} direct) | total ctx_status=${a.statusCalls}`,
     '',
     '4. Reliability & Overhead',

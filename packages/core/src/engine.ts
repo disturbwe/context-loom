@@ -11,7 +11,13 @@ import {
   renderFoldedMessagesReadable,
 } from './folder.js';
 import { AnchoredLedger } from './ledger.js';
-import { applyEpochObservationMasking, listTopPrunableOutputs, pruneObservations } from './masker.js';
+import {
+  applyEpochObservationMasking,
+  applyFirstTimeCommandOffload,
+  listTopPrunableOutputs,
+  pruneObservations,
+} from './masker.js';
+import { isPrefixSensitiveReasoningModel } from './pricing.js';
 import {
   computeMetricsReport,
   computeToolCallSignature,
@@ -278,9 +284,18 @@ function buildStructuredAdvisory(params: {
   compressibleTokens: number;
   topPrunable: readonly PrunableOutputMeta[];
   foldableSpans: readonly FoldableSpan[];
+  prefixSensitive?: boolean;
 }): string {
-  const { tier, watermarkRatio, calibratedTokens, contextWindowTokens, compressibleTokens, topPrunable, foldableSpans } =
-    params;
+  const {
+    tier,
+    watermarkRatio,
+    calibratedTokens,
+    contextWindowTokens,
+    compressibleTokens,
+    topPrunable,
+    foldableSpans,
+    prefixSensitive,
+  } = params;
   const pct = (watermarkRatio * 100).toFixed(0);
   const header =
     tier === 'hard'
@@ -339,6 +354,12 @@ function buildStructuredAdvisory(params: {
   lines.push(
     '\nSkip anything actively needed for the current step; [stale] copies and [log] outputs are safest to prune first, and guidance/rules files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',
   );
+
+  if (prefixSensitive) {
+    lines.push(
+      'Note: This model drops cached prefixes and subsequent reasoning items when history changes — batch cleanup into one pass before the tier cliff rather than pruning piecemeal.',
+    );
+  }
 
   return lines.join('\n');
 }
@@ -945,10 +966,29 @@ export class ContextLoomEngine {
       this.sessionContextWindow.set(sessionId, explicitWindow);
     }
 
+    const prefixSensitive = isPrefixSensitiveReasoningModel(options?.model);
+    const prefixDefaults: Partial<ContextLoomConfig> = prefixSensitive
+      ? {
+          ...(this.config.softWatermarkRatio === DEFAULT_CONFIG.softWatermarkRatio &&
+          cleanedOverride.softWatermarkRatio === undefined
+            ? { softWatermarkRatio: 0.72 }
+            : {}),
+          ...(this.config.nudgeCompressibleTokens === DEFAULT_CONFIG.nudgeCompressibleTokens &&
+          cleanedOverride.nudgeCompressibleTokens === undefined
+            ? { nudgeCompressibleTokens: 115_000 }
+            : {}),
+          ...(this.config.nudgeGrowthTokens === DEFAULT_CONFIG.nudgeGrowthTokens &&
+          cleanedOverride.nudgeGrowthTokens === undefined
+            ? { nudgeGrowthTokens: 70_000 }
+            : {}),
+        }
+      : {};
+
     const effectiveWindow =
       explicitWindow ?? this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
     const effectiveConfig: ContextLoomConfig = {
       ...this.config,
+      ...prefixDefaults,
       ...cleanedOverride,
       contextWindowTokens: effectiveWindow,
     };
@@ -979,12 +1019,32 @@ export class ContextLoomEngine {
       skipOrphanToolResultDrop: options?.skipOrphanToolResultDrop,
     });
 
-    // 5. Tier-1 Cache-Aware Epoch Observation Masking (calibrated with real upstream system/tools overhead)
-    const overheadTokens = this.sessionOverheadTokens.get(sessionId) ?? 0;
-    const currentBeforeMask = estimateConversationTokens(sanitized);
-    const { messages: masked, result: masking } = applyEpochObservationMasking(
+    // 4b. First-Time Command Log Offload (strictly trailing outputs before first entering prefix;
+    //     never mutates historical prefixes and never calls cache.markPrefixMutated).
+    const currentBeforeOffload = estimateConversationTokens(sanitized);
+    const { messages: afterOffload, result: firstTimeOffload } = applyFirstTimeCommandOffload(
       sessionId,
       sanitized,
+      this.store,
+      effectiveConfig,
+      { dryRun },
+    );
+    if (!dryRun && firstTimeOffload.count > 0) {
+      this.recordEvent(sessionId, {
+        kind: 'first_time_offload',
+        tokensBefore: currentBeforeOffload,
+        tokensSaved: firstTimeOffload.tokensSaved,
+        itemsAffected: firstTimeOffload.count,
+        detail: firstTimeOffload.summaries.join('; '),
+      });
+    }
+
+    // 5. Tier-1 Cache-Aware Epoch Observation Masking (calibrated with real upstream system/tools overhead)
+    const overheadTokens = this.sessionOverheadTokens.get(sessionId) ?? 0;
+    const currentBeforeMask = estimateConversationTokens(afterOffload);
+    const { messages: masked, result: masking } = applyEpochObservationMasking(
+      sessionId,
+      afterOffload,
       this.store,
       effectiveConfig,
       { force: options?.forceMask, currentTotalTokens: currentBeforeMask + overheadTokens, dryRun },
@@ -1034,6 +1094,7 @@ export class ContextLoomEngine {
 
     const hasCustomNudgeMass =
       cleanedOverride.nudgeCompressibleTokens !== undefined ||
+      prefixDefaults.nudgeCompressibleTokens !== undefined ||
       this.config.nudgeCompressibleTokens !== DEFAULT_CONFIG.nudgeCompressibleTokens;
     const nudgeMassThreshold = hasCustomNudgeMass
       ? (effectiveConfig.nudgeCompressibleTokens ?? 75_000)
@@ -1080,7 +1141,17 @@ export class ContextLoomEngine {
             if (prev.unansweredCount >= 4 && tokenGrowth < effectiveGrowthFloor * 2) {
               allowEmit = false;
             } else {
-              const baseMinGap = prev.unansweredCount >= 2 ? 18 : prev.unansweredCount >= 1 ? 14 : 10;
+              const baseMinGap = prefixSensitive
+                ? prev.unansweredCount >= 2
+                  ? 26
+                  : prev.unansweredCount >= 1
+                    ? 22
+                    : 16
+                : prev.unansweredCount >= 2
+                  ? 18
+                  : prev.unansweredCount >= 1
+                    ? 14
+                    : 10;
               const minGap = Math.ceil(baseMinGap * brakeMultiplier);
               if (msgGap < minGap || tokenGrowth < effectiveGrowthFloor) {
                 allowEmit = false;
@@ -1106,6 +1177,7 @@ export class ContextLoomEngine {
           compressibleTokens,
           topPrunable: topPrunableAll,
           foldableSpans,
+          prefixSensitive,
         });
       } else {
         advisoryTier = undefined;
@@ -1152,6 +1224,8 @@ export class ContextLoomEngine {
       advisoryTier,
       prefixHash,
       materializeMs,
+      firstTimeOffloadCount: firstTimeOffload.count,
+      firstTimeOffloadTokensSaved: firstTimeOffload.tokensSaved,
     };
   }
 
