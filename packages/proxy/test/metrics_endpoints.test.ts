@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { startLoomProxy } from '../src/index.js';
+import { createPricingCatalog } from '@context-loom/core';
+import { DEFAULT_MODEL_OVERRIDES, resolveModelEngineConfig, startLoomProxy } from '../src/index.js';
 
 const cleanup: Array<() => Promise<void> | void> = [];
 
@@ -112,5 +113,67 @@ describe('Proxy metrics endpoints', () => {
     expect(html).not.toContain('innerHTML');
     // Zero external CDN / font links
     expect(html).not.toMatch(/https?:\/\//i);
+  });
+
+  it('resolves large-window Gemini/Codex models and falls back to pricing catalog for unknown future models', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-pricing-fallback-'));
+    cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const customPricingPath = path.join(dir, 'pricing.json');
+    fs.writeFileSync(
+      customPricingPath,
+      JSON.stringify({
+        'acme/future-coder-1m': {
+          cost: { input: 2, output: 10, cache_read: 0.2 },
+          limit: { context: 1_000_000, input: 900_000 },
+        },
+        'acme/future-tiered-272k': {
+          cost: {
+            input: 3,
+            output: 15,
+            cache_read: 0.3,
+            context_over_200k: { input: 6, output: 25, cache_read: 0.6 },
+          },
+          limit: { context: 1_050_000 },
+        },
+      }),
+    );
+
+    const catalog = createPricingCatalog({
+      pricingFile: customPricingPath,
+      localCatalogPath: false,
+      localFxPath: false,
+    });
+    const baseCfg = {
+      port: 0,
+      host: '127.0.0.1',
+      dataDir: dir,
+      defaultUpstream: 'http://127.0.0.1:1',
+      injectTools: true,
+      enableDashboard: true,
+      engine: {},
+      models: { ...DEFAULT_MODEL_OVERRIDES },
+    } as any;
+
+    const helium = resolveModelEngineConfig(baseCfg, 'gemini-helium-high', undefined, catalog);
+    expect(helium.contextWindowTokens).toBe(512_000);
+    expect(helium.nudgeCompressibleTokens).toBe(100_000);
+
+    const hydrogen = resolveModelEngineConfig(baseCfg, 'google/gemini-4-hydrogen-high', undefined, catalog);
+    expect(hydrogen.contextWindowTokens).toBe(512_000);
+    expect(hydrogen.nudgeCompressibleTokens).toBe(100_000);
+
+    const solFast = resolveModelEngineConfig(baseCfg, 'codex/gpt-6.2-sol-fast', undefined, catalog);
+    expect(solFast.contextWindowTokens).toBe(272_000);
+    expect(solFast.nudgeCompressibleTokens).toBe(60_000);
+
+    // Unknown large-window model uses catalog fallback instead of dropping to 200K
+    const future1m = resolveModelEngineConfig(baseCfg, 'acme/future-coder-1m', undefined, catalog);
+    expect(future1m.contextWindowTokens).toBe(512_000);
+    expect(future1m.nudgeCompressibleTokens).toBe(100_000);
+
+    // Unknown tiered model caps effective window at first pricing cliff
+    const futureTiered = resolveModelEngineConfig(baseCfg, 'acme/future-tiered-272k', undefined, catalog);
+    expect(futureTiered.contextWindowTokens).toBe(200_000);
+    expect(futureTiered.nudgeCompressibleTokens).toBe(60_000);
   });
 });

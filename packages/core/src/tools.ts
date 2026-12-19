@@ -39,7 +39,7 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
     {
       name: 'ctx_prune',
       description:
-        'Lightweight model-driven tool-output offloading (discard or 1-line extract). Archives verbatim tool outputs into SQLite FTS5 and replaces them in context with compact stubs (or your distilled 1-line note). Keeps conversation flow intact without writing a full range summary; restore verbatim anytime via ctx_restore.',
+        'Lightweight model-driven tool-output offloading (discard or 1-line extract). Supports exact parallel-result targeting via `refs` (e.g. "7#2") or `callIds`, keeping sibling outputs untouched. Archives verbatim tool outputs into SQLite FTS5 and skips tiny outputs (<200 tok or stub >= original). Preferred over ctx_fold for routine cleanup.',
       parameters: {
         type: 'object',
         properties: {
@@ -48,28 +48,49 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
             items: { type: 'integer' },
             description: 'Exact seq numbers of finished/noisy tool output messages to offload.',
           },
+          refs: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Exact tool output refs ("7#2" for 2nd parallel output in seq 7, "7", or callId).',
+          },
+          callIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Exact tool callIds to offload without affecting sibling outputs in the same message.',
+          },
           items: {
             type: 'array',
             description:
-              'Targeted tool outputs to offload with an optional 1-line distilled takeaway kept inline (extract style).',
+              'Targeted tool outputs to offload with an optional 1-line distilled takeaway kept inline (extract style). Specify `ref`, `callId`, or `seq`.',
             items: {
               type: 'object',
               properties: {
-                seq: { type: 'integer' },
+                seq: { type: 'integer', description: 'Message seq number (if targeting whole message).' },
+                ref: { type: 'string', description: 'Exact ref such as "7#2", "7", or callId.' },
+                callId: { type: 'string', description: 'Exact tool callId.' },
                 note: { type: 'string', description: 'Concise 1-line key finding to preserve inline.' },
               },
-              required: ['seq'],
             },
           },
           throughSeq: {
             type: 'integer',
             description:
-              'Optional bulk sweep: offload all eligible non-exempt tool outputs with seq <= throughSeq (automatically skips guidance/memory/skill files and keepSeqs).',
+              'Optional bulk sweep: offload all eligible non-exempt tool outputs with seq <= throughSeq (automatically skips guidance/memory/skill files, tiny outputs, and keep* filters).',
           },
           keepSeqs: {
             type: 'array',
             items: { type: 'integer' },
             description: 'Optional seq numbers to keep verbatim when using throughSeq.',
+          },
+          keepRefs: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional refs ("7#2", "7", or callId) to keep verbatim when using throughSeq.',
+          },
+          keepCallIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional tool callIds to keep verbatim when using throughSeq.',
           },
           reason: {
             type: 'string',
@@ -186,14 +207,27 @@ export function executeLoomTool(
       const seqs = Array.isArray(args.seqs)
         ? args.seqs.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
         : undefined;
+      const refs = Array.isArray(args.refs)
+        ? args.refs.filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
+        : undefined;
+      const callIds = Array.isArray(args.callIds)
+        ? args.callIds.filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
+        : undefined;
       const items = Array.isArray(args.items)
         ? (args.items
-            .filter(
-              (x): x is Record<string, unknown> =>
-                Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>).seq === 'number'),
-            )
+            .filter((x): x is Record<string, unknown> => {
+              if (!x || typeof x !== 'object') return false;
+              const rec = x as Record<string, unknown>;
+              return (
+                typeof rec.seq === 'number' ||
+                (typeof rec.ref === 'string' && Boolean(rec.ref.trim())) ||
+                (typeof rec.callId === 'string' && Boolean(rec.callId.trim()))
+              );
+            })
             .map((x) => ({
-              seq: x.seq as number,
+              seq: typeof x.seq === 'number' && Number.isInteger(x.seq) ? x.seq : undefined,
+              ref: typeof x.ref === 'string' && x.ref.trim() ? x.ref.trim() : undefined,
+              callId: typeof x.callId === 'string' && x.callId.trim() ? x.callId.trim() : undefined,
               note: typeof x.note === 'string' ? x.note : undefined,
             })) as PruneItemInput[])
         : undefined;
@@ -204,20 +238,38 @@ export function executeLoomTool(
       const keepSeqs = Array.isArray(args.keepSeqs)
         ? args.keepSeqs.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
         : undefined;
+      const keepRefs = Array.isArray(args.keepRefs)
+        ? args.keepRefs.filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
+        : undefined;
+      const keepCallIds = Array.isArray(args.keepCallIds)
+        ? args.keepCallIds.filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
+        : undefined;
       const reason = typeof args.reason === 'string' ? args.reason : undefined;
 
       if (
         (!seqs || seqs.length === 0) &&
+        (!refs || refs.length === 0) &&
+        (!callIds || callIds.length === 0) &&
         (!items || items.length === 0) &&
         throughSeq === undefined
       ) {
         return {
-          text: 'No prune targets provided. Pass `seqs` (e.g. [3, 5]), `items` ([{seq, note}]), or `throughSeq`.',
+          text: 'No prune targets provided. Pass `refs` (e.g. ["7#2"]), `callIds`, `seqs` (e.g. [3, 5]), `items` ([{ref, note}]), or `throughSeq`.',
           isError: true,
         };
       }
 
-      const res = engine.prune(sessionId, messages, { seqs, items, throughSeq, keepSeqs, reason });
+      const res = engine.prune(sessionId, messages, {
+        seqs,
+        refs,
+        callIds,
+        items,
+        throughSeq,
+        keepSeqs,
+        keepRefs,
+        keepCallIds,
+        reason,
+      });
       const discardCount = res.discardCount ?? res.pruned.filter((p) => !p.note).length;
       const extractCount = res.extractCount ?? res.pruned.filter((p) => Boolean(p.note)).length;
       const modeTag =
@@ -231,7 +283,7 @@ export function executeLoomTool(
       const detailParts: string[] = [];
       if (modeTag) detailParts.push(`mode=${modeTag}`, `discard=${discardCount}`, `extract=${extractCount}`);
       if (reason) detailParts.push(`reason=${reason.slice(0, 80)}`);
-      else if (res.pruned.length > 0) detailParts.push(`seqs=${res.pruned.map((p) => p.seq).join(',')}`);
+      else if (res.pruned.length > 0) detailParts.push(`refs=${res.pruned.map((p) => p.ref ?? p.seq).join(',')}`);
       else detailParts.push('skipped');
       engine.recordEvent(sessionId, {
         kind: 'tool_ctx_prune',
@@ -239,16 +291,22 @@ export function executeLoomTool(
         itemsAffected: res.pruned.length,
         detail: detailParts.join(';'),
       });
+      const tinyNote =
+        res.skippedTinyCount && res.skippedTinyCount > 0
+          ? ` (${res.skippedTinyCount} tiny/negative-savings skipped)`
+          : '';
       const lines: string[] = [
-        `Prune complete: ${res.pruned.length} pruned, ${res.skipped.length} skipped, ~${formatTokenCount(res.totalTokensSaved)} tokens saved.`,
+        `Prune complete: ${res.pruned.length} pruned, ${res.skipped.length} skipped${tinyNote}, ~${formatTokenCount(res.totalTokensSaved)} tokens saved.`,
       ];
       for (const p of res.pruned) {
+        const label = p.ref ? `ref ${p.ref}` : `seq ${p.seq}`;
         lines.push(
-          `  + seq ${p.seq} -> ${p.obsId} (${p.toolName}${p.target ? ` ${p.target}` : ''}): saved ~${formatTokenCount(p.tokensSaved ?? 0)} tok${p.note ? ` | note: ${p.note}` : ''}`,
+          `  + ${label} -> ${p.obsId} (${p.toolName}${p.target ? ` ${p.target}` : ''}): saved ~${formatTokenCount(p.tokensSaved ?? 0)} tok${p.note ? ` | note: ${p.note}` : ''}`,
         );
       }
       for (const s of res.skipped) {
-        lines.push(`  - skipped seq ${s.seq}: ${s.reason}`);
+        const label = s.ref ? `ref ${s.ref}` : s.callId ? `callId ${s.callId}` : `seq ${s.seq}`;
+        lines.push(`  - skipped ${label}: ${s.reason}`);
       }
       return { text: lines.join('\n'), isError: res.pruned.length === 0 };
     }

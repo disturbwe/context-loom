@@ -23,6 +23,10 @@ export interface ModelPricing {
   output: number;
   cacheRead: number;
   cacheWrite?: number;
+  /** Optional model total context window from local catalog or built-in specs */
+  contextWindowTokens?: number;
+  /** Optional model max input token limit from local catalog */
+  inputLimitTokens?: number;
   /** Optional long-context pricing tiers sorted ascending by minPromptTokens */
   tiers?: ModelPriceTier[];
   source: 'custom' | 'local_catalog' | 'builtin';
@@ -32,6 +36,8 @@ export interface ResolvedModelPrice {
   normalizedId: string;
   pricing: ModelPricing;
   effectiveCacheReadWeight: number;
+  contextWindowTokens?: number;
+  inputLimitTokens?: number;
 }
 
 export interface FxRateInfo {
@@ -88,15 +94,15 @@ const KNOWN_PROVIDER_PREFIXES = [
 ];
 
 const BUILTIN_MODELS: ReadonlyArray<Omit<ModelPricing, 'source'>> = [
-  // Google Gemini
-  { modelId: 'gemini-4-neon', provider: 'google', input: 3, output: 15, cacheRead: 0.15 },
-  { modelId: 'gemini-helium', provider: 'google', input: 1.5, output: 7.5, cacheRead: 0.075 },
-  { modelId: 'gemini-4-hydrogen', provider: 'google', input: 1.5, output: 7.5, cacheRead: 0.075 },
-  { modelId: 'gemini-4-carbon', provider: 'google', input: 4, output: 20, cacheRead: 0.2 },
-  { modelId: 'gemini-3.5-flash-lite', provider: 'google', input: 0.3, output: 2.5, cacheRead: 0.03 },
-  { modelId: 'gemini-2.5-pro', provider: 'google', input: 0.75, output: 3.75, cacheRead: 0.075 },
-  { modelId: 'gemini-2.5-flash', provider: 'google', input: 0.3, output: 2.5, cacheRead: 0.03 },
-  { modelId: 'gemini-2.5-flash-lite', provider: 'google', input: 0.1, output: 0.4, cacheRead: 0.01 },
+  // Google Gemini (1M+ nominal window)
+  { modelId: 'gemini-4-neon', provider: 'google', input: 3, output: 15, cacheRead: 0.15, contextWindowTokens: 1_048_576 },
+  { modelId: 'gemini-helium', provider: 'google', input: 1.5, output: 7.5, cacheRead: 0.075, contextWindowTokens: 1_048_576 },
+  { modelId: 'gemini-4-hydrogen', provider: 'google', input: 1.5, output: 7.5, cacheRead: 0.075, contextWindowTokens: 1_048_576 },
+  { modelId: 'gemini-4-carbon', provider: 'google', input: 4, output: 20, cacheRead: 0.2, contextWindowTokens: 1_048_576 },
+  { modelId: 'gemini-3.5-flash-lite', provider: 'google', input: 0.3, output: 2.5, cacheRead: 0.03, contextWindowTokens: 1_048_576 },
+  { modelId: 'gemini-2.5-pro', provider: 'google', input: 0.75, output: 3.75, cacheRead: 0.075, contextWindowTokens: 1_048_576 },
+  { modelId: 'gemini-2.5-flash', provider: 'google', input: 0.3, output: 2.5, cacheRead: 0.03, contextWindowTokens: 1_048_576 },
+  { modelId: 'gemini-2.5-flash-lite', provider: 'google', input: 0.1, output: 0.4, cacheRead: 0.01, contextWindowTokens: 1_048_576 },
 
   // OpenAI
   {
@@ -106,6 +112,7 @@ const BUILTIN_MODELS: ReadonlyArray<Omit<ModelPricing, 'source'>> = [
     output: 40,
     cacheRead: 0.4,
     cacheWrite: 10,
+    contextWindowTokens: 1_050_000,
     tiers: [{ minPromptTokens: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }],
   },
   {
@@ -115,6 +122,7 @@ const BUILTIN_MODELS: ReadonlyArray<Omit<ModelPricing, 'source'>> = [
     output: 40,
     cacheRead: 0.4,
     cacheWrite: 10,
+    contextWindowTokens: 1_050_000,
     tiers: [{ minPromptTokens: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }],
   },
   {
@@ -124,6 +132,7 @@ const BUILTIN_MODELS: ReadonlyArray<Omit<ModelPricing, 'source'>> = [
     output: 10,
     cacheRead: 0.1,
     cacheWrite: 2.5,
+    contextWindowTokens: 1_050_000,
     tiers: [{ minPromptTokens: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }],
   },
   {
@@ -132,17 +141,18 @@ const BUILTIN_MODELS: ReadonlyArray<Omit<ModelPricing, 'source'>> = [
     input: 2.5,
     output: 15,
     cacheRead: 0.25,
+    contextWindowTokens: 1_050_000,
     tiers: [{ minPromptTokens: 272_000, input: 5, output: 22.5, cacheRead: 0.5 }],
   },
-  { modelId: 'gpt-5.4-mini', provider: 'openai', input: 0.75, output: 4.5, cacheRead: 0.075 },
-  { modelId: 'gpt-5.4-nano', provider: 'openai', input: 0.2, output: 1.25, cacheRead: 0.02 },
-  { modelId: 'gpt-5.3-codex', provider: 'openai', input: 1.75, output: 14, cacheRead: 0.175 },
+  { modelId: 'gpt-5.4-mini', provider: 'openai', input: 0.75, output: 4.5, cacheRead: 0.075, contextWindowTokens: 400_000 },
+  { modelId: 'gpt-5.4-nano', provider: 'openai', input: 0.2, output: 1.25, cacheRead: 0.02, contextWindowTokens: 400_000 },
+  { modelId: 'gpt-5.3-codex', provider: 'openai', input: 1.75, output: 14, cacheRead: 0.175, contextWindowTokens: 400_000 },
 
   // Anthropic
-  { modelId: 'claude-opus-5-5', provider: 'anthropic', input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
-  { modelId: 'claude-sonnet-5-5', provider: 'anthropic', input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
-  { modelId: 'claude-opus-4-6', provider: 'anthropic', input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
-  { modelId: 'claude-sonnet-4-6', provider: 'anthropic', input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+  { modelId: 'claude-opus-5-5', provider: 'anthropic', input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5, contextWindowTokens: 1_000_000 },
+  { modelId: 'claude-sonnet-5-5', provider: 'anthropic', input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5, contextWindowTokens: 1_000_000 },
+  { modelId: 'claude-opus-4-6', provider: 'anthropic', input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25, contextWindowTokens: 1_000_000 },
+  { modelId: 'claude-sonnet-4-6', provider: 'anthropic', input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, contextWindowTokens: 1_000_000 },
 
   // DeepSeek
   { modelId: 'deepseek-chat', provider: 'deepseek', input: 0.27, output: 1.1, cacheRead: 0.07 },
@@ -220,11 +230,35 @@ function isNonNegativeNumber(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
+function isPositiveNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0;
+}
+
+function extractLimits(entry: Record<string, unknown>): {
+  contextWindowTokens?: number;
+  inputLimitTokens?: number;
+} {
+  const limitObj =
+    entry.limit && typeof entry.limit === 'object' ? (entry.limit as Record<string, unknown>) : undefined;
+  const contextWindowTokens = isPositiveNumber(limitObj?.context)
+    ? Math.floor(limitObj.context)
+    : isPositiveNumber(entry.contextWindowTokens)
+      ? Math.floor(entry.contextWindowTokens)
+      : undefined;
+  const inputLimitTokens = isPositiveNumber(limitObj?.input)
+    ? Math.floor(limitObj.input)
+    : isPositiveNumber(entry.inputLimitTokens)
+      ? Math.floor(entry.inputLimitTokens)
+      : undefined;
+  return { contextWindowTokens, inputLimitTokens };
+}
+
 function parseCostEntry(
   modelId: string,
   rawCost: unknown,
   source: ModelPricing['source'],
   provider?: string,
+  limits?: { contextWindowTokens?: number; inputLimitTokens?: number },
 ): ModelPricing | undefined {
   if (!rawCost || typeof rawCost !== 'object') return undefined;
   const c = rawCost as Record<string, unknown>;
@@ -306,6 +340,8 @@ function parseCostEntry(
     output,
     cacheRead,
     cacheWrite,
+    contextWindowTokens: limits?.contextWindowTokens,
+    inputLimitTokens: limits?.inputLimitTokens,
     tiers: tiers.length > 0 ? tiers : undefined,
     source,
   };
@@ -325,7 +361,13 @@ function loadCustomPricingFile(filePath: string): Map<string, ModelPricing> {
       const costObj = obj.cost && typeof obj.cost === 'object' ? obj.cost : obj;
       const norm = normalizeModelId(key);
       if (!norm) continue;
-      const parsed = parseCostEntry(norm, costObj, 'custom', typeof obj.provider === 'string' ? obj.provider : undefined);
+      const parsed = parseCostEntry(
+        norm,
+        costObj,
+        'custom',
+        typeof obj.provider === 'string' ? obj.provider : undefined,
+        extractLimits(obj),
+      );
       if (parsed) {
         out.set(norm, parsed);
         // Also keep exact lowercased key if different
@@ -362,7 +404,7 @@ function loadLocalModelsDevCatalog(filePath: string): Map<string, ModelPricing> 
         if (!norm) continue;
         const existingRank = priority.get(norm) ?? -1;
         if (existingRank >= rank) continue;
-        const parsed = parseCostEntry(norm, e.cost, 'local_catalog', provName);
+        const parsed = parseCostEntry(norm, e.cost, 'local_catalog', provName, extractLimits(e));
         if (parsed) {
           out.set(norm, parsed);
           priority.set(norm, rank);
@@ -483,6 +525,8 @@ export function createPricingCatalog(options: PricingCatalogOptions = {}): Prici
       normalizedId: norm || found.modelId,
       pricing: found,
       effectiveCacheReadWeight,
+      contextWindowTokens: found.contextWindowTokens,
+      inputLimitTokens: found.inputLimitTokens,
     };
   };
 
@@ -497,6 +541,18 @@ export function createPricingCatalog(options: PricingCatalogOptions = {}): Prici
       localCatalogCount: localMap.size,
     },
   };
+}
+
+let cachedDefaultCatalog: PricingCatalog | undefined;
+
+/**
+ * Lazy singleton default pricing catalog (zero repeated disk IO on hot request paths).
+ */
+export function getDefaultPricingCatalog(): PricingCatalog {
+  if (!cachedDefaultCatalog) {
+    cachedDefaultCatalog = createPricingCatalog();
+  }
+  return cachedDefaultCatalog;
 }
 
 export function formatMoney(

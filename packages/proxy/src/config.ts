@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_CONFIG, resolveDefaultDataDir, type ContextLoomConfig } from '@context-loom/core';
+import {
+  DEFAULT_CONFIG,
+  getDefaultPricingCatalog,
+  normalizeModelId,
+  resolveDefaultDataDir,
+  type ContextLoomConfig,
+  type PricingCatalog,
+} from '@context-loom/core';
 
 export interface ModelOverrideConfig {
   contextWindowTokens?: number;
@@ -30,9 +37,22 @@ export interface ProxyGatewayConfig {
 }
 
 export const DEFAULT_MODEL_OVERRIDES: Record<string, ModelOverrideConfig> = {
+  // OpenAI (hold 272K tier-cliff line)
   'gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
   'codex/gpt-6.3-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
-  'gpt-6.2-sol': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 28_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'gpt-6.2-astra': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'gpt-6.2-sol': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'gpt-5.4': { contextWindowTokens: 272_000, softWatermarkRatio: 0.62, epochMinSavingsTokens: 30_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+
+  // Google Gemini (conservative 512K effective window & 100K nudge floor; keeps legacy suffix keys)
+  'gemini-4-neon': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-carbon': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-helium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-4-hydrogen': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-3.8-flash': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-3.5-flash': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-2.5-pro': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+  'gemini-2.5-flash': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
   'gemini-4-neon-high': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
   'gemini-4-neon-xhigh': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 35_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
   'gemini-4-neon-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
@@ -54,6 +74,10 @@ export const DEFAULT_MODEL_OVERRIDES: Record<string, ModelOverrideConfig> = {
   'gemini-3.8-flash-medium': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
   'gemini-3.8-flash-low': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
   'gemini-flash-worker-agy': { contextWindowTokens: 512_000, softWatermarkRatio: 0.58, epochMinSavingsTokens: 32_000, nudgeCompressibleTokens: 100_000, nudgeGrowthTokens: 45_000 },
+
+  // Anthropic Claude
+  'claude-opus-5-5': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
+  'claude-sonnet-5-5': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
   'claude-opus-5-5-high': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
   'claude-opus-5-5-medium': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
   'claude-opus-5-5-low': { contextWindowTokens: 200_000, softWatermarkRatio: 0.65, epochMinSavingsTokens: 24_000, nudgeCompressibleTokens: 60_000, nudgeGrowthTokens: 30_000 },
@@ -117,26 +141,77 @@ function findMatchingModelEntry(
   model?: string,
 ): { key: string; override: ModelOverrideConfig } | undefined {
   if (!model) return undefined;
+  // 1. Exact raw key match (preserves explicit user keys like "codex/gpt-6.3-astra")
   const exact = models[model];
   if (exact) return { key: model, override: exact };
-  let best: { key: string; override: ModelOverrideConfig } | undefined;
+
+  const rawLower = model.trim().toLowerCase();
+  const norm = normalizeModelId(model);
+
+  // 2. Exact lowercased raw match or exact normalized match (strips provider prefix & effort suffix)
+  let exactNormMatch: { key: string; override: ModelOverrideConfig } | undefined;
   for (const [key, override] of Object.entries(models)) {
-    if (model.includes(key) && (!best || key.length > best.key.length)) {
-      best = { key, override };
+    const keyLower = key.trim().toLowerCase();
+    if (keyLower === rawLower) return { key, override };
+    if (norm && keyLower === norm && !exactNormMatch) {
+      exactNormMatch = { key, override };
     }
   }
-  return best;
+  if (exactNormMatch) return exactNormMatch;
+
+  // 3. Longest prefix match against normalized id (or raw lowercased id)
+  let bestPrefix: { key: string; override: ModelOverrideConfig } | undefined;
+  for (const [key, override] of Object.entries(models)) {
+    const keyLower = key.trim().toLowerCase();
+    if (
+      (norm && norm.startsWith(keyLower)) ||
+      rawLower.startsWith(keyLower)
+    ) {
+      if (!bestPrefix || keyLower.length > bestPrefix.key.length) {
+        bestPrefix = { key, override };
+      }
+    }
+  }
+  if (bestPrefix) return bestPrefix;
+
+  // 4. Fallback substring match (longest key wins)
+  let bestSub: { key: string; override: ModelOverrideConfig } | undefined;
+  for (const [key, override] of Object.entries(models)) {
+    const keyLower = key.trim().toLowerCase();
+    if (rawLower.includes(keyLower) && (!bestSub || keyLower.length > bestSub.key.length)) {
+      bestSub = { key, override };
+    }
+  }
+  return bestSub;
+}
+
+function applyFallbackOverride(
+  merged: Partial<ContextLoomConfig>,
+  cfgEngine: Partial<ContextLoomConfig>,
+  fallback: ModelOverrideConfig,
+): void {
+  for (const field of MODEL_OVERRIDE_KEYS) {
+    const fallbackVal = fallback[field];
+    if (fallbackVal === undefined) continue;
+    const engineVal = cfgEngine[field];
+    const isCustomEngineOverride = engineVal !== undefined && engineVal !== DEFAULT_CONFIG[field];
+    if (!isCustomEngineOverride) {
+      merged[field] = fallbackVal;
+    }
+  }
 }
 
 /**
  * Resolve the effective per-request engine config by merging `cfg.engine`, matching
  * `cfg.models` overrides (`contextWindowTokens`, `softWatermarkRatio`,
- * `hardWatermarkRatio`, `epochMinSavingsTokens`), and `anthropic-beta: context-1m` headers.
+ * `hardWatermarkRatio`, `epochMinSavingsTokens`, `nudgeCompressibleTokens`, `nudgeGrowthTokens`),
+ * automatic pricing-catalog window fallback for unconfigured future models, and `anthropic-beta: context-1m`.
  */
 export function resolveModelEngineConfig(
   cfg: ProxyGatewayConfig,
   model?: string,
   headers?: Record<string, string | string[] | undefined> | string | string[],
+  catalog?: PricingCatalog,
 ): Partial<ContextLoomConfig> {
   const merged: Partial<ContextLoomConfig> = { ...cfg.engine };
 
@@ -151,6 +226,30 @@ export function resolveModelEngineConfig(
       const isCustomEngineOverride = engineVal !== undefined && engineVal !== DEFAULT_CONFIG[field];
       if (isCustomModelOverride || !isCustomEngineOverride) {
         merged[field] = modelVal;
+      }
+    }
+  } else if (model) {
+    // Automatic catalog fallback: prevent future large-window or tiered models from dropping back to 200K.
+    const resolvedPrice = (catalog ?? getDefaultPricingCatalog()).resolve(model);
+    if (resolvedPrice) {
+      const firstTier = resolvedPrice.pricing.tiers?.[0];
+      if (firstTier && firstTier.minPromptTokens > 0) {
+        const tierCap = Math.min(firstTier.minPromptTokens, 512_000);
+        applyFallbackOverride(merged, cfg.engine, {
+          contextWindowTokens: tierCap,
+          softWatermarkRatio: 0.62,
+          epochMinSavingsTokens: 30_000,
+          nudgeCompressibleTokens: tierCap >= 400_000 ? 100_000 : 60_000,
+          nudgeGrowthTokens: tierCap >= 400_000 ? 45_000 : 30_000,
+        });
+      } else if ((resolvedPrice.contextWindowTokens ?? 0) >= 512_000) {
+        applyFallbackOverride(merged, cfg.engine, {
+          contextWindowTokens: 512_000,
+          softWatermarkRatio: 0.58,
+          epochMinSavingsTokens: 35_000,
+          nudgeCompressibleTokens: 100_000,
+          nudgeGrowthTokens: 45_000,
+        });
       }
     }
   }

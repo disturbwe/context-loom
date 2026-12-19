@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { extractMutatedFilePaths } from './metrics.js';
 import type { LoomStore, ObservationMeta } from './store.js';
 import { estimateMessageTokens, estimateTextTokens, formatTokenCount } from './tokens.js';
 import type {
@@ -7,12 +8,75 @@ import type {
   ContextLoomConfig,
   ImagePart,
   MaskEpochResult,
+  NoiseTag,
   PrunableOutputMeta,
   PruneEntryResult,
   PruneRequest,
   PruneResult,
   ToolResultPart,
 } from './types.js';
+
+const MIN_PRUNE_TOKENS = 200;
+
+const READ_TOOL_NAMES = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'read',
+  'cat',
+]);
+
+const LOG_TOOL_NAMES = new Set([
+  'run_command',
+  'bash',
+  'sh',
+  'shell',
+  'exec',
+  'grep_search',
+  'grep',
+  'ripgrep',
+  'rg',
+  'find_by_name',
+  'find',
+  'glob',
+  'list_dir',
+  'ls',
+  'search_files',
+  'search',
+]);
+
+const NOISE_WEIGHTS: Record<NoiseTag, number> = {
+  stale: 2.5,
+  log: 1.6,
+  other: 1.0,
+  code: 0.7,
+};
+
+function normalizePathKey(raw: string): string {
+  const normalized = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  return normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
+}
+
+function parsePruneRef(rawRef: string): { seq?: number; slot?: number; callId?: string } {
+  const trimmed = rawRef.trim();
+  if (!trimmed) return {};
+  const slotMatch = /^(\d+)#(\d+)$/.exec(trimmed);
+  if (slotMatch) {
+    const seq = Number.parseInt(slotMatch[1]!, 10);
+    const slot = Number.parseInt(slotMatch[2]!, 10);
+    if (Number.isInteger(seq) && Number.isInteger(slot) && slot >= 1) {
+      return { seq, slot };
+    }
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const seq = Number.parseInt(trimmed, 10);
+    if (Number.isInteger(seq)) {
+      return { seq };
+    }
+  }
+  return { callId: trimmed };
+}
 
 function computeImageSig(images?: readonly ImagePart[]): string {
   if (!images || images.length === 0) return '';
@@ -772,9 +836,9 @@ export function applyEpochObservationMasking(
 }
 
 /**
- * List the heaviest unarchived tool outputs in the conversation (excluding exempt tools and
- * protected guidance/persona/skill/memory files) so the model can choose exact `seq` targets
- * to prune with `ctx_prune` or fold with `ctx_fold`.
+ * List the heaviest unarchived tool outputs individually (with stable `ref` like `7#2` for parallel calls
+ * and Chroma Context Rot `noiseTag` priority weighting) so the model can precisely offload stale copies
+ * and noisy logs with `ctx_prune` without disturbing active sibling files.
  */
 export function listTopPrunableOutputs(
   sessionId: string,
@@ -788,13 +852,27 @@ export function listTopPrunableOutputs(
   const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
   const callTargets = new Map<string, string>();
   const callFullPaths = new Map<string, string>();
+  const callMsgIdx = new Map<string, number>();
+  const lastReadMsgIdxByPath = new Map<string, number>();
+  const lastMutateMsgIdxByPath = new Map<string, number>();
 
-  for (const msg of messages) {
+  for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
+    const msg = messages[msgIdx]!;
     for (const p of msg.parts) {
-      if (p.type === 'tool_call' && p.callId) {
-        const info = extractCallTargetInfo(p.argsJson);
+      if (p.type !== 'tool_call') continue;
+      const lowerName = p.name.trim().toLowerCase();
+      const info = extractCallTargetInfo(p.argsJson);
+      if (p.callId) {
         if (info.concise) callTargets.set(p.callId, info.concise);
         if (info.fullPath) callFullPaths.set(p.callId, info.fullPath);
+        callMsgIdx.set(p.callId, msgIdx);
+      }
+      if (READ_TOOL_NAMES.has(lowerName) && info.fullPath) {
+        lastReadMsgIdxByPath.set(normalizePathKey(info.fullPath), msgIdx);
+      }
+      const mutatedPaths = extractMutatedFilePaths(p.name, p.argsJson);
+      for (const mp of mutatedPaths) {
+        lastMutateMsgIdxByPath.set(mp, msgIdx);
       }
     }
   }
@@ -804,16 +882,37 @@ export function listTopPrunableOutputs(
     existingByObsId.set(obs.obsId, obs);
   }
 
-  const out: PrunableOutputMeta[] = [];
-  for (const msg of messages) {
-    if (msg.protected || msg.kind === 'folded_block') continue;
-    let msgTok = 0;
-    let firstTool = '';
-    let firstTarget: string | undefined;
-    let anyErr = false;
+  const classifyNoiseTag = (
+    toolName: string,
+    fullPath: string | undefined,
+    originMsgIdx: number,
+  ): NoiseTag => {
+    const lower = toolName.trim().toLowerCase();
+    if (READ_TOOL_NAMES.has(lower)) {
+      if (fullPath) {
+        const key = normalizePathKey(fullPath);
+        const laterRead = (lastReadMsgIdxByPath.get(key) ?? -1) > originMsgIdx;
+        const laterMutate = (lastMutateMsgIdxByPath.get(key) ?? -1) > originMsgIdx;
+        if (laterRead || laterMutate) return 'stale';
+      }
+      return 'code';
+    }
+    if (LOG_TOOL_NAMES.has(lower)) return 'log';
+    return 'other';
+  };
 
-    for (const part of msg.parts) {
-      if (part.type !== 'tool_result' || part.maskedObsId) continue;
+  const out: PrunableOutputMeta[] = [];
+  for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
+    const msg = messages[msgIdx]!;
+    if (msg.protected || msg.kind === 'folded_block') continue;
+    const toolParts = msg.parts.filter((p): p is ToolResultPart => p.type === 'tool_result');
+    const siblingCount = toolParts.length;
+    if (siblingCount === 0) continue;
+
+    for (let idx = 0; idx < toolParts.length; idx++) {
+      const part = toolParts[idx]!;
+      const slot = idx + 1;
+      if (part.maskedObsId) continue;
       const lower = part.name.toLowerCase();
       if (exemptTools.has(lower) || lower.startsWith('ctx_') || lower.includes('__ctx_')) continue;
       const fullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
@@ -840,33 +939,41 @@ export function listTopPrunableOutputs(
 
       const inlineImgs = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
       const tok = estimateTextTokens(part.content) + inlineImgs * 1_250;
-      if (tok <= 0) continue;
-      msgTok += tok;
-      if (!firstTool) {
-        firstTool = part.name;
-        firstTarget = target;
-      }
-      if (part.isError) anyErr = true;
-    }
+      if (tok < minTokens || tok <= 0) continue;
 
-    if (firstTool && msgTok >= minTokens) {
+      const originMsgIdx = (part.callId ? callMsgIdx.get(part.callId) : undefined) ?? msgIdx;
+      const noiseTag = classifyNoiseTag(part.name, fullPath, originMsgIdx);
+      const ref = siblingCount > 1 ? `${msg.seq}#${slot}` : `${msg.seq}`;
+
       out.push({
         seq: msg.seq,
-        toolName: firstTool,
-        target: firstTarget,
-        tokens: msgTok,
-        isError: anyErr || undefined,
+        callId: part.callId ?? '',
+        slot,
+        siblingCount,
+        ref,
+        noiseTag,
+        toolName: part.name,
+        target,
+        tokens: tok,
+        isError: part.isError || undefined,
       });
     }
   }
 
-  out.sort((a, b) => b.tokens - a.tokens);
+  out.sort((a, b) => {
+    const scoreDiff = b.tokens * NOISE_WEIGHTS[b.noiseTag] - a.tokens * NOISE_WEIGHTS[a.noiseTag];
+    if (scoreDiff !== 0) return scoreDiff;
+    if (b.tokens !== a.tokens) return b.tokens - a.tokens;
+    if (a.seq !== b.seq) return a.seq - b.seq;
+    return a.slot - b.slot;
+  });
   return out.slice(0, Math.max(1, limit));
 }
 
 /**
- * Model-driven lightweight observation pruning (`ctx_prune`), combining OpenCode DCP `discard` + `extract`
- * and Plan-Guided History Pruning while preserving 100% verbatim recall in SQLite FTS5.
+ * Model-driven lightweight observation pruning (`ctx_prune`), supporting exact per-output
+ * targeting (`ref: "7#2"`, `callId`, `seq`, or `throughSeq`), `extract` notes, and a hard
+ * minimum-net-savings guard to prevent tiny outputs from producing negative-savings stubs.
  */
 export function pruneObservations(
   sessionId: string,
@@ -881,6 +988,19 @@ export function pruneObservations(
   const callFullPaths = new Map<string, string>();
   const bySeq = new Map<number, CanonicalMessage>();
 
+  interface IndexedToolResult {
+    msg: CanonicalMessage;
+    part: ToolResultPart;
+    slot: number;
+    siblingCount: number;
+    ref: string;
+    key: string;
+  }
+  const allIndexed: IndexedToolResult[] = [];
+  const indexedByCallId = new Map<string, IndexedToolResult>();
+  const indexedByRef = new Map<string, IndexedToolResult>();
+  const indexedBySeq = new Map<number, IndexedToolResult[]>();
+
   for (const msg of messages) {
     bySeq.set(msg.seq, msg);
     for (const p of msg.parts) {
@@ -890,150 +1010,383 @@ export function pruneObservations(
         if (info.fullPath) callFullPaths.set(p.callId, info.fullPath);
       }
     }
+    const toolParts = msg.parts.filter((p): p is ToolResultPart => p.type === 'tool_result');
+    const siblingCount = toolParts.length;
+    const seqList: IndexedToolResult[] = [];
+    for (let idx = 0; idx < toolParts.length; idx++) {
+      const part = toolParts[idx]!;
+      const slot = idx + 1;
+      const ref = siblingCount > 1 ? `${msg.seq}#${slot}` : `${msg.seq}`;
+      const entry: IndexedToolResult = {
+        msg,
+        part,
+        slot,
+        siblingCount,
+        ref,
+        key: `${msg.seq}#${slot}`,
+      };
+      allIndexed.push(entry);
+      seqList.push(entry);
+      indexedByRef.set(`${msg.seq}#${slot}`, entry);
+      if (part.callId) indexedByCallId.set(part.callId, entry);
+    }
+    if (seqList.length > 0) indexedBySeq.set(msg.seq, seqList);
   }
 
-  const keepSet = new Set((req.keepSeqs ?? []).filter((n) => Number.isInteger(n)));
-  const noteBySeq = new Map<number, string | undefined>();
-  const explicitSeqs = new Set<number>();
-
-  for (const s of req.seqs ?? []) {
-    if (Number.isInteger(s)) {
-      explicitSeqs.add(s);
-      if (!noteBySeq.has(s)) noteBySeq.set(s, undefined);
+  // Keep filters
+  const keepSeqSet = new Set((req.keepSeqs ?? []).filter((n) => Number.isInteger(n)));
+  const keepKeySet = new Set<string>();
+  const keepCallIdSet = new Set(
+    (req.keepCallIds ?? []).filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
+  );
+  for (const rawRef of req.keepRefs ?? []) {
+    if (typeof rawRef !== 'string') continue;
+    const parsed = parsePruneRef(rawRef);
+    if (parsed.seq !== undefined && parsed.slot !== undefined) {
+      keepKeySet.add(`${parsed.seq}#${parsed.slot}`);
+    } else if (parsed.seq !== undefined) {
+      keepSeqSet.add(parsed.seq);
+    } else if (parsed.callId) {
+      keepCallIdSet.add(parsed.callId);
     }
   }
-  for (const item of req.items ?? []) {
-    if (item && Number.isInteger(item.seq)) {
-      explicitSeqs.add(item.seq);
-      const trimmed = typeof item.note === 'string' && item.note.trim() ? item.note.trim() : undefined;
-      noteBySeq.set(item.seq, trimmed);
-    }
-  }
 
-  const targetSeqs = new Set<number>(explicitSeqs);
-  if (typeof req.throughSeq === 'number' && Number.isInteger(req.throughSeq)) {
-    for (const msg of messages) {
-      if (msg.seq <= req.throughSeq && !keepSet.has(msg.seq) && !msg.protected && msg.kind !== 'folded_block') {
-        if (msg.parts.some((p) => p.type === 'tool_result' && !p.maskedObsId)) {
-          targetSeqs.add(msg.seq);
-        }
-      }
-    }
-  }
+  const isKept = (entry: IndexedToolResult): boolean =>
+    keepSeqSet.has(entry.msg.seq) ||
+    keepKeySet.has(entry.key) ||
+    Boolean(entry.part.callId && keepCallIdSet.has(entry.part.callId));
 
+  // Explicit target resolution (preserves per-result precision and avoids sibling collateral damage)
+  const explicitEntries = new Map<string, { entry: IndexedToolResult; note?: string; label?: string }>();
   const pruned: PruneEntryResult[] = [];
   const skipped: PruneEntryResult[] = [];
   let totalTokensSaved = 0;
+  let skippedTinyCount = 0;
 
-  const sortedSeqs = [...targetSeqs].sort((a, b) => a - b);
-  store.runInTransaction(() => {
-    for (const seq of sortedSeqs) {
-      const isExplicit = explicitSeqs.has(seq);
-      if (keepSet.has(seq)) {
-        if (isExplicit) skipped.push({ status: 'skipped', seq, reason: 'Excluded via keepSeqs' });
-        continue;
+  const addExplicitEntry = (entry: IndexedToolResult, note?: string, label?: string): void => {
+    const prev = explicitEntries.get(entry.key);
+    if (!prev) {
+      explicitEntries.set(entry.key, { entry, note, label });
+    } else if (note !== undefined) {
+      explicitEntries.set(entry.key, { entry, note, label: label ?? prev.label });
+    }
+  };
+
+  const addExplicitSeq = (seq: number, note?: string): void => {
+    const msg = bySeq.get(seq);
+    if (!msg) {
+      skipped.push({ status: 'skipped', seq, ref: String(seq), reason: 'Message seq not found in active timeline' });
+      return;
+    }
+    if (msg.protected) {
+      skipped.push({ status: 'skipped', seq, ref: String(seq), reason: 'Cannot prune protected active user turn' });
+      return;
+    }
+    const entries = indexedBySeq.get(seq);
+    if (!entries || entries.length === 0) {
+      skipped.push({
+        status: 'skipped',
+        seq,
+        ref: String(seq),
+        reason: 'Message has no tool outputs (use ctx_fold for prose turns)',
+      });
+      return;
+    }
+    for (const e of entries) {
+      addExplicitEntry(e, note, e.ref);
+    }
+  };
+
+  const addExplicitRefOrCallId = (
+    raw: { ref?: string; callId?: string; seq?: number },
+    note?: string,
+  ): void => {
+    if (typeof raw.callId === 'string' && raw.callId.trim()) {
+      const cid = raw.callId.trim();
+      const entry = indexedByCallId.get(cid);
+      if (!entry) {
+        skipped.push({
+          status: 'skipped',
+          seq: raw.seq ?? -1,
+          callId: cid,
+          ref: raw.ref ?? cid,
+          reason: `Tool callId "${cid}" not found in active timeline`,
+        });
+        return;
       }
-      const msg = bySeq.get(seq);
-      if (!msg) {
-        skipped.push({ status: 'skipped', seq, reason: 'Message seq not found in active timeline' });
+      addExplicitEntry(entry, note, entry.ref);
+      return;
+    }
+
+    if (typeof raw.ref === 'string' && raw.ref.trim()) {
+      const parsed = parsePruneRef(raw.ref);
+      if (parsed.seq !== undefined && parsed.slot !== undefined) {
+        const entry = indexedByRef.get(`${parsed.seq}#${parsed.slot}`);
+        if (!entry) {
+          skipped.push({
+            status: 'skipped',
+            seq: parsed.seq,
+            slot: parsed.slot,
+            ref: raw.ref.trim(),
+            reason: `Tool output ref "${raw.ref.trim()}" not found in active timeline`,
+          });
+          return;
+        }
+        addExplicitEntry(entry, note, entry.ref);
+        return;
+      }
+      if (parsed.seq !== undefined) {
+        addExplicitSeq(parsed.seq, note);
+        return;
+      }
+      if (parsed.callId) {
+        const entry = indexedByCallId.get(parsed.callId);
+        if (!entry) {
+          skipped.push({
+            status: 'skipped',
+            seq: raw.seq ?? -1,
+            callId: parsed.callId,
+            ref: raw.ref.trim(),
+            reason: `Tool output ref/callId "${raw.ref.trim()}" not found in active timeline`,
+          });
+          return;
+        }
+        addExplicitEntry(entry, note, entry.ref);
+        return;
+      }
+    }
+
+    if (typeof raw.seq === 'number' && Number.isInteger(raw.seq)) {
+      addExplicitSeq(raw.seq, note);
+    }
+  };
+
+  for (const s of req.seqs ?? []) {
+    if (Number.isInteger(s)) addExplicitSeq(s, undefined);
+  }
+  for (const r of req.refs ?? []) {
+    if (typeof r === 'string' && r.trim()) addExplicitRefOrCallId({ ref: r }, undefined);
+  }
+  for (const cid of req.callIds ?? []) {
+    if (typeof cid === 'string' && cid.trim()) addExplicitRefOrCallId({ callId: cid }, undefined);
+  }
+  for (const item of req.items ?? []) {
+    if (!item || typeof item !== 'object') continue;
+    const trimmed = typeof item.note === 'string' && item.note.trim() ? item.note.trim() : undefined;
+    addExplicitRefOrCallId(item, trimmed);
+  }
+
+  // Merge bulk throughSeq candidates
+  interface PlannedTarget {
+    entry: IndexedToolResult;
+    note?: string;
+    isExplicit: boolean;
+  }
+  const planned = new Map<string, PlannedTarget>();
+  for (const [key, item] of explicitEntries) {
+    planned.set(key, { entry: item.entry, note: item.note, isExplicit: true });
+  }
+  if (typeof req.throughSeq === 'number' && Number.isInteger(req.throughSeq)) {
+    for (const entry of allIndexed) {
+      if (planned.has(entry.key)) continue;
+      if (entry.msg.seq > req.throughSeq) continue;
+      if (entry.msg.protected || entry.msg.kind === 'folded_block') continue;
+      if (entry.part.maskedObsId) continue;
+      if (isKept(entry)) continue;
+      planned.set(entry.key, { entry, isExplicit: false });
+    }
+  }
+
+  const sortedTargets = [...planned.values()].sort((a, b) => {
+    if (a.entry.msg.seq !== b.entry.msg.seq) return a.entry.msg.seq - b.entry.msg.seq;
+    return a.entry.slot - b.entry.slot;
+  });
+
+  store.runInTransaction(() => {
+    for (const target of sortedTargets) {
+      const { entry, note, isExplicit } = target;
+      const { msg, part, slot, ref } = entry;
+      const seq = msg.seq;
+
+      if (isKept(entry)) {
+        if (isExplicit) {
+          skipped.push({
+            status: 'skipped',
+            seq,
+            ref,
+            callId: part.callId || undefined,
+            slot,
+            toolName: part.name,
+            reason: 'Excluded via keepSeqs/keepRefs/keepCallIds',
+          });
+        }
         continue;
       }
       if (msg.protected) {
-        skipped.push({ status: 'skipped', seq, reason: 'Cannot prune protected active user turn' });
-        continue;
-      }
-      const toolParts = msg.parts.filter((p): p is ToolResultPart => p.type === 'tool_result');
-      if (toolParts.length === 0) {
         if (isExplicit) {
-          skipped.push({ status: 'skipped', seq, reason: 'Message has no tool outputs (use ctx_fold for prose turns)' });
+          skipped.push({
+            status: 'skipped',
+            seq,
+            ref,
+            callId: part.callId || undefined,
+            slot,
+            toolName: part.name,
+            reason: 'Cannot prune protected active user turn',
+          });
+        }
+        continue;
+      }
+      if (part.maskedObsId) {
+        if (isExplicit) {
+          skipped.push({
+            status: 'skipped',
+            seq,
+            ref,
+            callId: part.callId || undefined,
+            slot,
+            toolName: part.name,
+            reason: 'Already pruned',
+          });
         }
         continue;
       }
 
-      const note = noteBySeq.get(seq);
-      let prunedAnyInMsg = false;
-
-      for (const part of toolParts) {
-        if (part.maskedObsId) continue;
-        const lower = part.name.toLowerCase();
-        if (exemptTools.has(lower) || lower.startsWith('ctx_') || lower.includes('__ctx_')) {
-          if (isExplicit) {
-            skipped.push({ status: 'skipped', seq, toolName: part.name, reason: `Tool "${part.name}" is exempt from pruning` });
-          }
-          continue;
+      const lower = part.name.toLowerCase();
+      if (exemptTools.has(lower) || lower.startsWith('ctx_') || lower.includes('__ctx_')) {
+        if (isExplicit) {
+          skipped.push({
+            status: 'skipped',
+            seq,
+            ref,
+            callId: part.callId || undefined,
+            slot,
+            toolName: part.name,
+            reason: `Tool "${part.name}" is exempt from pruning`,
+          });
         }
-        const fullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
-        if (!isExplicit && isExemptPath(fullPath, exemptPathRegexes)) {
-          // Bulk throughSeq NEVER touches protected guidance/memory/skill files
-          continue;
-        }
-
-        const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
-        const inlineImgs = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
-        const origTokens = estimateTextTokens(part.content) + inlineImgs * 1_250;
-        if (!isExplicit && origTokens < 300) {
-          continue;
-        }
-
-        const obsId = deterministicObsId(
-          sessionId,
-          part.name,
-          part.content,
-          part.isError,
-          part.images,
-          callTarget,
-          part.rawVendor,
-        );
-
-        const summaryLine = note
-          ? `${part.name}${callTarget ? ` (${callTarget})` : ''}: ${note.replace(/\s+/g, ' ').slice(0, 220)}`
-          : summarizeObservationLine(
-              part.name,
-              part.content,
-              part.isError,
-              callTarget,
-              part.images?.length ?? 0,
-            );
-
-        const { archiveText, blobPath } = buildArchivePayloadForToolResult(part, store, false);
-        const stub = buildMaskStub(obsId, summaryLine, origTokens, blobPath);
-        const stubTokens = estimateTextTokens(stub) + (part.images?.length ?? 0) * 24;
-        const saved = Math.max(0, origTokens - stubTokens);
-
-        const obs: ArchivedObservation = {
-          obsId,
-          sessionId,
-          msgSeq: msg.seq,
-          toolName: part.name,
-          callId: part.callId ?? '',
-          summaryLine,
-          contentText: blobPath ? archiveText.slice(0, 16_000) : archiveText,
-          originalTokens: origTokens,
-          stubTokens,
-          blobPath,
-          createdAt: Date.now(),
-        };
-        store.saveObservation(obs);
-        prunedAnyInMsg = true;
-        totalTokensSaved += saved;
-        pruned.push({
-          status: 'pruned',
-          seq,
-          obsId,
-          toolName: part.name,
-          target: callTarget,
-          tokensSaved: saved,
-          note,
-        });
+        continue;
       }
 
-      if (!prunedAnyInMsg && isExplicit && !skipped.some((s) => s.seq === seq)) {
-        skipped.push({ status: 'skipped', seq, reason: 'Already pruned or nothing eligible to prune' });
+      const fullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
+      if (!isExplicit && isExemptPath(fullPath, exemptPathRegexes)) {
+        // Bulk throughSeq NEVER touches protected guidance/memory/skill files
+        continue;
       }
+
+      const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+      const inlineImgs = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
+      const origTokens = estimateTextTokens(part.content) + inlineImgs * 1_250;
+
+      // Hard anti-negative-savings floor: skip tiny outputs before allocating obsId/blobs
+      if (origTokens < MIN_PRUNE_TOKENS || (!isExplicit && origTokens < 300)) {
+        skippedTinyCount++;
+        if (isExplicit) {
+          skipped.push({
+            status: 'skipped',
+            seq,
+            ref,
+            callId: part.callId || undefined,
+            slot,
+            toolName: part.name,
+            target: callTarget,
+            reason: `Too small (${origTokens} tok < ${MIN_PRUNE_TOKENS} min) — skipped to avoid stub bloat`,
+          });
+        }
+        continue;
+      }
+
+      const obsId = deterministicObsId(
+        sessionId,
+        part.name,
+        part.content,
+        part.isError,
+        part.images,
+        callTarget,
+        part.rawVendor,
+      );
+
+      const summaryLine = note
+        ? `${part.name}${callTarget ? ` (${callTarget})` : ''}: ${note.replace(/\s+/g, ' ').slice(0, 220)}`
+        : summarizeObservationLine(
+            part.name,
+            part.content,
+            part.isError,
+            callTarget,
+            part.images?.length ?? 0,
+          );
+
+      // Estimate stub size before writing archive/blobs so we never commit negative savings
+      const previewStub = buildMaskStub(obsId, summaryLine, origTokens);
+      const previewStubTokens = estimateTextTokens(previewStub) + (part.images?.length ?? 0) * 24;
+      if (previewStubTokens >= origTokens) {
+        skippedTinyCount++;
+        if (isExplicit) {
+          skipped.push({
+            status: 'skipped',
+            seq,
+            ref,
+            callId: part.callId || undefined,
+            slot,
+            toolName: part.name,
+            target: callTarget,
+            reason: `Stub (${previewStubTokens} tok) >= original (${origTokens} tok) — skipped to avoid negative savings`,
+          });
+        }
+        continue;
+      }
+
+      const { archiveText, blobPath } = buildArchivePayloadForToolResult(part, store, false);
+      const stub = buildMaskStub(obsId, summaryLine, origTokens, blobPath);
+      const stubTokens = estimateTextTokens(stub) + (part.images?.length ?? 0) * 24;
+      if (stubTokens >= origTokens) {
+        skippedTinyCount++;
+        if (isExplicit) {
+          skipped.push({
+            status: 'skipped',
+            seq,
+            ref,
+            callId: part.callId || undefined,
+            slot,
+            toolName: part.name,
+            target: callTarget,
+            reason: `Stub (${stubTokens} tok) >= original (${origTokens} tok) — skipped to avoid negative savings`,
+          });
+        }
+        continue;
+      }
+
+      const saved = origTokens - stubTokens;
+      const obs: ArchivedObservation = {
+        obsId,
+        sessionId,
+        msgSeq: msg.seq,
+        toolName: part.name,
+        callId: part.callId ?? '',
+        summaryLine,
+        contentText: blobPath ? archiveText.slice(0, 16_000) : archiveText,
+        originalTokens: origTokens,
+        stubTokens,
+        blobPath,
+        createdAt: Date.now(),
+      };
+      store.saveObservation(obs);
+      totalTokensSaved += saved;
+      pruned.push({
+        status: 'pruned',
+        seq,
+        ref,
+        callId: part.callId || undefined,
+        slot,
+        obsId,
+        toolName: part.name,
+        target: callTarget,
+        tokensSaved: saved,
+        note,
+      });
     }
   });
 
   const discardCount = pruned.filter((p) => !p.note).length;
   const extractCount = pruned.filter((p) => Boolean(p.note)).length;
-  return { pruned, skipped, totalTokensSaved, discardCount, extractCount };
+  return { pruned, skipped, totalTokensSaved, discardCount, extractCount, skippedTinyCount };
 }

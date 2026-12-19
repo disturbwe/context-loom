@@ -4,12 +4,15 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ContextLoomEngine,
+  DEFAULT_CONFIG,
   computeMetricsReport,
   computeToolCallSignature,
   createLoomStore,
   executeLoomTool,
   formatMetricsReport,
+  listTopPrunableOutputs,
   openReadOnlyLoomStore,
+  pruneObservations,
   type CanonicalMessage,
 } from '../src/index.js';
 
@@ -1232,6 +1235,244 @@ describe('Metrics & Evaluation System', () => {
 
     const report = engine.getMetricsReport({ since: 'all' });
     expect(report.memory.redundantRereadCount).toBe(1);
+    store.close();
+  });
+
+  it('prunes a single parallel tool result by ref (7#2) or callId without touching siblings', async () => {
+    const store = await createLoomStore(makeTempDir());
+    const engine = new ContextLoomEngine(store, { autoMaskMode: 'manual' });
+    const body1 = 'file alpha line\n'.repeat(180);
+    const body2 = 'file beta line\n'.repeat(180);
+    const body3 = 'file gamma line\n'.repeat(180);
+
+    const messages: CanonicalMessage[] = [
+      { id: 'm1', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Read 3 files' }] },
+      {
+        id: 'm6',
+        seq: 6,
+        role: 'assistant',
+        kind: 'tool_call',
+        protected: false,
+        parts: [
+          { type: 'tool_call', callId: 'c1', name: 'read_file', argsJson: '{"Path":"/repo/alpha.ts"}' },
+          { type: 'tool_call', callId: 'c2', name: 'read_file', argsJson: '{"Path":"/repo/beta.ts"}' },
+          { type: 'tool_call', callId: 'c3', name: 'read_file', argsJson: '{"Path":"/repo/gamma.ts"}' },
+        ],
+      },
+      {
+        id: 'm7',
+        seq: 7,
+        role: 'tool',
+        kind: 'tool_observation',
+        protected: false,
+        parts: [
+          { type: 'tool_result', callId: 'c1', name: 'read_file', content: body1 },
+          { type: 'tool_result', callId: 'c2', name: 'read_file', content: body2 },
+          { type: 'tool_result', callId: 'c3', name: 'read_file', content: body3 },
+        ],
+      },
+      { id: 'm8', seq: 8, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Keep working' }] },
+    ];
+
+    const res = engine.prune('s-parallel', messages, { items: [{ ref: '7#2', note: 'beta summary' }] });
+    expect(res.pruned).toHaveLength(1);
+    expect(res.pruned[0]?.ref).toBe('7#2');
+    expect(res.pruned[0]?.callId).toBe('c2');
+    expect(res.pruned[0]?.slot).toBe(2);
+
+    const mat = engine.materialize('s-parallel', messages);
+    const toolMsg = mat.messages.find((m) => m.seq === 7)!;
+    const results = toolMsg.parts.filter((p): p is Extract<typeof p, { type: 'tool_result' }> => p.type === 'tool_result');
+    expect(results[0]?.maskedObsId).toBeUndefined();
+    expect(results[0]?.content).toBe(body1);
+    expect(results[1]?.maskedObsId).toBe(res.pruned[0]?.obsId);
+    expect(results[1]?.content).toContain('beta summary');
+    expect(results[2]?.maskedObsId).toBeUndefined();
+    expect(results[2]?.content).toBe(body3);
+
+    // Pruning by callId targets only c3 and keeps c1 intact
+    const resByCallId = pruneObservations('s-parallel', mat.messages, { callIds: ['c3'] }, store, DEFAULT_CONFIG);
+    expect(resByCallId.pruned).toHaveLength(1);
+    expect(resByCallId.pruned[0]?.callId).toBe('c3');
+    expect(resByCallId.pruned[0]?.ref).toBe('7#3');
+    const mat2 = engine.materialize('s-parallel', messages);
+    const results2 = mat2.messages
+      .find((m) => m.seq === 7)!
+      .parts.filter((p): p is Extract<typeof p, { type: 'tool_result' }> => p.type === 'tool_result');
+    expect(results2[0]?.maskedObsId).toBeUndefined();
+    expect(results2[1]?.maskedObsId).toBe(res.pruned[0]?.obsId);
+    expect(results2[2]?.maskedObsId).toBe(resByCallId.pruned[0]?.obsId);
+    store.close();
+  });
+
+  it('skips tiny tool outputs (<200 tok or stub >= original) to prevent negative-savings stubs', async () => {
+    const store = await createLoomStore(makeTempDir());
+    const engine = new ContextLoomEngine(store, { autoMaskMode: 'manual' });
+    const messages: CanonicalMessage[] = [
+      { id: 'm1', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Track steps' }] },
+      {
+        id: 'm2',
+        seq: 2,
+        role: 'assistant',
+        kind: 'tool_call',
+        protected: false,
+        parts: [{ type: 'tool_call', callId: 'c1', name: 'update_steps', argsJson: '{"steps":[]}' }],
+      },
+      {
+        id: 'm3',
+        seq: 3,
+        role: 'tool',
+        kind: 'tool_observation',
+        protected: false,
+        parts: [{ type: 'tool_result', callId: 'c1', name: 'update_steps', content: 'OK' }],
+      },
+      {
+        id: 'm4',
+        seq: 4,
+        role: 'assistant',
+        kind: 'tool_call',
+        protected: false,
+        parts: [{ type: 'tool_call', callId: 'c2', name: 'read_file', argsJson: '{"Path":"/repo/tiny.ts"}' }],
+      },
+      {
+        id: 'm5',
+        seq: 5,
+        role: 'tool',
+        kind: 'tool_observation',
+        protected: false,
+        parts: [{ type: 'tool_result', callId: 'c2', name: 'read_file', content: 'export const x = 1;\n'.repeat(12) }],
+      },
+      { id: 'm6', seq: 6, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Done' }] },
+    ];
+
+    const res = engine.prune('s-tiny', messages, { seqs: [3, 5] });
+    expect(res.pruned).toHaveLength(0);
+    expect(res.skippedTinyCount).toBe(2);
+    expect(res.totalTokensSaved).toBe(0);
+    expect(store.listObservationMetas('s-tiny')).toHaveLength(0);
+    store.close();
+  });
+
+  it('tags prunable outputs with stale/log/code and sorts by noise weight x size', async () => {
+    const store = await createLoomStore(makeTempDir());
+    const sameSizeBody = 'line content value\n'.repeat(180);
+    const slightlyBiggerActive = 'active source line\n'.repeat(210);
+    const messages: CanonicalMessage[] = [
+      { id: 'm1', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Debug' }] },
+      {
+        id: 'm2',
+        seq: 2,
+        role: 'assistant',
+        kind: 'tool_call',
+        protected: false,
+        parts: [
+          { type: 'tool_call', callId: 'c_stale', name: 'read_file', argsJson: '{"Path":"/repo/old.ts"}' },
+          { type: 'tool_call', callId: 'c_log', name: 'run_command', argsJson: '{"CommandLine":"npm test"}' },
+          { type: 'tool_call', callId: 'c_code', name: 'read_file', argsJson: '{"Path":"/repo/active.ts"}' },
+        ],
+      },
+      {
+        id: 'm3',
+        seq: 3,
+        role: 'tool',
+        kind: 'tool_observation',
+        protected: false,
+        parts: [
+          { type: 'tool_result', callId: 'c_stale', name: 'read_file', content: sameSizeBody },
+          { type: 'tool_result', callId: 'c_log', name: 'run_command', content: sameSizeBody },
+          { type: 'tool_result', callId: 'c_code', name: 'read_file', content: slightlyBiggerActive },
+        ],
+      },
+      {
+        id: 'm4',
+        seq: 4,
+        role: 'assistant',
+        kind: 'tool_call',
+        protected: false,
+        parts: [{ type: 'tool_call', callId: 'c_edit', name: 'edit_file', argsJson: '{"Path":"/repo/old.ts","Target":"a","Replacement":"b"}' }],
+      },
+      {
+        id: 'm5',
+        seq: 5,
+        role: 'tool',
+        kind: 'tool_observation',
+        protected: false,
+        parts: [{ type: 'tool_result', callId: 'c_edit', name: 'edit_file', content: 'edited' }],
+      },
+      { id: 'm6', seq: 6, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Continue' }] },
+    ];
+
+    const ranked = listTopPrunableOutputs('s-noise', messages, store, DEFAULT_CONFIG, 10, 200);
+    expect(ranked).toHaveLength(3);
+    expect(ranked[0]?.callId).toBe('c_stale');
+    expect(ranked[0]?.noiseTag).toBe('stale');
+    expect(ranked[0]?.ref).toBe('3#1');
+    expect(ranked[1]?.callId).toBe('c_log');
+    expect(ranked[1]?.noiseTag).toBe('log');
+    expect(ranked[1]?.ref).toBe('3#2');
+    expect(ranked[2]?.callId).toBe('c_code');
+    expect(ranked[2]?.noiseTag).toBe('code');
+    expect(ranked[2]?.ref).toBe('3#3');
+    store.close();
+  });
+
+  it('applies adaptive cooldown brake to non-urgent nudges after repeated recent in_window restores', async () => {
+    const store = await createLoomStore(makeTempDir());
+    const engine = new ContextLoomEngine(store, {
+      autoMaskMode: 'emergency',
+      contextWindowTokens: 200_000,
+      nudgeCompressibleTokens: 25_000,
+      nudgeGrowthTokens: 10_000,
+      softWatermarkRatio: 0.40,
+      hardWatermarkRatio: 0.85,
+    });
+    const bigBlock = 'data row for testing context growth\n'.repeat(2_000); // ~18K tok each
+    const msgs: CanonicalMessage[] = [
+      { id: 'm1', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Start' }] },
+      { id: 'm2', seq: 2, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c1', name: 'read_file', argsJson: '{"Path":"/repo/1.ts"}' }] },
+      { id: 'm3', seq: 3, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c1', name: 'read_file', content: bigBlock }] },
+      { id: 'm4', seq: 4, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c2', name: 'read_file', argsJson: '{"Path":"/repo/2.ts"}' }] },
+      { id: 'm5', seq: 5, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c2', name: 'read_file', content: bigBlock }] },
+      { id: 'm6', seq: 6, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Next' }] },
+    ];
+
+    // Trigger first nudge (prefers ctx_prune over ctx_fold)
+    const first = engine.materialize('s-brake', msgs);
+    expect(first.advisoryTier).toBe('mass');
+    expect(first.advisory).toContain('Prefer ctx_prune first');
+    expect(first.advisory).toContain('reserve ctx_fold');
+
+    // Prune both observations, then immediately restore both (2 recent in_window restores -> 1.75x brake)
+    const pruned = engine.prune('s-brake', msgs, { seqs: [3, 5] });
+    expect(pruned.pruned).toHaveLength(2);
+    const r1 = engine.classifyRecall('s-brake', pruned.pruned[0]!.obsId!, msgs, 1000, 250, { markRestored: true });
+    const r2 = engine.classifyRecall('s-brake', pruned.pruned[1]!.obsId!, msgs, 1000, 250, { markRestored: true });
+    expect(r1.classification).toBe('in_window');
+    expect(r2.classification).toBe('in_window');
+
+    // Grow by 12 messages and ~18K tokens (would pass normal minGap=10 & growth=10K, blocked by 1.75x -> minGap=18 & growth=17.5K)
+    const filler: CanonicalMessage[] = [];
+    for (let i = 7; i <= 16; i++) {
+      filler.push({
+        id: `m${i}`,
+        seq: i,
+        role: i % 2 === 0 ? 'assistant' : 'user',
+        kind: i % 2 === 0 ? 'assistant_text' : 'platform_envelope',
+        protected: false,
+        parts: [{ type: 'text', text: `step ${i}` }],
+      });
+    }
+    const grown: CanonicalMessage[] = [
+      ...msgs.slice(0, 5),
+      ...filler,
+      { id: 'm17', seq: 17, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c3', name: 'read_file', argsJson: '{"Path":"/repo/3.ts"}' }] },
+      { id: 'm18', seq: 18, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c3', name: 'read_file', content: bigBlock }] },
+      { id: 'm19', seq: 19, role: 'assistant', kind: 'tool_call', protected: false, parts: [{ type: 'tool_call', callId: 'c4', name: 'read_file', argsJson: '{"Path":"/repo/4.ts"}' }] },
+      { id: 'm20', seq: 20, role: 'tool', kind: 'tool_observation', protected: false, parts: [{ type: 'tool_result', callId: 'c4', name: 'read_file', content: bigBlock }] },
+      { id: 'm21', seq: 21, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Continue' }] },
+    ];
+    const braked = engine.materialize('s-brake', grown);
+    expect(braked.advisoryTier).toBeUndefined();
     store.close();
   });
 });

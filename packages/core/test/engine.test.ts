@@ -1289,8 +1289,8 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     // Advisory lists heavy prunable seqs (seq 5, 7, 9) and NEVER suggests pruning AGENTS.md (seq 3)!
     const statusText = engine.formatStatus('s_manual', msgs, true);
     expect(statusText).toContain('mode=emergency');
-    expect(statusText).toContain('seq 5');
-    expect(statusText).toContain('seq 7');
+    expect(statusText).toContain('ref 5 [log]');
+    expect(statusText).toContain('ref 7 [code]');
     expect(statusText).not.toContain('AGENTS.md');
 
     // 2. Model calls ctx_prune: pure discard on seq 5 + 1-line distilled extract on seq 7 + immediate hot-window prune on seq 9!

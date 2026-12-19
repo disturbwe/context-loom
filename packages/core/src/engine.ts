@@ -89,6 +89,8 @@ interface SessionMemoryTracker {
   detectedHostSummaryKeys: Set<string>;
   hostSummarySeqs: number[];
   hostSummaryTimestamps: number[];
+  earlyRestoreCount: number;
+  lastEarlyRestoreMsgSeq: number;
 }
 
 function summarizeSpanPreview(slice: readonly CanonicalMessage[]): string {
@@ -282,33 +284,45 @@ function buildStructuredAdvisory(params: {
   const pct = (watermarkRatio * 100).toFixed(0);
   const header =
     tier === 'hard'
-      ? `URGENT Cleanup Required — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Offload consumed outputs with ctx_prune or fold completed spans with ctx_fold NOW before hitting >=88% emergency archival / host compaction.`
-      : `Cleanup Recommended — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Cleaning up consumed outputs now keeps attention sharp, saves tokens, and prevents irreversible host compaction later. Everything pruned or folded is archived verbatim in SQLite (recoverable via ctx_search / ctx_restore).`;
+      ? `URGENT Cleanup Required — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Offload consumed outputs with ctx_prune first (or fold thoroughly finished spans with ctx_fold) NOW before hitting >=88% emergency archival / host compaction.`
+      : `Cleanup Recommended — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Prefer ctx_prune first (extract a 1-line note or discard stale/noisy outputs) to keep your reasoning intact; reserve ctx_fold for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Everything archived stays verbatim in SQLite (ctx_search / ctx_restore).`;
 
   const lines: string[] = [header];
 
   if (topPrunable.length > 0) {
-    lines.push('\nHeavy prunable tool outputs (fast, no summary needed — call ctx_prune):');
+    lines.push('\n1) Preferred — Heavy prunable tool outputs (ctx_prune, ordered by noise/staleness × size):');
     const shown = topPrunable.slice(0, 6);
     for (const h of shown) {
       lines.push(
-        `  - seq ${h.seq} ${h.toolName}${h.target ? `(${h.target})` : ''}${h.isError ? ' [ERR]' : ''} ~${formatTokenCount(h.tokens)}`,
+        `  - ref ${h.ref} [${h.noiseTag}] ${h.toolName}${h.target ? `(${h.target})` : ''}${h.isError ? ' [ERR]' : ''} ~${formatTokenCount(h.tokens)}`,
       );
     }
     const first = shown[0]!;
-    const restSeqs = shown.slice(1, 4).map((x) => x.seq);
-    if (restSeqs.length > 0) {
-      lines.push(
-        `  Example: ctx_prune({ items: [{ seq: ${first.seq}, note: "<1-line takeaway>" }], seqs: [${restSeqs.join(', ')}] })`,
-      );
+    const hasParallel = shown.some((x) => x.siblingCount > 1);
+    const restItems = shown.slice(1, 4);
+    if (hasParallel) {
+      if (restItems.length > 0) {
+        lines.push(
+          `  Example: ctx_prune({ items: [{ ref: "${first.ref}", note: "<1-line takeaway>" }], refs: [${restItems.map((x) => `"${x.ref}"`).join(', ')}] })`,
+        );
+      } else {
+        lines.push(`  Example: ctx_prune({ items: [{ ref: "${first.ref}", note: "<1-line takeaway>" }] })`);
+      }
     } else {
-      lines.push(`  Example: ctx_prune({ items: [{ seq: ${first.seq}, note: "<1-line takeaway>" }] })`);
+      const restSeqs = restItems.map((x) => x.seq);
+      if (restSeqs.length > 0) {
+        lines.push(
+          `  Example: ctx_prune({ items: [{ seq: ${first.seq}, note: "<1-line takeaway>" }], seqs: [${restSeqs.join(', ')}] })`,
+        );
+      } else {
+        lines.push(`  Example: ctx_prune({ items: [{ seq: ${first.seq}, note: "<1-line takeaway>" }] })`);
+      }
     }
   }
 
   if (foldableSpans.length > 0) {
     lines.push(
-      '\nFoldable completed spans (call ctx_fold in ONE call; keep exact file paths:lines, symbols, values & decisions verbatim):',
+      '\n2) Optional — Foldable completed spans (ctx_fold ONLY for thoroughly finished old sub-tasks or near high watermark / tier cliff; keep reasoning intact for active work):',
     );
     const shown = foldableSpans.slice(0, 6);
     for (const s of shown) {
@@ -323,7 +337,7 @@ function buildStructuredAdvisory(params: {
   }
 
   lines.push(
-    '\nSkip anything actively needed for the current step; guidance/rules files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',
+    '\nSkip anything actively needed for the current step; [stale] copies and [log] outputs are safest to prune first, and guidance/rules files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',
   );
 
   return lines.join('\n');
@@ -375,6 +389,8 @@ export class ContextLoomEngine {
         detectedHostSummaryKeys: new Set(),
         hostSummarySeqs: [],
         hostSummaryTimestamps: [],
+        earlyRestoreCount: 0,
+        lastEarlyRestoreMsgSeq: 0,
       };
       this.sessionMemoryTrackers.set(sessionId, tracker);
     }
@@ -499,6 +515,7 @@ export class ContextLoomEngine {
     messages: readonly CanonicalMessage[],
     archivedBySeq: ReadonlyMap<number, string>,
     archivedOriginalTokensAtCall?: number,
+    archivedByCallId?: ReadonlyMap<string, string>,
   ): void {
     const tracker = this.getOrCreateMemoryTracker(sessionId);
     const callLookup = new Map<string, { name: string; argsJson: string; seq: number }>();
@@ -509,43 +526,43 @@ export class ContextLoomEngine {
         }
       }
     }
+    const registerSig = (name: string, argsJson: string, seq: number, refId: string): void => {
+      const sig = computeToolCallSignature(name, argsJson);
+      if (!sig) return;
+      const prev = tracker.archivedSignatures.get(sig);
+      if (!prev || seq > prev.archivedSeq) {
+        tracker.archivedSignatures.set(sig, {
+          sig,
+          archivedSeq: seq,
+          refId,
+          filePath: extractSignatureFilePath(sig),
+        });
+      }
+    };
     for (const msg of messages) {
-      const refId = archivedBySeq.get(msg.seq);
-      if (!refId) continue;
-      if (archivedOriginalTokensAtCall !== undefined) {
-        tracker.archivedOriginalTokens.set(refId, archivedOriginalTokensAtCall);
+      const seqRefId = archivedBySeq.get(msg.seq);
+      if (seqRefId && archivedOriginalTokensAtCall !== undefined) {
+        tracker.archivedOriginalTokens.set(seqRefId, archivedOriginalTokensAtCall);
       }
       for (const p of msg.parts) {
         if (p.type === 'tool_call' && p.callId) {
-          tracker.archivedCallIds.add(p.callId);
-          const sig = computeToolCallSignature(p.name, p.argsJson);
-          if (sig) {
-            const prev = tracker.archivedSignatures.get(sig);
-            if (!prev || msg.seq > prev.archivedSeq) {
-              tracker.archivedSignatures.set(sig, {
-                sig,
-                archivedSeq: msg.seq,
-                refId,
-                filePath: extractSignatureFilePath(sig),
-              });
-            }
+          const refId = archivedByCallId?.get(p.callId) ?? seqRefId;
+          if (!refId) continue;
+          if (archivedOriginalTokensAtCall !== undefined) {
+            tracker.archivedOriginalTokens.set(refId, archivedOriginalTokensAtCall);
           }
+          tracker.archivedCallIds.add(p.callId);
+          registerSig(p.name, p.argsJson, msg.seq, refId);
         } else if (p.type === 'tool_result' && p.callId) {
+          const refId = archivedByCallId?.get(p.callId) ?? seqRefId;
+          if (!refId) continue;
+          if (archivedOriginalTokensAtCall !== undefined) {
+            tracker.archivedOriginalTokens.set(refId, archivedOriginalTokensAtCall);
+          }
           tracker.archivedCallIds.add(p.callId);
           const call = callLookup.get(p.callId);
           if (call) {
-            const sig = computeToolCallSignature(call.name, call.argsJson);
-            if (sig) {
-              const prev = tracker.archivedSignatures.get(sig);
-              if (!prev || msg.seq > prev.archivedSeq) {
-                tracker.archivedSignatures.set(sig, {
-                  sig,
-                  archivedSeq: msg.seq,
-                  refId,
-                  filePath: extractSignatureFilePath(sig),
-                });
-              }
-            }
+            registerSig(call.name, call.argsJson, msg.seq, refId);
           }
         }
       }
@@ -676,7 +693,24 @@ export class ContextLoomEngine {
       reason = 'crossed_host_summary';
     }
 
-    if (markRestored) tracker.restoredIds.add(refId);
+    if (markRestored) {
+      tracker.restoredIds.add(refId);
+      if (
+        classification === 'in_window' &&
+        (refId.startsWith('obs_') || refId.startsWith('blk_')) &&
+        classified.length > 0 &&
+        (archivedSeq > 0 || archivedOrigTok > 0)
+      ) {
+        const maxSeq = classified[classified.length - 1]!.seq;
+        const msgGapSinceArchive = archivedSeq > 0 ? Math.max(0, maxSeq - archivedSeq) : Number.POSITIVE_INFINITY;
+        const isEarlyRestore =
+          msgGapSinceArchive <= 16 || tokensBehindHead < contextWindowTokens * 0.25;
+        if (isEarlyRestore) {
+          tracker.earlyRestoreCount += 1;
+          tracker.lastEarlyRestoreMsgSeq = maxSeq;
+        }
+      }
+    }
     return {
       id: refId,
       classification,
@@ -1022,6 +1056,18 @@ export class ContextLoomEngine {
     if (advisoryTier) {
       let allowEmit = true;
       if (!dryRun) {
+        const memTracker = this.sessionMemoryTrackers.get(sessionId);
+        if (memTracker && memTracker.earlyRestoreCount > 0 && classified.length > 0) {
+          const maxSeq = classified[classified.length - 1]!.seq;
+          if (memTracker.lastEarlyRestoreMsgSeq > 0 && maxSeq - memTracker.lastEarlyRestoreMsgSeq >= 40) {
+            memTracker.earlyRestoreCount = Math.max(0, memTracker.earlyRestoreCount - 1);
+            memTracker.lastEarlyRestoreMsgSeq = maxSeq;
+          }
+        }
+        const earlyRestoreCount = memTracker?.earlyRestoreCount ?? 0;
+        const brakeMultiplier = earlyRestoreCount >= 4 ? 2.5 : earlyRestoreCount >= 2 ? 1.75 : 1.0;
+        const effectiveGrowthFloor = Math.ceil(nudgeGrowthFloor * brakeMultiplier);
+
         const prev = this.sessionNudgeState.get(sessionId);
         if (prev) {
           const msgGap = classified.length - prev.lastNudgeMsgCount;
@@ -1030,12 +1076,13 @@ export class ContextLoomEngine {
             const minGap = prev.unansweredCount >= 3 ? 16 : 8;
             if (msgGap < minGap) allowEmit = false;
           } else {
-            // Self-heal backoff when repeated non-urgent nudges go unanswered
-            if (prev.unansweredCount >= 4 && tokenGrowth < nudgeGrowthFloor * 2) {
+            // Self-heal backoff when repeated non-urgent nudges go unanswered or recent restores were premature
+            if (prev.unansweredCount >= 4 && tokenGrowth < effectiveGrowthFloor * 2) {
               allowEmit = false;
             } else {
-              const minGap = prev.unansweredCount >= 2 ? 18 : prev.unansweredCount >= 1 ? 14 : 10;
-              if (msgGap < minGap || tokenGrowth < nudgeGrowthFloor) {
+              const baseMinGap = prev.unansweredCount >= 2 ? 18 : prev.unansweredCount >= 1 ? 14 : 10;
+              const minGap = Math.ceil(baseMinGap * brakeMultiplier);
+              if (msgGap < minGap || tokenGrowth < effectiveGrowthFloor) {
                 allowEmit = false;
               }
             }
@@ -1149,10 +1196,16 @@ export class ContextLoomEngine {
     const res = pruneObservations(sessionId, classified, req, this.store, this.config);
     if (res.pruned.length > 0) {
       const archivedBySeq = new Map<number, string>();
+      const archivedByCallId = new Map<string, string>();
       for (const p of res.pruned) {
-        if (p.obsId) archivedBySeq.set(p.seq, p.obsId);
+        if (!p.obsId) continue;
+        if (p.callId) {
+          archivedByCallId.set(p.callId, p.obsId);
+        } else {
+          archivedBySeq.set(p.seq, p.obsId);
+        }
       }
-      this.registerArchivedCalls(sessionId, classified, archivedBySeq, origAtArchive);
+      this.registerArchivedCalls(sessionId, classified, archivedBySeq, origAtArchive, archivedByCallId);
       this.cache.markPrefixMutated(sessionId, 'epoch_mask_repay');
       const postTokens =
         Math.max(0, (this.lastMaterializedTokens.get(sessionId) ?? estimateConversationTokens(classified)) - res.totalTokensSaved) +
@@ -1394,17 +1447,17 @@ export class ContextLoomEngine {
       verbose ? 400 : 800,
     );
     if (topPrunable.length > 0) {
-      lines.push('\nPrunable Heavy Tool Outputs (pass seqs or items=[{seq, note}] to ctx_prune):');
+      lines.push('\nPrunable Heavy Tool Outputs (prefer ctx_prune — pass refs like "7#2", callIds, seqs, or items=[{ref, note}]):');
       for (const p of topPrunable) {
         lines.push(
-          `  seq ${p.seq} | ${p.toolName}${p.target ? ` (${p.target})` : ''}${p.isError ? ' [ERR]' : ''}: ~${formatTokenCount(p.tokens)} tok`,
+          `  ref ${p.ref} [${p.noiseTag}] | ${p.toolName}${p.target ? ` (${p.target})` : ''}${p.isError ? ' [ERR]' : ''}: ~${formatTokenCount(p.tokens)} tok`,
         );
       }
     }
 
     const foldable = findFoldableSpans(mat.messages, { minTokens: verbose ? 0 : 800 });
     if (foldable.length > 0) {
-      lines.push('\nFoldable Spans (pass seq ranges to ctx_fold):');
+      lines.push('\nFoldable Spans (ctx_fold — use only for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure):');
       for (const s of foldable.slice(0, verbose ? 30 : 12)) {
         lines.push(
           `  seq ${s.startSeq}-${s.endSeq} (~${formatTokenCount(s.tokens)} tok, ${s.toolObsCount} tool obs): ${s.preview}`,

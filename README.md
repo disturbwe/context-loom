@@ -98,6 +98,11 @@ npm run cli -- report --since all --pricing ./pricing.json --fx-rate 7.0 --nativ
 - `GET /__loom/dashboard` — 零外部依赖单页 HTML 看板（支持深浅主题与 USD/CNY 切换）
 - 现有 `GET /__loom/health` 与 `GET /__loom/stats` 保持完全向后兼容。
 
+默认策略亮点（基于 Chroma Context Rot 与 JetBrains Complexity Trap 实证）：
+- **防新模型误催**：除内置 Gemini / Codex / Claude 窗口外，未登记的新模型自动回退读取定价目录（`tiers` 阶梯线或 `limit.context`），避免静默跌回 `200K`；
+- **精准并行卸载 + 噪声权重**：`ctx_prune` 支持 `ref: "7#2"` 与 `callId` 单条卸载（不误杀同轮其他文件），自动跳过 `<200 tok` 或负节省输出，并按 `[stale]` > `[log]` > `[code]` 权重排序提醒；
+- **优先摘废、克制折叠与早回溯刹车**：常规提醒优先引导 `ctx_prune` 保留完整推理，`ctx_fold` 仅用于已完结旧阶段或高水位压力；连续近期 `in_window` `ctx_restore` 会自动拉长非紧急提醒冷却时间。
+
 ## 目录结构
 
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — 业界方案调研对比与六大机制设计

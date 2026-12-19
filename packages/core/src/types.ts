@@ -168,8 +168,14 @@ export interface SanitizerReport {
   repairedCallIds: string[];
 }
 
+export type NoiseTag = 'stale' | 'log' | 'other' | 'code';
+
 export interface PruneItemInput {
-  seq: number;
+  seq?: number;
+  /** Exact target reference: "7" (single result), "7#2" (2nd tool_result in seq 7), or callId. */
+  ref?: string;
+  /** Exact tool callId to offload without affecting sibling tool results in the same message. */
+  callId?: string;
   /** Optional concise distilled takeaway kept verbatim in place of the archived output (DCP extract style). */
   note?: string;
 }
@@ -177,12 +183,20 @@ export interface PruneItemInput {
 export interface PruneRequest {
   /** Exact message seq numbers of tool outputs to archive and replace with compact stubs. */
   seqs?: number[];
+  /** Targeted tool output references ("7#2", "7", or callId) to offload without affecting sibling outputs. */
+  refs?: string[];
+  /** Exact tool callIds to offload without affecting sibling outputs in the same message. */
+  callIds?: string[];
   /** Targeted tool outputs with optional 1-line distilled notes kept inline in context. */
   items?: PruneItemInput[];
-  /** Optional bulk sweep: prune all eligible non-exempt tool outputs with seq <= throughSeq (excluding keepSeqs). */
+  /** Optional bulk sweep: prune all eligible non-exempt tool outputs with seq <= throughSeq (excluding keep*). */
   throughSeq?: number;
   /** Seq numbers to keep verbatim when using throughSeq. */
   keepSeqs?: number[];
+  /** Exact references ("7#2", "7", or callId) to keep verbatim when using throughSeq. */
+  keepRefs?: string[];
+  /** Exact tool callIds to keep verbatim when using throughSeq. */
+  keepCallIds?: string[];
   /** Optional reason label (e.g. 'completed', 'noise', 'superseded'). */
   reason?: string;
 }
@@ -190,6 +204,9 @@ export interface PruneRequest {
 export interface PruneEntryResult {
   status: 'pruned' | 'skipped';
   seq: number;
+  ref?: string;
+  callId?: string;
+  slot?: number;
   obsId?: string;
   toolName?: string;
   target?: string;
@@ -204,10 +221,16 @@ export interface PruneResult {
   totalTokensSaved: number;
   discardCount?: number;
   extractCount?: number;
+  skippedTinyCount?: number;
 }
 
 export interface PrunableOutputMeta {
   seq: number;
+  callId: string;
+  slot: number;
+  siblingCount: number;
+  ref: string;
+  noiseTag: NoiseTag;
   toolName: string;
   target?: string;
   tokens: number;
