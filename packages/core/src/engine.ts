@@ -55,6 +55,15 @@ import {
   type SearchHit,
 } from './types.js';
 
+const PRUNE_PRESSURE = 0.82;
+const POST_EPOCH_TURNS = 8;
+const MAX_ANALYSIS_CHARS = 8_000_000;
+
+function pruneThreshold(active: number, window: number, cooling: boolean): number {
+  if (active >= window * PRUNE_PRESSURE) return 0;
+  return cooling ? Infinity : Math.max(40_000, active * 0.20);
+}
+
 interface SessionNudgeState {
   lastNudgeMsgCount: number;
   lastNudgeTokens: number;
@@ -92,6 +101,8 @@ interface SessionMemoryTracker {
   repairedCalls: Set<string>;
   pendingPrunes: PruneEntryResult[];
   cooling: number;
+  turn: number;
+  deferPrunesThrough: number;
   lastRequest?: { createdAt: number; model?: string };
   archivedCallIds: Set<string>;
   archivedSignatures: Map<string, ArchivedSigEntry>;
@@ -291,6 +302,7 @@ function buildStructuredAdvisory(params: {
   topPrunable: readonly PrunableOutputMeta[];
   foldableSpans: readonly FoldableSpan[];
   prefixSensitive?: boolean;
+  preferFold: boolean;
 }): string {
   const {
     tier,
@@ -301,16 +313,18 @@ function buildStructuredAdvisory(params: {
     topPrunable,
     foldableSpans,
     prefixSensitive,
+    preferFold,
   } = params;
   const pct = (watermarkRatio * 100).toFixed(0);
-  const header =
-    tier === 'hard'
+  const header = preferFold
+    ? `Context is at ${pct}%. Prefer ctx_fold on a whole completed span to free space in one pass. Keep active work intact.`
+    : tier === 'hard'
       ? `URGENT Cleanup Required — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Offload consumed outputs with ctx_prune first (or fold thoroughly finished spans with ctx_fold) NOW before hitting >=88% emergency archival / host compaction.`
       : `Cleanup Recommended — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Prefer ctx_prune first (extract a 1-line note or discard stale/noisy outputs) to keep your reasoning intact; reserve ctx_fold for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Everything archived stays verbatim in SQLite (ctx_search / ctx_restore).`;
 
   const lines: string[] = [header];
 
-  if (topPrunable.length > 0) {
+  if (!preferFold && topPrunable.length > 0) {
     lines.push('\n1) Preferred — Heavy prunable tool outputs (ctx_prune, ordered by noise/staleness × size):');
     const shown = topPrunable.slice(0, 6);
     for (const h of shown) {
@@ -343,7 +357,7 @@ function buildStructuredAdvisory(params: {
 
   if (foldableSpans.length > 0) {
     lines.push(
-      '\n2) Optional — Foldable completed spans (ctx_fold ONLY for thoroughly finished old sub-tasks or near high watermark / tier cliff; keep reasoning intact for active work):',
+      preferFold ? '\nCompleted spans to consider:' : '\n2) Optional — Foldable completed spans (ctx_fold ONLY for thoroughly finished old sub-tasks or near high watermark / tier cliff; keep reasoning intact for active work):',
     );
     const shown = foldableSpans.slice(0, 6);
     for (const s of shown) {
@@ -356,6 +370,8 @@ function buildStructuredAdvisory(params: {
       `  Example: ctx_fold({ content: "${first.startSeq}-${first.endSeq} <topic>\\n<self-contained summary with exact paths, symbols, decisions>" })`,
     );
   }
+
+  if (preferFold) return lines.join('\n');
 
   lines.push(
     '\nSkip anything actively needed for the current step; [stale] copies and [log] outputs are safest to prune first, and guidance/rules files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',
@@ -374,6 +390,16 @@ export class ContextLoomEngine {
   readonly config: ContextLoomConfig;
   readonly ledger: AnchoredLedger;
   readonly cache: CacheTracker;
+  // Keep only large, immutable strings and derived values, never whole messages or vendor payloads.
+  private readonly messageAnalysis = new Map<string, {
+    text: string;
+    role: CanonicalMessage['role'];
+    type: CanonicalMessage['parts'][number]['type'];
+    name?: string;
+    kind: NonNullable<CanonicalMessage['kind']>;
+    tokens: number;
+  }>();
+  private analysisChars = 0;
   private readonly sessionContextWindow = new Map<string, number>();
   private readonly sessionNudgeState = new Map<string, SessionNudgeState>();
   private readonly lastMaterializedTokens = new Map<string, number>();
@@ -411,6 +437,8 @@ export class ContextLoomEngine {
         repairedCalls: new Set(),
         pendingPrunes: [],
         cooling: 0,
+        turn: 0,
+        deferPrunesThrough: -1,
         lastRequest: this.store.getLastRequest(sessionId),
         archivedCallIds: new Set(),
         archivedSignatures: new Map(),
@@ -462,6 +490,7 @@ export class ContextLoomEngine {
     const pending = this.pendingTurnContext.get(event.sessionId);
     const tracker = this.getOrCreateMemoryTracker(event.sessionId);
     if (event.missReason === 'upstream_ttl_or_rewrite') tracker.cooling = 4;
+    if (event.missReason === 'epoch_mask_repay') tracker.deferPrunesThrough = tracker.turn + POST_EPOCH_TURNS;
     tracker.lastRequest = { createdAt: event.createdAt, model: pending?.model };
     // Only proactive Context Loom mutations count toward prefix-repay penalty.
     // Upstream TTL expiry / server-side rewrites are tracked separately.
@@ -644,7 +673,7 @@ export class ContextLoomEngine {
     }
 
     // Calculate cumulative original tokens from the live message list (plus any archived obs/block deltas)
-    const classified = messages.length > 0 ? this.classifyAndProtectMessages(messages) : [];
+    const classified = messages.length > 0 ? this.classifyAndProtectMessages(sessionId, messages) : [];
     let currentOriginalTokens = Math.max(
       this.lastOriginalTokens.get(sessionId) ?? 0,
       estimateConversationTokens(classified),
@@ -874,21 +903,52 @@ export class ContextLoomEngine {
     return this.store.getObservabilitySummary(options);
   }
 
+  private analyzeMessage(sessionId: string, seq: number, msg: CanonicalMessage) {
+    const part = msg.parts.length === 1 ? msg.parts[0] : undefined;
+    // Compound, attachment-bearing and preclassified messages go through the normal path.
+    const text = part?.type === 'tool_result' && !part.images?.length ? part.content
+      : part?.type === 'tool_call' ? part.argsJson
+      : part?.type === 'reasoning' || (part?.type === 'text' && !part.rawVendor) ? part.text
+      : undefined;
+    if (!part || !text || text.length < 2_048 || text.length > MAX_ANALYSIS_CHARS || msg.kind || msg.tokenEstimate != null) {
+      return { kind: msg.kind ?? classifyMessage(msg), tokens: msg.tokenEstimate ?? estimateMessageTokens(msg) };
+    }
+    const key = `${sessionId}:${seq}`;
+    const name = 'name' in part ? part.name : undefined;
+    const prev = this.messageAnalysis.get(key);
+    if (prev && prev.role === msg.role && prev.type === part.type && prev.name === name && prev.text === text) {
+      return prev;
+    }
+    const entry = {
+      text, role: msg.role, type: part.type, name,
+      kind: classifyMessage(msg), tokens: estimateMessageTokens(msg),
+    };
+    this.analysisChars += text.length - (prev?.text.length ?? 0);
+    this.messageAnalysis.set(key, entry);
+    while (this.analysisChars > MAX_ANALYSIS_CHARS) {
+      const [oldest, removed] = this.messageAnalysis.entries().next().value!;
+      this.analysisChars -= removed.text.length;
+      this.messageAnalysis.delete(oldest);
+    }
+    return entry;
+  }
+
   /**
    * Shared message classification + token estimation + latest-human-turn protection.
    * Used identically by `materialize()`, `fold()`, and `formatStatus()` so folding rules
    * always respect the exact same protected tail turn as materialization.
    */
-  private classifyAndProtectMessages(rawMessages: readonly CanonicalMessage[]): CanonicalMessage[] {
+  private classifyAndProtectMessages(sessionId: string, rawMessages: readonly CanonicalMessage[]): CanonicalMessage[] {
     let lastHumanIdx = -1;
     const classified: CanonicalMessage[] = rawMessages.map((msg, idx) => {
-      const kind = msg.kind ?? classifyMessage(msg);
+      const seq = msg.seq || idx + 1;
+      const { kind, tokens } = this.analyzeMessage(sessionId, seq, msg);
       if (kind === 'human_intent') lastHumanIdx = idx;
       return {
         ...msg,
-        seq: msg.seq || idx + 1,
+        seq,
         kind,
-        tokenEstimate: msg.tokenEstimate ?? estimateMessageTokens(msg),
+        tokenEstimate: tokens,
       };
     });
 
@@ -1016,10 +1076,13 @@ export class ContextLoomEngine {
     const cold = !dryRun && !!last && last.model === model && (idleSec >= 30 || !!effectiveConfig.coldAfterSec) &&
       idleSec >= this.cache.lifetime(model ?? '', effectiveConfig.coldAfterSec).estimatedTtlSec;
     const cooling = (tracker?.cooling ?? 0) > 0;
+    // A tool call after the eighth response still belongs to that turn.
+    if (!dryRun && tracker) tracker.turn++;
+    const epochCooling = !!tracker && tracker.turn <= tracker.deferPrunesThrough;
 
     const historyReady = performance.now();
     // 1. Classify + compute token estimates + protect the latest human turn
-    const classified = this.classifyAndProtectMessages(rawMessages);
+    const classified = this.classifyAndProtectMessages(sessionId, rawMessages);
     const originalTokens = estimateConversationTokens(classified);
     if (!dryRun) {
       this.lastOriginalTokens.set(sessionId, originalTokens);
@@ -1081,8 +1144,9 @@ export class ContextLoomEngine {
         force: options?.forceMask, currentTotalTokens: currentBeforeMask + overheadTokens, dryRun, coldSweep: cold,
         flushPending: active => {
           if (dryRun || !tracker?.pendingPrunes.length) return false;
-          if (!cold && !options?.forceMask && active < effectiveWindow * Math.min(0.72, effectiveConfig.emergencyWatermarkRatio ?? 0.88)) return false;
-          flushed = this.flushPrunes(sessionId, classified);
+          const threshold = cold || options?.forceMask ? 0 : pruneThreshold(active, effectiveWindow, epochCooling);
+          if (tracker.pendingPrunes.reduce((sum, p) => sum + (p.tokensSaved ?? 0), 0) < threshold) return false;
+          flushed = this.flushPrunes(sessionId, classified, threshold);
           return flushed > 0;
         },
       },
@@ -1199,7 +1263,9 @@ export class ContextLoomEngine {
       effectiveConfig.nudgeGrowthTokens ?? Math.max(25_000, Math.floor(nudgeMassThreshold * 0.45));
 
     let advisoryTier: 'mass' | 'soft' | 'hard' | undefined;
-    if (!options?.suppressAdvisory && (!cooling || watermarkRatio >= 0.82)) {
+    const preferFold = watermarkRatio >= 0.72 && watermarkRatio < PRUNE_PRESSURE && foldableSpans.length > 0;
+    if (!options?.suppressAdvisory &&
+        (watermarkRatio >= PRUNE_PRESSURE || (!cooling && (!epochCooling || preferFold)))) {
       if (watermarkRatio >= effectiveConfig.hardWatermarkRatio) {
         advisoryTier = 'hard';
       } else if (hasTargets && compressibleTokens >= nudgeMassThreshold && calibratedTokens >= nudgeMassThreshold) {
@@ -1273,6 +1339,7 @@ export class ContextLoomEngine {
           compressibleTokens,
           topPrunable: topPrunableAll,
           foldableSpans,
+          preferFold,
           prefixSensitive,
         });
       } else {
@@ -1346,7 +1413,7 @@ export class ContextLoomEngine {
   }
 
   fold(sessionId: string, messages: readonly CanonicalMessage[], ranges: readonly FoldRangeInput[]): FoldBatchResult {
-    const classified = this.classifyAndProtectMessages(messages);
+    const classified = this.classifyAndProtectMessages(sessionId, messages);
     const origAtArchive = Math.max(
       this.lastOriginalTokens.get(sessionId) ?? 0,
       estimateConversationTokens(classified),
@@ -1379,7 +1446,7 @@ export class ContextLoomEngine {
 
   prune(sessionId: string, messages: readonly CanonicalMessage[], req: PruneRequest): PruneResult {
     this.store.ensureSession(sessionId);
-    const classified = this.classifyAndProtectMessages(messages);
+    const classified = this.classifyAndProtectMessages(sessionId, messages);
     const origAtArchive = Math.max(
       this.lastOriginalTokens.get(sessionId) ?? 0,
       estimateConversationTokens(classified),
@@ -1387,11 +1454,12 @@ export class ContextLoomEngine {
     const tracker = this.getOrCreateMemoryTracker(sessionId);
     const active = (this.lastMaterializedTokens.get(sessionId) ?? 0) + this.getCalibratedOverhead(sessionId);
     const window = this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
-    const defer = (tracker.lastRequest?.model || this.cache.hasUsage(sessionId)) &&
-      active < window * 0.72 && !this.cache.hasPendingMutation(sessionId);
+    const epochCooling = tracker.turn <= tracker.deferPrunesThrough;
+    const defer = epochCooling || ((tracker.lastRequest?.model || this.cache.hasUsage(sessionId)) &&
+      !this.cache.hasPendingMutation(sessionId));
     const res = pruneObservations(sessionId, classified, req, this.store, this.config, {
       pending: tracker.pendingPrunes,
-      deferBelow: defer ? Math.max(40_000, active * 0.20) : 0,
+      deferBelow: defer ? pruneThreshold(active, window, epochCooling) : 0,
     });
     tracker.pendingPrunes = res.queued ?? [];
     this.trackPrunes(sessionId, classified, origAtArchive, res);
@@ -1399,11 +1467,11 @@ export class ContextLoomEngine {
     return res;
   }
 
-  private flushPrunes(sessionId: string, classified: readonly CanonicalMessage[]): number {
+  private flushPrunes(sessionId: string, classified: readonly CanonicalMessage[], deferBelow = 0): number {
     const tracker = this.getOrCreateMemoryTracker(sessionId);
     if (!tracker.pendingPrunes.length) return 0;
-    const res = pruneObservations(sessionId, classified, {}, this.store, this.config, { pending: tracker.pendingPrunes });
-    tracker.pendingPrunes = [];
+    const res = pruneObservations(sessionId, classified, {}, this.store, this.config, { pending: tracker.pendingPrunes, deferBelow });
+    tracker.pendingPrunes = res.queued ?? [];
     this.trackPrunes(sessionId, classified, this.lastOriginalTokens.get(sessionId) ?? 0, res);
     if (res.pruned.length) this.recordEvent(sessionId, {
       kind: 'pending_prune_flush', tokensSaved: res.totalTokensSaved, itemsAffected: res.pruned.length,
@@ -1627,7 +1695,7 @@ export class ContextLoomEngine {
   formatStatus(sessionId: string, messages: readonly CanonicalMessage[], verbose = false): string {
     const effectiveWindow = this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
     const mat = this.materialize(sessionId, messages, { contextWindowOverride: effectiveWindow, dryRun: true });
-    const classified = this.classifyAndProtectMessages(messages);
+    const classified = this.classifyAndProtectMessages(sessionId, messages);
     const allBlocks = this.store.listBlocks(sessionId, { includeInactive: true });
     const matchingBlocks = allBlocks.filter((b) => b.active !== false && doesBlockMatchTimeline(classified, b));
     const historicalArchiveCount = allBlocks.length - matchingBlocks.length;

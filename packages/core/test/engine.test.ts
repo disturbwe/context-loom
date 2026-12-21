@@ -1540,19 +1540,108 @@ describe('Cache-aware pruning', () => {
     }
   });
 
-  it('flushes at 72% or on a fold and never applies pending notes to reused refs', async () => {
+  it('flushes at 82% or on a fold and never applies pending notes to reused refs', async () => {
     const { engine } = await makeTempEngine();
     const h = history(5);
     for (const sid of ['pressure', 'fold', 'rewind']) {
       engine.materialize(sid, h, { model: 'fixture' });
       engine.prune(sid, h, { items: [{ seq: 2, note: 'preserved' }] });
     }
-    const active = engine.materialize('pressure', h, { contextWindowOverride: 21_000 });
+    const active = engine.materialize('pressure', h, { contextWindowOverride: 19_000 });
     expect(JSON.stringify(active.messages[1])).toContain('preserved');
     engine.fold('fold', h, [{ startSeq: 3, endSeq: 4, summary: 'done' }]);
     expect(JSON.stringify(engine.materialize('fold', h).messages[1])).toContain('preserved');
-    const rewritten = engine.materialize('rewind', history(5, 12_001), { contextWindowOverride: 21_000 });
+    const rewritten = engine.materialize('rewind', history(5, 12_001), { contextWindowOverride: 19_000 });
     expect(rewritten.masking.maskedCount).toBe(0);
+  });
+
+  it('batches small prunes at 74% and recommends a whole completed span', async () => {
+    const { engine, store } = await makeTempEngine({ autoMaskMode: 'manual' });
+    const h = history(30);
+    const opts = { model: 'gemini-helium-high', contextWindowOverride: 134_000 };
+    const first = engine.materialize('hot', h, opts);
+    expect(first.watermarkRatio).toBeCloseTo(0.74, 2);
+    expect(first.advisory).toContain('Prefer ctx_fold');
+    expect(first.advisory).not.toContain('ctx_prune');
+    for (let i = 1; i <= 4; i++) {
+      expect(engine.prune('hot', h, { seqs: [2 * i] }).queued).toHaveLength(i);
+      for (let turn = 0; turn < 4; turn++) {
+        const mat = engine.materialize('hot', h, opts);
+        expect(mat.prefixHash).toBe(first.prefixHash);
+        expect(engine.cache.hasPendingMutation('hot')).toBe(false);
+      }
+    }
+    expect(store.listObservationMetas('hot')).toHaveLength(0);
+    const urgent = engine.materialize('hot', h, { contextWindowOverride: 120_000 });
+    expect(urgent.masking.maskedCount).toBe(4);
+  });
+
+  it('holds even profitable batches through the eighth turn after a paid epoch', async () => {
+    const { engine } = await makeTempEngine({ autoMaskMode: 'manual' });
+    const h = history(8, 81_000);
+    const opts = { model: 'fixture', contextWindowOverride: 300_000 };
+    const sid = 'paid';
+    const record = (mat: ReturnType<typeof engine.materialize>, hit = false) =>
+      engine.cache.recordUsage(sid, {
+        inputTokens: hit ? 1 : mat.materializedTokens, cachedTokens: hit ? mat.materializedTokens - 1 : 0, outputTokens: 1,
+      }, mat.prefixHash);
+    record(engine.materialize(sid, h, opts));
+    expect(engine.prune(sid, h, { seqs: [2, 4] }).pruned).toHaveLength(2);
+    const paid = engine.materialize(sid, h, opts);
+    expect(record(paid).missReason).toBe('epoch_mask_repay');
+    for (let turn = 1; turn <= 8; turn++) {
+      engine.resetSessionNudge(sid);
+      engine.materialize(sid, h, { dryRun: true });
+      const mat = engine.materialize(sid, h, opts);
+      expect(mat.advisory).toBeUndefined();
+      expect(mat.prefixHash).toBe(paid.prefixHash);
+      expect(record(mat, true).repayTokens).toBe(0);
+      if (turn % 4 === 0) {
+        const seqs = turn === 4 ? [6, 8] : [10, 12];
+        expect(engine.prune(sid, h, { seqs }).queued).toHaveLength(turn / 2);
+        expect(engine.cache.hasPendingMutation(sid)).toBe(false);
+      }
+    }
+    const next = engine.materialize(sid, h, opts);
+    expect(next.masking.maskedCount).toBe(6);
+    expect(record(next).missReason).toBe('epoch_mask_repay');
+  });
+
+  it('keeps fold advice available during cooldown and releases the queue at exactly 82%', async () => {
+    const { engine } = await makeTempEngine({ autoMaskMode: 'manual', contextWindowTokens: 200_000 });
+    const h = history(30);
+    const sid = 'pressure-after-cut';
+    const mat = engine.materialize(sid, h, { model: 'fixture' });
+    const usage = { inputTokens: mat.materializedTokens, cachedTokens: 0, outputTokens: 1 };
+    engine.cache.recordUsage(sid, usage, mat.prefixHash);
+    engine.cache.markPrefixMutated(sid, 'epoch_mask_repay');
+    engine.cache.recordUsage(sid, usage, mat.prefixHash);
+    engine.resetSessionNudge(sid);
+    engine.recordObservedPromptTokens(sid, 152_000);
+    const high = engine.materialize(sid, h);
+    expect(high.advisory).toContain('Prefer ctx_fold');
+    expect(high.advisory).not.toContain('ctx_prune');
+    expect(engine.prune(sid, h, { seqs: [2] }).queued).toHaveLength(1);
+    engine.recordObservedPromptTokens(sid, 164_000);
+    expect(engine.materialize(sid, h).masking.maskedCount).toBe(1);
+  });
+
+  it('rechecks long messages on same-seq edits and protects only the latest human turn', async () => {
+    const { engine } = await makeTempEngine();
+    const first = { type: 'text' as const, text: 'a'.repeat(4_000) };
+    const h: CanonicalMessage[] = [{ id: '1', seq: 1, role: 'user', parts: [first] }];
+    const initial = engine.materialize('edit', h);
+    expect(initial.messages[0]?.protected).toBe(true);
+    h.push({ id: '2', seq: 2, role: 'user', parts: [{ type: 'text', text: 'new request' }] });
+    const appended = engine.materialize('edit', structuredClone(h));
+    expect(appended.messages[0]?.protected).toBeFalsy();
+    expect(appended.messages[1]?.protected).toBe(true);
+    first.text = '<CONTEXT_SUMMARY>'.padEnd(4_000, '中');
+    const edited = engine.materialize('edit', h);
+    expect(edited.messages[0]?.kind).toBe('host_summary');
+    expect(edited.originalTokens).toBeGreaterThan(initial.originalTokens * 4);
+    expect(edited.messages).toEqual(engine.materialize('fresh', h).messages);
+    expect(engine.ledger.list('edit')).toHaveLength(2);
   });
 
   it('pauses routine advice for four requests after a miss, except above 82%', async () => {
