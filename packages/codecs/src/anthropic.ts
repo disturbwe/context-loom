@@ -9,7 +9,7 @@ export interface AnthropicPayload extends Record<string, unknown> {
 
 const ANTHROPIC_SYSTEM_GUIDANCE = [
   'Context management is handled by Context Loom (SQLite FTS5 archive, model-driven mode with >=88% emergency safety net).',
-  '- Context capacity is precious: below 88%, Context Loom does NOT silently auto-evict tool outputs behind your back — YOU own keeping context lean by offloading consumed outputs in batches.',
+  'Context Loom batches small ctx_prune requests to preserve a hot prefix. Stale outputs can be archived when the cache expires or context pressure is high. Queued requests need no repetition.',
   '- Act promptly when you see a `[ContextLoom Note: Cleanup Recommended / URGENT ...]` at the end of a turn (or after finishing a large exploration/sub-task): prefer `ctx_prune` FIRST (1-line `note` extract or discard raw `[stale]`/`[log]` outputs using exact `ref` like `"7#2"` or `seq`) so your reasoning and decision trail stay intact. Reserve `ctx_fold` only for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Skip only items actively needed for the current step.',
   '- When folding with `ctx_fold`, keep exact file paths with line numbers, function/type signatures, key numbers/error codes, and decisions verbatim.',
   '- Everything pruned or folded is archived verbatim in SQLite FTS5 (`ctx_search` / `ctx_restore` anytime); guidance/rules docs (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',

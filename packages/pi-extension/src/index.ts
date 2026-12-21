@@ -28,24 +28,23 @@ import {
  * explicit option > config.json `dataDir` (under CONTEXT_LOOM_DIR or ~/.context-loom) > default dir.
  * Keeps Pi, proxy, and MCP pointed at the exact same SQLite database.
  */
-export function resolvePiDataDir(explicitDataDir?: string): string {
+function readPiConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(resolveDefaultDataDir(), 'config.json'), 'utf8')) as {
+      dataDir?: string; engine?: Partial<ContextLoomConfig>;
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function resolvePiDataDir(explicitDataDir?: string, config = readPiConfig()): string {
   if (explicitDataDir && explicitDataDir.trim()) {
     return explicitDataDir.trim();
   }
-  const baseDir = resolveDefaultDataDir();
-  const configPath = path.join(baseDir, 'config.json');
-  if (fs.existsSync(configPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { dataDir?: unknown };
-      if (typeof parsed?.dataDir === 'string' && parsed.dataDir.trim()) {
-        const raw = parsed.dataDir.trim();
-        return raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
-      }
-    } catch {
-      // Ignore malformed config.json and fall back to baseDir
-    }
-  }
-  return baseDir;
+  const raw = typeof config?.dataDir === 'string' ? config.dataDir.trim() : '';
+  if (!raw) return resolveDefaultDataDir();
+  return raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
 }
 
 /**
@@ -108,7 +107,7 @@ const TOOL_SNIPPETS: Record<string, string> = {
 };
 
 const FOLD_GUIDELINES = [
-  'Context Loom runs in model-driven mode by default (with an >=88% emergency safety net to avoid irreversible host compaction): below 88%, it does NOT silently auto-evict tool outputs behind your back — YOU own keeping context lean.',
+  'Context Loom batches small ctx_prune requests to preserve a hot prefix. Stale outputs can be archived when the cache expires or context pressure is high. Queued requests need no repetition.',
   'Act promptly when you see a `[ContextLoom Note: Cleanup Recommended / URGENT ...]` at the end of a turn (or after finishing a large exploration/sub-task): prefer `ctx_prune` FIRST (1-line `note` extract or discard `[stale]`/`[log]` outputs via exact `ref` like `"7#2"` or `seq`) so your reasoning stays intact. Reserve `ctx_fold` only for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Skip only items actively needed for the current step.',
   'Never prune active guidance/rules/memory files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) that you still rely on.',
   'When folding with `ctx_fold`, preserve exact file paths with line numbers, function/type signatures, key numbers/error codes, decisions, and open objectives verbatim.',
@@ -120,9 +119,10 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
     engine: ContextLoomEngine;
     getLastCanonical: (sessionId: string) => CanonicalMessage[];
   }> {
-    const resolvedDataDir = resolvePiDataDir(options.dataDir);
+    const config = readPiConfig();
+    const resolvedDataDir = resolvePiDataDir(options.dataDir, config);
     const store = options.store ?? (await createLoomStore(resolvedDataDir));
-    const engine = new ContextLoomEngine(store, options.config);
+    const engine = new ContextLoomEngine(store, { coldAfterSec: config?.engine?.coldAfterSec, ...options.config });
 
     const latestCanonicalBySession = new Map<string, CanonicalMessage[]>();
     const lastPrefixHashBySession = new Map<string, string>();

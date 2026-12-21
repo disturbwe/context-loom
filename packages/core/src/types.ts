@@ -168,6 +168,7 @@ export interface SanitizerReport {
   droppedOrphanToolResults: number;
   mergedConsecutiveRoles: number;
   repairedCallIds: string[];
+  synthesizedCallIds: string[];
 }
 
 export type NoiseTag = 'stale' | 'log' | 'other' | 'code';
@@ -204,7 +205,7 @@ export interface PruneRequest {
 }
 
 export interface PruneEntryResult {
-  status: 'pruned' | 'skipped';
+  status: 'queued' | 'pruned' | 'skipped';
   seq: number;
   ref?: string;
   callId?: string;
@@ -218,6 +219,7 @@ export interface PruneEntryResult {
 }
 
 export interface PruneResult {
+  queued?: PruneEntryResult[];
   pruned: PruneEntryResult[];
   skipped: PruneEntryResult[];
   totalTokensSaved: number;
@@ -243,7 +245,7 @@ export type AutoMaskMode = 'manual' | 'emergency' | 'auto';
 
 export interface MaskEpochResult {
   triggered: boolean;
-  reason: 'below_threshold' | 'epoch_savings_threshold' | 'soft_watermark' | 'forced';
+  reason: 'cold_cache_sweep' | 'below_threshold' | 'epoch_savings_threshold' | 'soft_watermark' | 'forced';
   maskedCount: number;
   tokensSaved: number;
   obsIds: string[];
@@ -260,7 +262,7 @@ export interface CacheEvent {
   cachedTokens: number;
   outputTokens: number;
   prefixHash: string;
-  missReason: 'cold_start' | 'cache_hit' | 'new_tail_only' | 'epoch_mask_repay' | 'fold_repay' | 'upstream_ttl_or_rewrite';
+  missReason: 'cold_cache_sweep' | 'cold_start' | 'cache_hit' | 'new_tail_only' | 'epoch_mask_repay' | 'fold_repay' | 'upstream_ttl_or_rewrite';
   repayTokens: number;
   createdAt: number;
 }
@@ -301,10 +303,10 @@ export interface ContextLoomConfig {
   autoTrackObjectives: boolean;
   /** Whether to offload inline base64 images older than keepRecentTurns into blob store. */
   offloadStaleImages: boolean;
+  coldAfterSec?: number | Record<string, number>;
   /**
    * Automatic Tier-1 observation masking mode:
-   * - 'emergency' (default): model-driven below 88% (zero surprise cache breaks); only auto-archives stale non-exempt
-   *   tool outputs at >= emergencyWatermarkRatio (88%) to prevent irreversible host native compaction.
+   * - 'emergency' (default): archive stale outputs at the emergency threshold or on cold starts.
    * - 'manual': 100% model-driven; never auto-evicts even at >= 88%.
    * - 'auto': proactive cache-aware epoch masking above minMaskContextRatio with cooldown and path exemptions.
    */
@@ -471,6 +473,9 @@ export type LoomEventKind =
   | 'tool_ctx_restore'
   | 'tool_ctx_ledger'
   | 'tool_ctx_cache'
+  | 'slow_materialize'
+  | 'cold_cache_sweep'
+  | 'pending_prune_flush'
   | 'emergency_mask'
   | 'first_time_offload'
   | 'redundant_reread'

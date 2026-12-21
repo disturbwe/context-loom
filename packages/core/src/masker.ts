@@ -846,6 +846,8 @@ function buildMaskStub(obsId: string, summaryLine: string, originalTokens: numbe
 }
 
 export interface MaskApplyOptions {
+  coldSweep?: boolean;
+  flushPending?: (activeTokens: number) => boolean;
   force?: boolean;
   /** Override soft watermark check using current total conversation tokens. */
   currentTotalTokens?: number;
@@ -961,6 +963,9 @@ export function applyEpochObservationMasking(
   const emergencyThreshold = Math.floor(
     config.contextWindowTokens * (config.emergencyWatermarkRatio ?? 0.88),
   );
+  if (options.flushPending?.(prelimCurrentTokens)) {
+    for (const obs of store.listObservationMetas(sessionId)) existingByObsId.set(obs.obsId, obs);
+  }
   const underHardPressure =
     Boolean(options.force) ||
     (autoMode === 'auto' && prelimCurrentTokens >= hardThreshold) ||
@@ -1044,6 +1049,9 @@ export function applyEpochObservationMasking(
 
   // Pass B: Scan new stale candidates ONLY when automatic masking is enabled (or options.force is set)
   let newPotentialSavings = 0;
+  const emergency = autoMode !== 'manual' && currentTokens >= emergencyThreshold;
+  const reserve: Candidate[] = [];
+  const keepCritical = buildProtectedToolSet(Math.min(2, keepRecentCount));
   const allowAutoScan = Boolean(options.force) || autoMode === 'auto' || autoMode === 'emergency';
 
   if (allowAutoScan) {
@@ -1060,7 +1068,8 @@ export function applyEpochObservationMasking(
 
         // Skip protected hot-window tool results, exempt tools (write/edit/ctx_*),
         // and exempt guidance/persona/skill/memory files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md, etc.)
-        if (protectedToolSet.has(coord)) continue;
+        const recent = protectedToolSet.has(coord);
+        if (recent && (!emergency || keepCritical.has(coord))) continue;
         const lowerName = part.name.toLowerCase();
         if (exemptTools.has(lowerName) || lowerName.startsWith('ctx_') || lowerName.includes('__ctx_')) continue;
         const callFullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
@@ -1069,7 +1078,7 @@ export function applyEpochObservationMasking(
         const inlineImageCount = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
         const imageTokens = inlineImageCount * 1_250;
         const origTokens = estimateTextTokens(part.content) + imageTokens;
-        if (origTokens < effectiveMinObsTokens) continue;
+        if (origTokens < effectiveMinObsTokens && (!emergency || origTokens < MIN_PRUNE_TOKENS)) continue;
 
         const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
         const obsId = deterministicObsId(
@@ -1093,7 +1102,8 @@ export function applyEpochObservationMasking(
         const savings = Math.max(0, origTokens - stubTokens);
         if (savings <= 0) continue;
 
-        candidates.push({
+        const secondPass = recent || origTokens < effectiveMinObsTokens;
+        (secondPass ? reserve : candidates).push({
           msgIdx: i,
           partIdx: j,
           obsId,
@@ -1103,9 +1113,17 @@ export function applyEpochObservationMasking(
           msgSeq: msg.seq,
           alreadyArchived: false,
         });
-        newPotentialSavings += savings;
+        if (!secondPass) newPotentialSavings += savings;
       }
     }
+  }
+
+  // Spend the smallest possible part of the hot tail, oldest first, only if the normal pass falls short.
+  const target = Math.floor(config.contextWindowTokens * 0.85);
+  for (const c of reserve) {
+    if (currentTokens - newPotentialSavings <= target) break;
+    candidates.push(c);
+    newPotentialSavings += c.estimatedSavings;
   }
 
   // 4. Mode + cache-aware dynamic breakeven + watermark floor + epoch cooldown gate
@@ -1147,10 +1165,10 @@ export function applyEpochObservationMasking(
     // Pure model-driven mode: never silently open new masking epochs
     triggerNewEpoch = false;
     reason = 'below_threshold';
-  } else if (
-    currentTokens >= emergencyThreshold &&
-    newPotentialSavings >= Math.min(16_000, config.epochMinSavingsTokens)
-  ) {
+  } else if (options.coldSweep && newPotentialSavings > 0) {
+    triggerNewEpoch = true;
+    reason = 'cold_cache_sweep';
+  } else if (emergency && newPotentialSavings > 0) {
     // Emergency cliff protection (>=88%): archive stale non-exempt tool outputs before irreversible host compaction
     triggerNewEpoch = true;
     reason = 'soft_watermark';
@@ -1375,6 +1393,7 @@ export function listTopPrunableOutputs(
   config: ContextLoomConfig,
   limit = 8,
   minTokens = 600,
+  pending: readonly PruneEntryResult[] = [],
 ): PrunableOutputMeta[] {
   const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
   const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
@@ -1456,6 +1475,7 @@ export function listTopPrunableOutputs(
         target,
         part.rawVendor,
       );
+      if (pending.some(p => p.obsId === obsId && p.callId === part.callId && p.seq === msg.seq)) continue;
       const archived = existingByObsId.get(obsId);
       if (
         archived &&
@@ -1509,6 +1529,7 @@ export function pruneObservations(
   req: PruneRequest,
   store: LoomStore,
   config: ContextLoomConfig,
+  batch: { pending?: PruneEntryResult[]; deferBelow?: number } = {},
 ): PruneResult {
   const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
   const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
@@ -1704,6 +1725,21 @@ export function pruneObservations(
     addExplicitRefOrCallId(item, trimmed);
   }
 
+  // Re-resolve queued refs against this timeline. A rewind may reuse both seq and callId.
+  const expected = new Map<string, string>();
+  for (const p of batch.pending ?? []) {
+    const key = `${p.seq}#${p.slot}`;
+    const entry = indexedByRef.get(key);
+    if (!entry || entry.part.callId !== p.callId || !p.obsId) continue;
+    const requested = explicitEntries.get(key);
+    if (requested) {
+      requested.note ??= p.note;
+      continue;
+    }
+    expected.set(key, p.obsId);
+    addExplicitEntry(entry, p.note);
+  }
+
   // Merge bulk throughSeq candidates
   interface PlannedTarget {
     entry: IndexedToolResult;
@@ -1730,156 +1766,167 @@ export function pruneObservations(
     return a.entry.slot - b.entry.slot;
   });
 
+  const existing = new Map(store.listObservationMetas(sessionId).map(obs => [obs.obsId, obs]));
+  const ready: Array<{ part: ToolResultPart; summaryLine: string; origTokens: number; result: PruneEntryResult }> = [];
+  for (const target of sortedTargets) {
+    const { entry, note, isExplicit } = target;
+    const { msg, part, slot, ref } = entry;
+    const seq = msg.seq;
+
+    if (isKept(entry)) {
+      if (isExplicit) {
+        skipped.push({
+          status: 'skipped',
+          seq,
+          ref,
+          callId: part.callId || undefined,
+          slot,
+          toolName: part.name,
+          reason: 'Excluded via keepSeqs/keepRefs/keepCallIds',
+        });
+      }
+      continue;
+    }
+    if (msg.protected) {
+      if (isExplicit) {
+        skipped.push({
+          status: 'skipped',
+          seq,
+          ref,
+          callId: part.callId || undefined,
+          slot,
+          toolName: part.name,
+          reason: 'Cannot prune protected active user turn',
+        });
+      }
+      continue;
+    }
+    if (part.maskedObsId) {
+      if (isExplicit) {
+        skipped.push({
+          status: 'skipped',
+          seq,
+          ref,
+          callId: part.callId || undefined,
+          slot,
+          toolName: part.name,
+          reason: 'Already pruned',
+        });
+      }
+      continue;
+    }
+
+    const lower = part.name.toLowerCase();
+    if (exemptTools.has(lower) || lower.startsWith('ctx_') || lower.includes('__ctx_')) {
+      if (isExplicit) {
+        skipped.push({
+          status: 'skipped',
+          seq,
+          ref,
+          callId: part.callId || undefined,
+          slot,
+          toolName: part.name,
+          reason: `Tool "${part.name}" is exempt from pruning`,
+        });
+      }
+      continue;
+    }
+
+    const fullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
+    if (!isExplicit && isExemptPath(fullPath, exemptPathRegexes)) {
+      // Bulk throughSeq NEVER touches protected guidance/memory/skill files
+      continue;
+    }
+
+    const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
+    const inlineImgs = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
+    const origTokens = estimateTextTokens(part.content) + inlineImgs * 1_250;
+
+    // Hard anti-negative-savings floor: skip tiny outputs before allocating obsId/blobs
+    if (origTokens < MIN_PRUNE_TOKENS || (!isExplicit && origTokens < 300)) {
+      skippedTinyCount++;
+      if (isExplicit) {
+        skipped.push({
+          status: 'skipped',
+          seq,
+          ref,
+          callId: part.callId || undefined,
+          slot,
+          toolName: part.name,
+          target: callTarget,
+          reason: `Too small (${origTokens} tok < ${MIN_PRUNE_TOKENS} min) — skipped to avoid stub bloat`,
+        });
+      }
+      continue;
+    }
+
+    const obsId = deterministicObsId(
+      sessionId,
+      part.name,
+      part.content,
+      part.isError,
+      part.images,
+      callTarget,
+      part.rawVendor,
+    );
+
+    if (expected.has(entry.key) && expected.get(entry.key) !== obsId) continue;
+    const archived = existing.get(obsId);
+    if (archived && (part.callId ? archived.callId === part.callId : archived.msgSeq === seq)) {
+      if (isExplicit) skipped.push({ status: 'skipped', seq, ref, reason: 'Already pruned' });
+      continue;
+    }
+
+    const summaryLine = note
+      ? `${part.name}${callTarget ? ` (${callTarget})` : ''}: ${note.replace(/\s+/g, ' ').slice(0, 220)}`
+      : summarizeObservationLine(
+          part.name,
+          part.content,
+          part.isError,
+          callTarget,
+          part.images?.length ?? 0,
+        );
+
+    // Estimate stub size before writing archive/blobs so we never commit negative savings
+    const previewStub = buildMaskStub(obsId, summaryLine, origTokens);
+    const previewStubTokens = estimateTextTokens(previewStub) + (part.images?.length ?? 0) * 24;
+    if (previewStubTokens >= origTokens) {
+      skippedTinyCount++;
+      if (isExplicit) {
+        skipped.push({
+          status: 'skipped',
+          seq,
+          ref,
+          callId: part.callId || undefined,
+          slot,
+          toolName: part.name,
+          target: callTarget,
+          reason: `Stub (${previewStubTokens} tok) >= original (${origTokens} tok) — skipped to avoid negative savings`,
+        });
+      }
+      continue;
+    }
+
+    ready.push({
+      part, summaryLine, origTokens,
+      result: { status: 'queued', seq, ref, slot, callId: part.callId, obsId, toolName: part.name,
+        target: callTarget, tokensSaved: origTokens - previewStubTokens, note },
+    });
+  }
+  const projected = ready.reduce((sum, item) => sum + item.result.tokensSaved!, 0);
+  if (ready.length === 0 || projected < (batch.deferBelow ?? 0)) {
+    return { queued: ready.map(item => item.result), pruned, skipped, totalTokensSaved, skippedTinyCount };
+  }
   store.runInTransaction(() => {
-    for (const target of sortedTargets) {
-      const { entry, note, isExplicit } = target;
-      const { msg, part, slot, ref } = entry;
-      const seq = msg.seq;
-
-      if (isKept(entry)) {
-        if (isExplicit) {
-          skipped.push({
-            status: 'skipped',
-            seq,
-            ref,
-            callId: part.callId || undefined,
-            slot,
-            toolName: part.name,
-            reason: 'Excluded via keepSeqs/keepRefs/keepCallIds',
-          });
-        }
-        continue;
-      }
-      if (msg.protected) {
-        if (isExplicit) {
-          skipped.push({
-            status: 'skipped',
-            seq,
-            ref,
-            callId: part.callId || undefined,
-            slot,
-            toolName: part.name,
-            reason: 'Cannot prune protected active user turn',
-          });
-        }
-        continue;
-      }
-      if (part.maskedObsId) {
-        if (isExplicit) {
-          skipped.push({
-            status: 'skipped',
-            seq,
-            ref,
-            callId: part.callId || undefined,
-            slot,
-            toolName: part.name,
-            reason: 'Already pruned',
-          });
-        }
-        continue;
-      }
-
-      const lower = part.name.toLowerCase();
-      if (exemptTools.has(lower) || lower.startsWith('ctx_') || lower.includes('__ctx_')) {
-        if (isExplicit) {
-          skipped.push({
-            status: 'skipped',
-            seq,
-            ref,
-            callId: part.callId || undefined,
-            slot,
-            toolName: part.name,
-            reason: `Tool "${part.name}" is exempt from pruning`,
-          });
-        }
-        continue;
-      }
-
-      const fullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
-      if (!isExplicit && isExemptPath(fullPath, exemptPathRegexes)) {
-        // Bulk throughSeq NEVER touches protected guidance/memory/skill files
-        continue;
-      }
-
-      const callTarget = part.callId ? callTargets.get(part.callId) : undefined;
-      const inlineImgs = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
-      const origTokens = estimateTextTokens(part.content) + inlineImgs * 1_250;
-
-      // Hard anti-negative-savings floor: skip tiny outputs before allocating obsId/blobs
-      if (origTokens < MIN_PRUNE_TOKENS || (!isExplicit && origTokens < 300)) {
-        skippedTinyCount++;
-        if (isExplicit) {
-          skipped.push({
-            status: 'skipped',
-            seq,
-            ref,
-            callId: part.callId || undefined,
-            slot,
-            toolName: part.name,
-            target: callTarget,
-            reason: `Too small (${origTokens} tok < ${MIN_PRUNE_TOKENS} min) — skipped to avoid stub bloat`,
-          });
-        }
-        continue;
-      }
-
-      const obsId = deterministicObsId(
-        sessionId,
-        part.name,
-        part.content,
-        part.isError,
-        part.images,
-        callTarget,
-        part.rawVendor,
-      );
-
-      const summaryLine = note
-        ? `${part.name}${callTarget ? ` (${callTarget})` : ''}: ${note.replace(/\s+/g, ' ').slice(0, 220)}`
-        : summarizeObservationLine(
-            part.name,
-            part.content,
-            part.isError,
-            callTarget,
-            part.images?.length ?? 0,
-          );
-
-      // Estimate stub size before writing archive/blobs so we never commit negative savings
-      const previewStub = buildMaskStub(obsId, summaryLine, origTokens);
-      const previewStubTokens = estimateTextTokens(previewStub) + (part.images?.length ?? 0) * 24;
-      if (previewStubTokens >= origTokens) {
-        skippedTinyCount++;
-        if (isExplicit) {
-          skipped.push({
-            status: 'skipped',
-            seq,
-            ref,
-            callId: part.callId || undefined,
-            slot,
-            toolName: part.name,
-            target: callTarget,
-            reason: `Stub (${previewStubTokens} tok) >= original (${origTokens} tok) — skipped to avoid negative savings`,
-          });
-        }
-        continue;
-      }
-
+    for (const { part, summaryLine, origTokens, result } of ready) {
+      const { seq, ref } = result;
+      const obsId = result.obsId!;
       const { archiveText, blobPath } = buildArchivePayloadForToolResult(part, store, false);
       const stub = buildMaskStub(obsId, summaryLine, origTokens, blobPath);
       const stubTokens = estimateTextTokens(stub) + (part.images?.length ?? 0) * 24;
       if (stubTokens >= origTokens) {
         skippedTinyCount++;
-        if (isExplicit) {
-          skipped.push({
-            status: 'skipped',
-            seq,
-            ref,
-            callId: part.callId || undefined,
-            slot,
-            toolName: part.name,
-            target: callTarget,
-            reason: `Stub (${stubTokens} tok) >= original (${origTokens} tok) — skipped to avoid negative savings`,
-          });
-        }
+        skipped.push({ status: 'skipped', seq, ref, reason: 'Stub larger than original' });
         continue;
       }
 
@@ -1887,7 +1934,7 @@ export function pruneObservations(
       const obs: ArchivedObservation = {
         obsId,
         sessionId,
-        msgSeq: msg.seq,
+        msgSeq: seq,
         toolName: part.name,
         callId: part.callId ?? '',
         summaryLine,
@@ -1899,18 +1946,7 @@ export function pruneObservations(
       };
       store.saveObservation(obs);
       totalTokensSaved += saved;
-      pruned.push({
-        status: 'pruned',
-        seq,
-        ref,
-        callId: part.callId || undefined,
-        slot,
-        obsId,
-        toolName: part.name,
-        target: callTarget,
-        tokensSaved: saved,
-        note,
-      });
+      pruned.push({ ...result, status: 'pruned', tokensSaved: saved });
     }
   });
 

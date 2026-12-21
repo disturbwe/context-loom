@@ -480,7 +480,7 @@ rl.on('line', (line) => {
     expect(formatted.orcaSummary).toBe('卸载 3 条输出 · 约省 28,400 tokens · seq 3、seq 7、seq 11');
   });
 
-  it('defaults proxy to pure manual mode (0 auto-mask) and executes ctx_prune inside Gemini SSE loop with prune activity', async () => {
+  it('commits a batch above the savings threshold in the Gemini SSE loop with prune activity', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-prune-e2e-'));
     const actDir = path.join(tmpDir, 'act');
     fs.mkdirSync(actDir, { mode: 0o700 });
@@ -538,18 +538,19 @@ rl.on('line', (line) => {
     });
     cleanups.push(() => new Promise<void>((r) => upstream.server.close(() => r())));
 
-    // Note: NO autoMaskMode override -> uses new pure 'manual' default!
+    // Exercise immediate commit by exceeding 40K savings without crossing the emergency watermark.
     const proxy = await startLoomProxy({
       port: 0,
       dataDir: path.join(tmpDir, 'db'),
       injectTools: true,
+      engine: { firstTimeOffloadEnabled: false },
     });
     cleanups.push(async () => {
       await proxy.close();
       proxy.engine.store.close();
     });
 
-    const bigLog = 'verbose_shard_ok_line\n'.repeat(300);
+    const bigLog = 'verbose_shard_ok_line\n'.repeat(7500);
     const resp = await fetch(
       `${proxy.url}/loom-act/${nonce}/loom/${upstream.url}/v1internal:streamGenerateContent?alt=sse`,
       {

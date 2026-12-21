@@ -28,10 +28,11 @@ export interface McpServerOptions {
  * for Claude Code, Codex, Antigravity, Cursor, OpenCode, and ZCode.
  */
 export async function runMcpStdioServer(options?: McpServerOptions): Promise<void> {
-  const resolvedDataDir = options?.dataDir?.trim() || loadProxyConfig().dataDir;
+  const config = loadProxyConfig();
+  const resolvedDataDir = options?.dataDir?.trim() || config.dataDir;
   const store = options?.store ?? (await createLoomStore(resolvedDataDir));
   const ownsStore = !options?.store;
-  const engine = new ContextLoomEngine(store);
+  const engine = new ContextLoomEngine(store, config.engine);
   const rawBoundSession =
     options?.defaultSessionId !== undefined
       ? options.defaultSessionId

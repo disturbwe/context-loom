@@ -63,19 +63,30 @@ export interface ObservationMeta {
   createdAt: number;
 }
 
+export interface CacheHistoryRow {
+  sessionId: string;
+  model?: string;
+  createdAt: number;
+  inputTokens: number;
+  cachedTokens: number;
+  missReason: CacheEvent['missReason'];
+}
+
 export interface LoomStore {
   readonly backend: 'sqlite' | 'memory';
   readonly dataDir: string;
   runInTransaction<T>(fn: () => T): T;
   ensureSession(sessionId: string, meta?: { agent?: string; model?: string; workspace?: string }): void;
   getLatestSessionId(): string | undefined;
+  getLastRequest(sessionId: string): { model?: string; createdAt: number } | undefined;
+  listCacheHistory(sinceMs: number): CacheHistoryRow[];
   saveObservation(obs: ArchivedObservation): void;
   getObservation(sessionId: string, obsId: string): ArchivedObservation | undefined;
   listObservations(sessionId: string): ArchivedObservation[];
   listObservationMetas(sessionId: string): ObservationMeta[];
   saveBlock(block: FoldedBlock): void;
   getBlock(sessionId: string, blockId: string): FoldedBlock | undefined;
-  listBlocks(sessionId: string, options?: { includeInactive?: boolean }): FoldedBlock[];
+  listBlocks(sessionId: string, options?: { includeInactive?: boolean; metadataOnly?: boolean }): FoldedBlock[];
   deactivateBlocks(sessionId: string): number;
   deleteBlock(sessionId: string, blockId: string): boolean;
   upsertLedger(entry: LedgerEntry): void;
@@ -267,6 +278,7 @@ class SqliteLoomStore implements LoomStore {
         repay_tokens INTEGER NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_cache_time ON cache_events(created_at);
       CREATE INDEX IF NOT EXISTS idx_cache_session ON cache_events(session_id, id);
 
       CREATE TABLE IF NOT EXISTS loom_events (
@@ -312,6 +324,7 @@ class SqliteLoomStore implements LoomStore {
       );
       CREATE INDEX IF NOT EXISTS idx_turn_metrics_session ON turn_metrics(session_id, id);
       CREATE INDEX IF NOT EXISTS idx_turn_metrics_time ON turn_metrics(created_at);
+      CREATE INDEX IF NOT EXISTS idx_turn_metrics_request ON turn_metrics(session_id, created_at, request_seq);
       CREATE INDEX IF NOT EXISTS idx_turn_metrics_model ON turn_metrics(model, created_at);
     `);
     try {
@@ -418,18 +431,38 @@ class SqliteLoomStore implements LoomStore {
       .run(sessionId, meta?.agent ?? null, meta?.model ?? null, meta?.workspace ?? null, now, now);
   }
 
-  private upsertFts(sessionId: string, refId: string, refType: string, title: string, body: string): void {
+  private upsertFts(sessionId: string, refId: string, refType: string, title: string, body: string, replace = true): void {
     if (!this.ftsAvailable) return;
     try {
-      this.db
-        .prepare(`DELETE FROM archive_fts WHERE session_id = ? AND ref_id = ? AND ref_type = ?`)
-        .run(sessionId, refId, refType);
+      // FTS5 has no index on these metadata columns. New archives have nothing to delete.
+      if (replace) {
+        this.db.prepare(`DELETE FROM archive_fts WHERE session_id = ? AND ref_id = ? AND ref_type = ?`)
+          .run(sessionId, refId, refType);
+      }
       this.db
         .prepare(`INSERT INTO archive_fts (session_id, ref_id, ref_type, title, body) VALUES (?, ?, ?, ?, ?)`)
         .run(sessionId, refId, refType, title, body.slice(0, 500_000));
     } catch {
       // Non-fatal: fallback LIKE search still works
     }
+  }
+
+  getLastRequest(sessionId: string) {
+    const row = this.db.prepare(`SELECT created_at, model FROM turn_metrics WHERE session_id = ? ORDER BY id DESC LIMIT 1`).get(sessionId);
+    return row ? { createdAt: Number(row.created_at), model: row.model ? String(row.model) : undefined } : undefined;
+  }
+
+  listCacheHistory(sinceMs: number): CacheHistoryRow[] {
+    return this.db.prepare(`
+      SELECT c.session_id, c.created_at, c.input_tokens, c.cached_tokens, c.miss_reason, t.model
+      FROM cache_events c LEFT JOIN turn_metrics t
+        ON t.session_id=c.session_id AND t.created_at=c.created_at AND t.request_seq=c.request_seq
+      WHERE c.created_at >= ? ORDER BY c.created_at, c.id
+    `).all(sinceMs).map(r => ({
+      sessionId: String(r.session_id), model: r.model ? String(r.model) : undefined,
+      createdAt: Number(r.created_at), inputTokens: Number(r.input_tokens), cachedTokens: Number(r.cached_tokens),
+      missReason: r.miss_reason as CacheEvent['missReason'],
+    }));
   }
 
   getLatestSessionId(): string | undefined {
@@ -441,6 +474,8 @@ class SqliteLoomStore implements LoomStore {
 
   saveObservation(obs: ArchivedObservation): void {
     this.ensureSession(obs.sessionId);
+    const existing = this.db.prepare('SELECT 1 FROM observations WHERE session_id = ? AND obs_id = ?')
+      .get(obs.sessionId, obs.obsId);
     this.db
       .prepare(
         `INSERT OR REPLACE INTO observations
@@ -461,7 +496,7 @@ class SqliteLoomStore implements LoomStore {
         obs.stubText ?? null,
         obs.createdAt,
       );
-    this.upsertFts(obs.sessionId, obs.obsId, 'observation', `${obs.toolName} ${obs.summaryLine}`, obs.contentText);
+    this.upsertFts(obs.sessionId, obs.obsId, 'observation', `${obs.toolName} ${obs.summaryLine}`, obs.contentText, Boolean(existing));
   }
 
   getObservation(sessionId: string, obsId: string): ArchivedObservation | undefined {
@@ -535,6 +570,7 @@ class SqliteLoomStore implements LoomStore {
       'block',
       block.topic,
       `${block.summaryMarkdown}\n${readableOriginals}`,
+      false,
     );
   }
 
@@ -546,10 +582,16 @@ class SqliteLoomStore implements LoomStore {
     return mapBlockRow(row);
   }
 
-  listBlocks(sessionId: string, options?: { includeInactive?: boolean }): FoldedBlock[] {
+  listBlocks(sessionId: string, options?: { includeInactive?: boolean; metadataOnly?: boolean }): FoldedBlock[] {
+    // SHA-256 already covers the complete span (including message count). Only legacy rows need the payload.
+    const columns = options?.metadataOnly
+      ? `block_id, session_id, start_seq, end_seq, topic, summary_markdown, original_tokens, summary_tokens,
+         spill_file_path, tier, created_at, active, span_hash,
+         CASE WHEN NOT coalesce(length(span_hash), 0) THEN original_messages_json END AS original_messages_json`
+      : '*';
     const sql = options?.includeInactive
-      ? `SELECT * FROM blocks WHERE session_id = ? ORDER BY start_seq ASC`
-      : `SELECT * FROM blocks WHERE session_id = ? AND active = 1 ORDER BY start_seq ASC`;
+      ? `SELECT ${columns} FROM blocks WHERE session_id = ? ORDER BY start_seq ASC`
+      : `SELECT ${columns} FROM blocks WHERE session_id = ? AND active = 1 ORDER BY start_seq ASC`;
     const rows = this.db.prepare(sql).all(sessionId);
     return rows.map(mapBlockRow);
   }
@@ -998,6 +1040,17 @@ class MemoryLoomStore implements LoomStore {
     });
   }
 
+  getLastRequest(sessionId: string) {
+    return this.turnMetrics.findLast(t => t.sessionId === sessionId);
+  }
+
+  listCacheHistory(sinceMs: number): CacheHistoryRow[] {
+    const models = new Map(this.turnMetrics.map(t => [`${t.sessionId}:${t.createdAt}:${t.requestSeq}`, t.model]));
+    return this.listCacheEvents({ sinceMs }).map(e => ({
+      ...e, model: models.get(`${e.sessionId}:${e.createdAt}:${e.requestSeq}`),
+    }));
+  }
+
   getLatestSessionId(): string | undefined {
     let latestId: string | undefined;
     let latestTs = -1;
@@ -1046,7 +1099,7 @@ class MemoryLoomStore implements LoomStore {
     return this.blocks.get(sessionId)?.get(blockId);
   }
 
-  listBlocks(sessionId: string, options?: { includeInactive?: boolean }): FoldedBlock[] {
+  listBlocks(sessionId: string, options?: { includeInactive?: boolean; metadataOnly?: boolean }): FoldedBlock[] {
     const all = [...(this.blocks.get(sessionId)?.values() ?? [])];
     const filtered = options?.includeInactive ? all : all.filter((b) => b.active !== false);
     return filtered.sort((a, b) => a.startSeq - b.startSeq);
@@ -1299,7 +1352,7 @@ function mapBlockRow(r: Record<string, unknown>): FoldedBlock {
     endSeq: Number(r.end_seq),
     topic: String(r.topic),
     summaryMarkdown: String(r.summary_markdown),
-    originalMessagesJson: String(r.original_messages_json),
+    originalMessagesJson: String(r.original_messages_json ?? ''),
     originalTokens: Number(r.original_tokens),
     summaryTokens: Number(r.summary_tokens),
     spillFilePath: r.spill_file_path ? String(r.spill_file_path) : undefined,
@@ -1373,6 +1426,9 @@ function summarizeLoomEventRows(
       case 'nudge_injected':
         nudgesInjected++;
         pendingNudgeBySession.set(sid, true);
+        break;
+      case 'pending_prune_flush':
+        totalTokensSavedByPrune += saved;
         break;
       case 'tool_ctx_prune':
         pruneCalls++;

@@ -233,6 +233,7 @@ export function doesBlockMatchTimeline(
     return false;
   }
 
+  if (block.spanHash) return computeSpanHash(slice) === block.spanHash;
   const sig = getBlockSpanSignature(block);
   if (!sig) return false;
   if (slice.length !== sig.length) return false;
@@ -324,11 +325,11 @@ export function commitFoldBatch(
     const outcome: FoldRangeOutcome = store.runInTransaction(() => {
       // Only treat active blocks still matching the current timeline as overlapping
       const activeBlocks = store
-        .listBlocks(sessionId)
-        .filter((b) => doesBlockMatchTimeline(messages, b));
+        .listBlocks(sessionId, { metadataOnly: true })
+        .filter((b) => b.endSeq >= snapped.startSeq && b.startSeq <= snapped.endSeq);
 
       const overlapping = activeBlocks.find(
-        (b) => b.endSeq >= snapped.startSeq && b.startSeq <= snapped.endSeq,
+        (b) => doesBlockMatchTimeline(messages, b),
       );
       if (overlapping) {
         return {
@@ -440,6 +441,13 @@ export function applyFoldedBlocks(
     .sort((a, b) => a.startSeq - b.startSeq);
   if (validBlocks.length === 0) return [...messages];
 
+  return substituteBlocks(messages, validBlocks);
+}
+
+export function substituteBlocks(
+  messages: readonly CanonicalMessage[],
+  validBlocks: readonly FoldedBlock[],
+): CanonicalMessage[] {
   const out: CanonicalMessage[] = [];
   const emittedBlockIds = new Set<string>();
 

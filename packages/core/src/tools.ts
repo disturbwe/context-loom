@@ -281,10 +281,11 @@ export function executeLoomTool(
               ? 'extract'
               : 'discard';
       const detailParts: string[] = [];
+      if (res.queued?.length) detailParts.push(`queued=${res.queued.length}`);
       if (modeTag) detailParts.push(`mode=${modeTag}`, `discard=${discardCount}`, `extract=${extractCount}`);
       if (reason) detailParts.push(`reason=${reason.slice(0, 80)}`);
       else if (res.pruned.length > 0) detailParts.push(`refs=${res.pruned.map((p) => p.ref ?? p.seq).join(',')}`);
-      else detailParts.push('skipped');
+      else if (!res.queued?.length) detailParts.push('skipped');
       engine.recordEvent(sessionId, {
         kind: 'tool_ctx_prune',
         tokensSaved: res.totalTokensSaved,
@@ -296,8 +297,11 @@ export function executeLoomTool(
           ? ` (${res.skippedTinyCount} tiny/negative-savings skipped)`
           : '';
       const lines: string[] = [
-        `Prune complete: ${res.pruned.length} pruned, ${res.skipped.length} skipped${tinyNote}, ~${formatTokenCount(res.totalTokensSaved)} tokens saved.`,
+        res.queued?.length
+          ? `Prune deferred: ${res.queued.length} queued to preserve the hot cache. Prefix unchanged until batch commit, fold, pressure or cold start. ${res.skipped.length} skipped.`
+          : `Prune complete: ${res.pruned.length} pruned, ${res.skipped.length} skipped${tinyNote}, ~${formatTokenCount(res.totalTokensSaved)} tokens saved.`,
       ];
+      for (const p of res.queued ?? []) lines.push(`  + queued ref ${p.ref} (${p.toolName})`);
       for (const p of res.pruned) {
         const label = p.ref ? `ref ${p.ref}` : `seq ${p.seq}`;
         lines.push(
@@ -308,7 +312,7 @@ export function executeLoomTool(
         const label = s.ref ? `ref ${s.ref}` : s.callId ? `callId ${s.callId}` : `seq ${s.seq}`;
         lines.push(`  - skipped ${label}: ${s.reason}`);
       }
-      return { text: lines.join('\n'), isError: res.pruned.length === 0 };
+      return { text: lines.join('\n'), isError: res.pruned.length === 0 && !res.queued?.length };
     }
 
     case 'ctx_fold': {
@@ -453,6 +457,7 @@ export function executeLoomTool(
       return {
         text: [
           `Prompt Cache Ledger (${summary.totalRequests} requests):`,
+          engine.formatCacheLifetime(sessionId),
           `- Hit rate: ${(summary.hitRate * 100).toFixed(1)}% (cached=${formatTokenCount(summary.totalCachedTokens)}, uncached_in=${formatTokenCount(summary.totalInputTokens)}, out=${formatTokenCount(summary.totalOutputTokens)})`,
           `- Repay from epoch masking: ${formatTokenCount(summary.epochMaskRepayTokens)} tok`,
           `- Repay from manual folding: ${formatTokenCount(summary.foldRepayTokens)} tok`,

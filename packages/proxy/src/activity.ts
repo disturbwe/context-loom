@@ -205,14 +205,15 @@ export function buildToolActivityEvent(
         const label = `seq ${m[1]}`;
         if (!seqs.includes(label)) seqs.push(label);
       }
-      const failed = isError || prunedCount === 0;
+      const queued = Number(/(\d+)\s+queued/i.exec(resultText)?.[1] ?? 0);
+      const failed = isError || (prunedCount === 0 && queued === 0);
       return {
         kind: 'prune',
         failed,
         count: prunedCount,
         estimatedSaved: saved > 0 ? saved : undefined,
         ranges: seqs.slice(0, 4),
-        reason: failed
+        reason: queued ? `待合并 ${queued} 条` : failed
           ? resultText.split('\n')[0]?.trim().slice(0, 80)
           : skippedCount > 0
             ? `${skippedCount} 条跳过`

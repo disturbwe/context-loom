@@ -38,6 +38,7 @@ export function sanitizeProtocol(
     droppedOrphanToolResults: 0,
     mergedConsecutiveRoles: 0,
     repairedCallIds: [],
+    synthesizedCallIds: [],
   };
 
   // Pass 1: collect all tool_call callIds and all tool_result callIds
@@ -108,6 +109,7 @@ export function sanitizeProtocol(
     if (missingCalls.length > 0 && strategy === 'synthesize') {
       const synthParts: ToolResultPart[] = missingCalls.map((c) => {
         report.synthesizedToolResults++;
+        report.synthesizedCallIds.push(c.callId);
         report.repairedCallIds.push(c.callId);
         return {
           type: 'tool_result',

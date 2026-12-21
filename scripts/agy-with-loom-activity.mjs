@@ -100,6 +100,10 @@ export function formatLoomActivity(event) {
       break;
     }
     case 'prune': {
+      if (!failed && !count && reason) {
+        orcaSummary = reason;
+        break;
+      }
       const n = count && count > 0 ? `卸载 ${count} 条输出` : '卸载输出';
       const outcome = failed ? (count && count > 0 ? '部分成功' : '失败') : undefined;
       orcaSummary = [n, outcome, failed ? reason : undefined, savings, coverage].filter(Boolean).join(' · ');

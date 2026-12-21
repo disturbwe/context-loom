@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { LoomStore } from './store.js';
+import type { CacheHistoryRow, LoomStore } from './store.js';
 import type { CacheEvent, CacheSummary, CanonicalMessage } from './types.js';
 
 /**
@@ -24,10 +24,60 @@ export function computePrefixHash(messages: readonly CanonicalMessage[]): string
   return h.digest('hex').slice(0, 16);
 }
 
+const IDLE_BUCKETS = [30, 90, 180, 300, 600, 1200, 2400, 4500, 7200];
+
+export interface CacheLifetime {
+  estimatedTtlSec: number;
+  samples: number;
+  source: 'dynamic' | 'fallback' | 'config';
+}
+
+export function estimateCacheLifetimes(rows: CacheHistoryRow[], now: number): Map<string, CacheLifetime> {
+  const previous = new Map<string, CacheHistoryRow>();
+  const models = new Map<string, { gap: number; weight: number; hit: boolean }[]>();
+  for (const row of rows) {
+    const prev = previous.get(row.sessionId);
+    previous.set(row.sessionId, row);
+    if (!row.model || prev?.model !== row.model) continue;
+    if (['epoch_mask_repay', 'fold_repay', 'cold_cache_sweep'].includes(row.missReason)) continue;
+    const prompt = prev.inputTokens + prev.cachedTokens;
+    const gap = (row.createdAt - prev.createdAt) / 1000;
+    if (prompt < 10_000 || gap < 30) continue;
+    const ratio = row.cachedTokens / prompt;
+    if (ratio > 0.15 && ratio < 0.5) continue;
+    const samples = models.get(row.model) ?? [];
+    samples.push({ gap, weight: 0.5 ** ((now - row.createdAt) / (48 * 3600_000)), hit: ratio >= 0.5 });
+    if (samples.length > 200) samples.shift();
+    models.set(row.model, samples);
+  }
+
+  const result = new Map<string, CacheLifetime>();
+  for (const [model, samples] of models) {
+    const buckets = IDLE_BUCKETS.map(lower => ({ lower, total: 0, hits: 0 }));
+    for (const sample of samples) {
+      const bucket = buckets.findLast(b => sample.gap >= b.lower)!;
+      bucket.total += sample.weight;
+      if (sample.hit) bucket.hits += sample.weight;
+    }
+    const expired = buckets.find(b => b.total >= 3 && b.hits < b.total / 2);
+    // Avoid sweeping at 10 minutes if the provider demonstrably retains longer prefixes.
+    const lastHot = buckets.findLastIndex(b => b.total >= 3 && b.hits >= b.total / 2);
+    const lowerBound = lastHot >= 0 ? IDLE_BUCKETS[lastHot + 1] ?? 7200 : 0;
+    result.set(model, {
+      estimatedTtlSec: expired?.lower ?? Math.max(600, lowerBound),
+      samples: samples.length,
+      source: expired || lowerBound > 600 ? 'dynamic' : 'fallback',
+    });
+  }
+  return result;
+}
+
 export class CacheTracker {
+  private lifetimes = new Map<string, CacheLifetime>();
+  private refreshAt = 0;
   private lastPrefixHash = new Map<string, string>();
   private lastRequestSeq = new Map<string, number>();
-  private pendingChangeReason = new Map<string, 'epoch_mask_repay' | 'fold_repay'>();
+  private pendingChangeReason = new Map<string, 'epoch_mask_repay' | 'fold_repay' | 'cold_cache_sweep'>();
 
   constructor(
     private readonly store: LoomStore,
@@ -35,7 +85,29 @@ export class CacheTracker {
     private readonly onCacheEventRecorded?: (event: CacheEvent) => void,
   ) {}
 
-  markPrefixMutated(sessionId: string, reason: 'epoch_mask_repay' | 'fold_repay'): void {
+  lifetime(model: string, override?: number | Record<string, number>): CacheLifetime {
+    const now = Date.now();
+    if (now >= this.refreshAt) {
+      this.lifetimes = estimateCacheLifetimes(this.store.listCacheHistory(now - 7 * 86400_000), now);
+      this.refreshAt = now + 300_000;
+    }
+    const estimate = this.lifetimes.get(model) ?? { estimatedTtlSec: 600, samples: 0, source: 'fallback' as const };
+    const configured = typeof override === 'number' ? override : override?.[model];
+    return configured && configured > 0 && Number.isFinite(configured)
+      ? { ...estimate, estimatedTtlSec: configured, source: 'config' }
+      : estimate;
+  }
+
+  hasUsage(sessionId: string): boolean {
+    return this.lastRequestSeq.has(sessionId);
+  }
+
+  hasPendingMutation(sessionId: string): boolean {
+    return this.pendingChangeReason.has(sessionId);
+  }
+
+  markPrefixMutated(sessionId: string, reason: 'epoch_mask_repay' | 'fold_repay' | 'cold_cache_sweep'): void {
+    if (reason === 'epoch_mask_repay' && this.hasPendingMutation(sessionId)) return;
     this.pendingChangeReason.set(sessionId, reason);
   }
 
@@ -55,7 +127,9 @@ export class CacheTracker {
     let missReason: CacheEvent['missReason'];
     let repayTokens = 0;
 
-    if (!prevHash) {
+    if (pendingMutation === 'cold_cache_sweep') {
+      missReason = pendingMutation;
+    } else if (!prevHash) {
       missReason = 'cold_start';
     } else if (pendingMutation) {
       missReason = pendingMutation;

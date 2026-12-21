@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ContextLoomEngine,
   classifyMessage,
@@ -1468,5 +1468,116 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     expect(obs.harvestRate).toBe(1);
     expect(obs.foldCalls).toBe(1);
     expect(obs.totalTokensSavedByFold).toBeGreaterThan(20_000);
+  });
+});
+
+describe('Cache-aware pruning', () => {
+  function history(count: number, size = 12_000): CanonicalMessage[] {
+    const messages: CanonicalMessage[] = [];
+    for (let i = 0; i < count; i++) {
+      const callId = `call${i}`;
+      messages.push(
+        { id: 'a' + i, seq: 2*i+1, role: 'assistant', parts: [{ type: 'tool_call', callId, name: 'read', argsJson: '{}' }] },
+        { id: 't' + i, seq: 2*i+2, role: 'tool', parts: [{ type: 'tool_result', callId, name: 'read', content: callId + 'x'.repeat(size) }] },
+      );
+    }
+    return messages;
+  }
+
+  it('infers expiry by model without treating replica drift, local mutations or ambiguous ratios as misses', async () => {
+    const { engine, store } = await makeTempEngine();
+    const clock = vi.spyOn(Date, 'now');
+    const start = Date.now() - 3600_000;
+    try {
+      for (let i = 0; i < 12; i++) {
+        const sid = 's' + i;
+        clock.mockReturnValue(start);
+        engine.materialize(sid, [], { model: 'fixture' });
+        engine.cache.recordUsage(sid, { inputTokens: 20_000, cachedTokens: 0, outputTokens: 1 }, 'hash');
+        clock.mockReturnValue(start + (i < 5 ? 60_000 : 240_000));
+        if (i === 10) engine.cache.markPrefixMutated(sid, 'fold_repay');
+        engine.cache.recordUsage(sid, { inputTokens: 1000, cachedTokens: i < 4 ? 18_000 : i === 11 ? 7000 : 0, outputTokens: 1 }, 'hash');
+      }
+      clock.mockRestore();
+      const fresh = new ContextLoomEngine(store);
+      expect(fresh.cache.lifetime('fixture')).toEqual({ source: 'dynamic', estimatedTtlSec: 180, samples: 10 });
+      expect(fresh.cache.lifetime('unknown').estimatedTtlSec).toBe(600);
+      expect(fresh.cache.lifetime('fixture', { fixture: 900 }).estimatedTtlSec).toBe(900);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('leaves queued refs intact, deduplicates them and commits notes at the batch threshold', async () => {
+    const { engine } = await makeTempEngine();
+    const h = history(3, 80_000);
+    const first = engine.materialize('batch', h, { model: 'fixture' });
+    const req = { items: [{ seq: 2, note: 'first note' }] };
+    expect(executeLoomTool(engine, 'batch', h, 'ctx_prune', req).text).toContain('1 queued');
+    expect(engine.prune('batch', h, req).queued).toHaveLength(1);
+    expect(engine.materialize('batch', h, { model: 'fixture' }).prefixHash).toBe(first.prefixHash);
+    expect(engine.formatStatus('batch', h)).not.toContain('ref 2 [');
+    expect(engine.prune('batch', h, { seqs: [4] }).pruned).toHaveLength(2);
+    const after = engine.materialize('batch', h, { model: 'fixture' });
+    expect(JSON.stringify(after.messages[1])).toContain('first note');
+    expect(after.prefixHash).not.toBe(first.prefixHash);
+  });
+
+  it('sweeps stale results and flushes queued hot refs on expiry, leaving previews read-only', async () => {
+    const { engine } = await makeTempEngine({ coldAfterSec: 90, keepRecentToolResults: 2 });
+    const h = history(5);
+    const opts = { model: 'fixture' };
+    engine.materialize('cold', h, opts);
+    engine.prune('cold', h, { seqs: [10] });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 91_000);
+    try {
+      expect(engine.materialize('cold', h, { ...opts, dryRun: true }).masking.maskedCount).toBe(0);
+      const cold = engine.materialize('cold', h, opts);
+      expect(cold.masking.maskedCount).toBe(4);
+      expect(engine.materialize('cold', h, opts).prefixHash).toBe(cold.prefixHash);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('flushes at 72% or on a fold and never applies pending notes to reused refs', async () => {
+    const { engine } = await makeTempEngine();
+    const h = history(5);
+    for (const sid of ['pressure', 'fold', 'rewind']) {
+      engine.materialize(sid, h, { model: 'fixture' });
+      engine.prune(sid, h, { items: [{ seq: 2, note: 'preserved' }] });
+    }
+    const active = engine.materialize('pressure', h, { contextWindowOverride: 21_000 });
+    expect(JSON.stringify(active.messages[1])).toContain('preserved');
+    engine.fold('fold', h, [{ startSeq: 3, endSeq: 4, summary: 'done' }]);
+    expect(JSON.stringify(engine.materialize('fold', h).messages[1])).toContain('preserved');
+    const rewritten = engine.materialize('rewind', history(5, 12_001), { contextWindowOverride: 21_000 });
+    expect(rewritten.masking.maskedCount).toBe(0);
+  });
+
+  it('pauses routine advice for four requests after a miss, except above 82%', async () => {
+    const { engine } = await makeTempEngine({ autoMaskMode: 'manual' });
+    const h = history(5);
+    for (const sid of ['normal', 'urgent']) {
+      const mat = engine.materialize(sid, h, { model: 'fixture' });
+      for (let i = 0; i < 2; i++) engine.cache.recordUsage(sid, { inputTokens: mat.materializedTokens, cachedTokens: 0, outputTokens: 1 }, mat.prefixHash);
+    }
+    expect(engine.materialize('urgent', h, { contextWindowOverride: 19_000 }).advisory).toBeTruthy();
+    for (let i = 0; i < 4; i++) expect(engine.materialize('normal', h, { contextWindowOverride: 21_000 }).advisory).toBeUndefined();
+    expect(engine.materialize('normal', h, { contextWindowOverride: 21_000 }).advisory).toBeTruthy();
+  });
+
+  it('archives matched argument-heavy tool groups as a last resort while preserving the tail and restore path', async () => {
+    const { engine, store } = await makeTempEngine({ contextWindowTokens: 30_000 });
+    const h = history(14);
+    for (const m of h) {
+      const part = m.parts[0]!;
+      if (part.type === 'tool_call') part.argsJson = JSON.stringify({ code: 'large script '.repeat(700) });
+    }
+    const r = engine.materialize('large', h);
+    expect(r.watermarkRatio).toBeLessThanOrEqual(0.85);
+    expect(r.messages.at(-1)?.parts).toEqual(h.at(-1)?.parts);
+    expect(engine.restore('large', store.listBlocks('large')[0]!.blockId).text).toContain('large script');
+    expect(engine.materialize('large', h).prefixHash).toBe(r.prefixHash);
   });
 });
