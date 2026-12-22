@@ -1512,6 +1512,66 @@ describe('Cache-aware pruning', () => {
     expect(rewritten.masking.maskedCount).toBe(0);
   });
 
+  function oldDiscussion(): CanonicalMessage[] {
+    return Array.from({ length: 32 }, (_, i) => ({
+      id: String(i), seq: i + 1, role: 'assistant',
+      parts: [{ type: 'text', text: 'x'.repeat(14_000) }],
+    }));
+  }
+
+  it('promotes exhausted pruning at 68% but keeps low water and heavy tools prune-first', async () => {
+    const { engine } = await makeTempEngine({ autoMaskMode: 'manual' });
+    for (const [sid, h] of [['discussion', oldDiscussion()], ['tools', history(35)]] as const) {
+      const low = engine.materialize(sid, h, { contextWindowOverride: 512_000 });
+      expect(low.advisory).toContain('Prefer ctx_prune');
+      engine.resetSessionNudge(sid);
+      const mat = engine.materialize(sid, h, { contextWindowOverride: Math.round(low.materializedTokens / 0.68) });
+      expect(mat.watermarkRatio).toBeCloseTo(0.68, 2);
+      if (sid === 'discussion') {
+        expect(mat.advisory).toContain('Prefer ctx_fold');
+        expect(mat.advisory).toMatch(/seq [0-9]+-[0-9]+ \(~/);
+        expect(mat.advisory).not.toContain('ctx_prune');
+      } else {
+        expect(mat.advisory).toContain('Prefer ctx_prune');
+      }
+    }
+  });
+
+  it('promotes once across the Neon price cliff and respects miss and epoch cooldowns', async () => {
+    const { engine } = await makeTempEngine();
+    const h = oldDiscussion();
+    const opts = { model: 'gemini-4-neon', contextWindowOverride: 512_000 };
+    for (const [sid, turns] of [['miss', 4], ['epoch', 8]] as const) {
+      const initial = engine.materialize(sid, h, opts);
+      const usage = { inputTokens: initial.materializedTokens, cachedTokens: 0, outputTokens: 1 };
+      engine.cache.recordUsage(sid, usage, initial.prefixHash);
+      if (sid === 'epoch') engine.cache.markPrefixMutated(sid, 'epoch_mask_repay');
+      engine.cache.recordUsage(sid, usage, initial.prefixHash);
+      engine.recordObservedPromptTokens(sid, 205_000);
+      for (let i = 0; i < turns; i++) expect(engine.materialize(sid, h, opts).advisory).toBeUndefined();
+      const advice = engine.materialize(sid, h, opts).advisory;
+      expect(advice).toContain('pricing tier threshold');
+      expect(advice).toContain('Prefer ctx_fold');
+      expect(engine.materialize(sid, h, opts).advisory).toBeUndefined();
+      expect(engine.fold(sid, h, [{ startSeq: 1, endSeq: 2, summary: 'done' }]).committed).toHaveLength(1);
+      engine.recordObservedPromptTokens(sid, 220_000);
+      expect(engine.materialize(sid, h, opts).advisory).toBeUndefined();
+    }
+  });
+
+  it('suggests folding remaining discussion on a cold sweep', async () => {
+    const { engine } = await makeTempEngine({ coldAfterSec: 90, contextWindowTokens: 512_000 });
+    const h = oldDiscussion();
+    engine.materialize('idle', h, { model: 'fixture' });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 91_000);
+    try {
+      expect(engine.materialize('idle', h).advisory).toMatch(/Cold cache sweep.*Prefer ctx_fold/);
+      expect(engine.materialize('idle', h).advisory).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('batches small prunes at 74% and recommends a whole completed span', async () => {
     const { engine, store } = await makeTempEngine({ autoMaskMode: 'manual' });
     const h = history(30);

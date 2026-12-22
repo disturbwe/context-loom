@@ -17,7 +17,7 @@ import {
   listTopPrunableOutputs,
   pruneObservations,
 } from './masker.js';
-import { isPrefixSensitiveReasoningModel } from './pricing.js';
+import { activePriceCliff, isPrefixSensitiveReasoningModel } from './pricing.js';
 import {
   computeMetricsReport,
   computeToolCallSignature,
@@ -66,6 +66,7 @@ function pruneThreshold(active: number, window: number, cooling: boolean): numbe
 interface SessionNudgeState {
   lastNudgeMsgCount: number;
   lastNudgeTokens: number;
+  preferredFold?: boolean;
   unansweredCount: number;
 }
 
@@ -1236,7 +1237,7 @@ export class ContextLoomEngine {
 
     const maskedAt = performance.now();
     // 6. Dual-track structured cleanup nudge (mass-driven like billion-context + watermark-driven)
-    const topPrunableAll = listTopPrunableOutputs(sessionId, masked, this.store, effectiveConfig, 20, 800, tracker?.pendingPrunes);
+    const topPrunableAll = listTopPrunableOutputs(sessionId, masked, this.store, effectiveConfig, Infinity, 800, tracker?.pendingPrunes);
     const foldableSpans = findFoldableSpans(masked, { minTokens: 800 }).filter(span =>
       !tracker?.pendingPrunes.some(p => p.seq >= span.startSeq && p.seq <= span.endSeq));
     const prunableTokens = topPrunableAll.reduce((sum, item) => sum + item.tokens, 0);
@@ -1255,11 +1256,20 @@ export class ContextLoomEngine {
       effectiveConfig.nudgeGrowthTokens ?? Math.max(25_000, Math.floor(nudgeMassThreshold * 0.45));
 
     let advisoryTier: 'mass' | 'soft' | 'hard' | undefined;
-    const preferFold = watermarkRatio >= 0.72 && watermarkRatio < PRUNE_PRESSURE && foldableSpans.length > 0;
+    const highWaterFold = watermarkRatio >= 0.72 && watermarkRatio < PRUNE_PRESSURE && foldableSpans.length > 0;
+    const largeFold = foldableTokens >= 80_000;
+    const cliff = foldableTokens >= 12_000 ? activePriceCliff(model, calibratedTokens) : undefined;
+    const tierFold = cliff !== undefined && (largeFold || calibratedTokens - foldableTokens <= cliff);
+    const coldFold = cold && largeFold;
+    const promoteFold = watermarkRatio < PRUNE_PRESSURE &&
+      (coldFold || (prunableTokens < 20_000 && (tierFold || (largeFold && watermarkRatio >= 0.55))));
+    const preferFold = highWaterFold || promoteFold;
     if (!options?.suppressAdvisory &&
-        (watermarkRatio >= PRUNE_PRESSURE || (!cooling && (!epochCooling || preferFold)))) {
+        (watermarkRatio >= PRUNE_PRESSURE || (!cooling && (!epochCooling || highWaterFold)))) {
       if (watermarkRatio >= effectiveConfig.hardWatermarkRatio) {
         advisoryTier = 'hard';
+      } else if (promoteFold) {
+        advisoryTier = 'mass';
       } else if (hasTargets && compressibleTokens >= nudgeMassThreshold && calibratedTokens >= nudgeMassThreshold) {
         advisoryTier = 'mass';
       } else if (hasTargets && watermarkRatio >= effectiveConfig.softWatermarkRatio && compressibleTokens >= 12_000) {
@@ -1284,7 +1294,9 @@ export class ContextLoomEngine {
         const effectiveGrowthFloor = Math.ceil(nudgeGrowthFloor * brakeMultiplier);
 
         const prev = this.sessionNudgeState.get(sessionId);
-        if (prev) {
+        // A stale prune reminder should not suppress the first actionable fold.
+        const upgrade = promoteFold && prev && prev.unansweredCount > 0 && !prev.preferredFold;
+        if (prev && !upgrade) {
           const msgGap = classified.length - prev.lastNudgeMsgCount;
           const tokenGrowth = calibratedTokens - prev.lastNudgeTokens;
           if (advisoryTier === 'hard') {
@@ -1317,6 +1329,7 @@ export class ContextLoomEngine {
           this.sessionNudgeState.set(sessionId, {
             lastNudgeMsgCount: classified.length,
             lastNudgeTokens: calibratedTokens,
+            preferredFold: preferFold,
             unansweredCount: (prev?.unansweredCount ?? 0) + 1,
           });
         }
@@ -1334,6 +1347,11 @@ export class ContextLoomEngine {
           preferFold,
           prefixSensitive,
         });
+        if (promoteFold) {
+          const reason = coldFold ? 'Cold cache sweep complete. ' :
+            tierFold ? `Above the ${formatTokenCount(cliff)} pricing tier threshold. ` : '';
+          advisory = reason + `Up to ~${formatTokenCount(foldableTokens)} recoverable before summaries. ` + advisory;
+        }
       } else {
         advisoryTier = undefined;
       }

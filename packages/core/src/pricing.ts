@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const CONTEXT_OVER_200K = 200_000;
+
 export interface ModelPriceTier {
   /** Minimum prompt tokens (exclusive/inclusive threshold: promptTokens > minPromptTokens) */
   minPromptTokens: number;
@@ -329,7 +331,7 @@ function parseCostEntry(
     const over = c.context_over_200k as Record<string, unknown>;
     if (isNonNegativeNumber(over.input) && isNonNegativeNumber(over.output)) {
       tiers.push({
-        minPromptTokens: 200_000,
+        minPromptTokens: CONTEXT_OVER_200K,
         input: over.input,
         output: over.output,
         cacheRead: isNonNegativeNumber(over.cache_read)
@@ -568,6 +570,25 @@ export function getDefaultPricingCatalog(): PricingCatalog {
     cachedDefaultCatalog = createPricingCatalog();
   }
   return cachedDefaultCatalog;
+}
+
+export function activePriceCliff(model: string | undefined, tokens: number): number | undefined {
+  if (!model) return;
+  const resolved = getDefaultPricingCatalog().resolve(model);
+  if (!resolved) return;
+  const { pricing, normalizedId } = resolved;
+  // Neon catalogs may omit the long-context tier. Use its boundary for advice only.
+  if (!pricing.tiers?.length && normalizedId === 'gemini-4-neon' && pricing.source !== 'custom') {
+    return tokens > CONTEXT_OVER_200K ? CONTEXT_OVER_200K : undefined;
+  }
+  let previous = pricing.input;
+  let cliff: number | undefined;
+  for (const tier of pricing.tiers ?? []) {
+    if (tokens <= tier.minPromptTokens) break;
+    if (tier.input > previous) cliff = tier.minPromptTokens;
+    previous = tier.input;
+  }
+  return cliff;
 }
 
 export function formatMoney(
