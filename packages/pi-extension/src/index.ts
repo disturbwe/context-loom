@@ -99,7 +99,7 @@ export interface PiExtensionOptions {
 const TOOL_SNIPPETS: Record<string, string> = {
   ctx_status: 'Inspect context token budget, noise-ranked prunable tool outputs (ctx_prune), foldable seq ranges (ctx_fold), and prompt cache health.',
   ctx_prune: 'Preferred routine cleanup: offload finished/noisy tool outputs by ref ("7#2"), callId, or seq (discard or keep a 1-line distilled note inline; verbatim archived in SQLite).',
-  ctx_fold: 'Fold thoroughly finished old sub-task seq ranges into structured SQLite-backed summaries (use sparingly; prefer ctx_prune for routine cleanup).',
+  ctx_fold: 'Batch all thoroughly finished old sub-task ranges in one call into structured SQLite-backed summaries (use sparingly; prefer ctx_prune for routine cleanup).',
   ctx_search: 'Full-text search archived tool outputs and folded blocks.',
   ctx_restore: 'Restore verbatim archived observation (obs_...) or folded block (blk_...) inline or to a file.',
 };
@@ -108,7 +108,7 @@ const FOLD_GUIDELINES = [
   'Context Loom batches small ctx_prune requests to preserve a hot prefix. Stale outputs can be archived when the cache expires or context pressure is high. Queued requests need no repetition.',
   'Act promptly when you see a `[ContextLoom Note: Cleanup Recommended / URGENT ...]` at the end of a turn (or after finishing a large exploration/sub-task): prefer `ctx_prune` FIRST (1-line `note` extract or discard `[stale]`/`[log]` outputs via exact `ref` like `"7#2"` or `seq`) so your reasoning stays intact. Reserve `ctx_fold` only for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Skip only items actively needed for the current step.',
   'Never prune AGENTS.md, SOUL.md, MEMORY.md, or rules/*.md. Active SKILL.md files are hot-protected. Stale duplicate reads and older skills may be unloaded as [stale] / [skill] when they are no longer needed.',
-  'When folding with `ctx_fold`, preserve exact file paths with line numbers, function/type signatures, key numbers/error codes, decisions, and open objectives verbatim.',
+  'Batch all finished old tasks in one `ctx_fold` call. Merge adjacent spans and pass separate ranges across gaps. Each call rebuilds the cached prefix. When folding, preserve exact file paths with line numbers, function/type signatures, key numbers/error codes, decisions, and open objectives verbatim.',
   'Everything pruned or folded is archived verbatim in SQLite FTS5; use `ctx_search` before `ctx_restore` whenever you need exact archived details.',
 ];
 

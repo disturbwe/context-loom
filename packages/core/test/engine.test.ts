@@ -1512,6 +1512,81 @@ describe('Cache-aware pruning', () => {
     expect(rewritten.masking.maskedCount).toBe(0);
   });
 
+  it('keeps queued spans visible and only flushes prunes outside committed atomic ranges', async () => {
+    const { engine, store } = await makeTempEngine({ autoMaskMode: 'manual' });
+    const h = history(30);
+    const opts = { model: 'fixture', contextWindowOverride: 134_000 };
+    engine.materialize('queued', h, opts);
+    expect(engine.prune('queued', h, { seqs: [2, 24] }).queued).toHaveLength(2);
+    engine.resetSessionNudge('queued');
+    expect(engine.materialize('queued', h, opts).advisory).toContain('seq 1-56');
+    const result = engine.fold('queued', h, [
+      { startSeq: 1, endSeq: 1, summary: 'finished' },
+      { startSeq: 23, endSeq: 24, summary: '' },
+    ]);
+    expect(result.committed[0]?.endSeq).toBe(2);
+    expect(result.skipped).toHaveLength(1);
+    expect(engine.formatCacheLifetime('queued')).toContain('pending=0');
+    expect(store.listObservationMetas('queued').map(o => o.msgSeq)).toEqual([24]);
+    expect(engine.restore('queued', result.committed[0]!.blockId!).text).toContain('call0xxx');
+  });
+
+  it('shows every eligible chunk in one parseable batch without crossing a system message', async () => {
+    const { engine } = await makeTempEngine({ autoMaskMode: 'manual' });
+    const h = history(90, 4000);
+    h.splice(40, 0, { id: 'gap', seq: 41, role: 'system', parts: [{ type: 'text', text: 'rules' }] });
+    h.forEach((m, i) => { m.seq = i + 1; });
+    const mat = engine.materialize('groups', h, { contextWindowOverride: 134_000 });
+    for (const view of [mat.advisory!, engine.formatStatus('groups', h)]) {
+      expect(view).toContain('Eligible seq 1-40, 42-177');
+      expect(view).toContain('across 9 spans');
+      expect(view).toContain('ONE ctx_fold call');
+      expect(view).toContain('rebuilds the cached prefix');
+      const example = /ctx_fold\(\{ content: "([^"]+)"/.exec(view)![1]!;
+      expect(parseFoldInput(example.replaceAll('\\n', '\n')).map(r => [r.startSeq, r.endSeq]))
+        .toEqual([[1, 40], [42, 177]]);
+    }
+  });
+
+  it('replays lightweight blocks and stubs with exact searchable originals and fresh metadata', async () => {
+    const { engine, store, dir } = await makeTempEngine({ autoMaskMode: 'manual' });
+    const h = history(6);
+    const sid = 'archives';
+    const payload = (i: number) => 'call' + i + 'x'.repeat(12000) + ' marker' + i;
+    for (const msg of h) {
+      for (const part of msg.parts) if (part.type === 'tool_result') part.content = payload(msg.seq / 2 - 1);
+    }
+    engine.materialize(sid, h);
+    engine.prune(sid, h, { items: [{ seq: 4, note: 'retain stub' }] });
+    const blockId = engine.fold(sid, h, [{ startSeq: 1, endSeq: 2, summary: 'done' }]).committed[0]!.blockId!;
+    const blocks = () => store.listBlocks(sid, { metadataOnly: true });
+    expect(blocks()[0]!.originalMessagesJson).toBe('');
+    const obs = store.listObservationMetas(sid)[0]!;
+    expect(obs).not.toHaveProperty('contentText');
+    const first = engine.materialize(sid, h);
+    expect(first.messages[0]!.kind).toBe('folded_block');
+    expect(JSON.stringify(first.messages)).toContain('retain stub');
+    const next = engine.materialize(sid, h);
+    expect(next.messages).toEqual(first.messages);
+    expect(next.prefixHash).toBe(first.prefixHash);
+    expect(engine.search(sid, 'marker0').map(hit => hit.refId)).toContain(blockId);
+    expect(engine.search(sid, 'marker1').map(hit => hit.refId)).toContain(obs.obsId);
+    expect(engine.restore(sid, blockId).text).toContain(payload(0));
+    expect(engine.restore(sid, obs.obsId).text).toBe(payload(1));
+    expect(() => store.runInTransaction(() => {
+      store.deleteBlock(sid, blockId);
+      expect(blocks()).toHaveLength(0);
+      throw new Error('rollback');
+    })).toThrow('rollback');
+    expect(blocks()).toHaveLength(1);
+    const other = await createLoomStore(dir);
+    stores.push(other);
+    other.deactivateBlocks(sid);
+    other.saveObservation({ ...other.getObservation(sid, obs.obsId)!, stubText: 'updated' });
+    expect(blocks()).toHaveLength(0);
+    expect(store.listObservationMetas(sid)[0]!.stubText).toBe('updated');
+  });
+
   function oldDiscussion(): CanonicalMessage[] {
     return Array.from({ length: 32 }, (_, i) => ({
       id: String(i), seq: i + 1, role: 'assistant',

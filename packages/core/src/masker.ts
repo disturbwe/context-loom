@@ -448,20 +448,30 @@ export function applyFirstTimeCommandOffload(
   const tailLines = Math.max(1, config.firstTimeOffloadTailLines ?? 60);
   const maxPreviewChars = Math.max(800, config.firstTimeOffloadMaxPreviewChars ?? 8_000);
 
+  // Only trailing command results need their call arguments or archive metadata.
+  const targets = new Set<string>();
+  for (let i = lastAssistantIdx + 1; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (msg.protected || msg.kind === 'folded_block') continue;
+    for (const p of msg.parts) {
+      if (p.type === 'tool_result' && !p.maskedObsId && FIRST_TIME_OFFLOAD_TOOLS.has(p.name.trim().toLowerCase())) {
+        targets.add(p.callId);
+      }
+    }
+  }
+  if (!targets.size) return { messages: messages as CanonicalMessage[], result: empty };
+
   const callTargets = new Map<string, string>();
   for (const msg of messages) {
     for (const p of msg.parts) {
-      if (p.type === 'tool_call' && p.callId) {
+      if (p.type === 'tool_call' && p.callId && targets.has(p.callId)) {
         const info = extractCallTargetInfo(p.argsJson);
         if (info.concise) callTargets.set(p.callId, info.concise);
       }
     }
   }
 
-  const existingByObsId = new Map<string, ObservationMeta>();
-  for (const obs of store.listObservationMetas(sessionId)) {
-    existingByObsId.set(obs.obsId, obs);
-  }
+  let existingByObsId: Map<string, ObservationMeta> | undefined;
 
   let count = 0;
   let tokensSaved = 0;
@@ -495,6 +505,7 @@ export function applyFirstTimeCommandOffload(
         part.rawVendor,
       );
 
+      existingByObsId ??= new Map(store.listObservationMetas(sessionId).map(obs => [obs.obsId, obs]));
       const existing = existingByObsId.get(obsId);
       if (existing?.stubText) {
         msgChanged = true;

@@ -106,8 +106,13 @@ function stableCanonicalJson(val: unknown): string {
     return `[${val.map((v) => stableCanonicalJson(v)).join(',')}]`;
   }
   const obj = val as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableCanonicalJson(obj[k])}`).join(',')}}`;
+  // Concatenate lazily so nested vendor payloads are not copied at every object level.
+  let result = '{';
+  for (const key of Object.keys(obj).sort()) {
+    if (result.length > 1) result += ',';
+    result += JSON.stringify(key) + ':' + stableCanonicalJson(obj[key]);
+  }
+  return result + '}';
 }
 
 /**

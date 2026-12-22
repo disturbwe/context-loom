@@ -100,7 +100,7 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
     {
       name: 'ctx_fold',
       description:
-        'Fold one or more completed conversation ranges (by seq numbers from ctx_status) into structured summaries archived in SQLite FTS5. Uses partial commit: valid ranges commit even if another range is skipped; oversized summaries spill safely to cold files.',
+        'Fold all thoroughly finished old tasks in ONE call using seq numbers from ctx_status. Merge adjacent finished spans and batch separate ranges across gaps. Keep active work intact. Avoid small repeated calls: each rebuilds the cached prefix. Summaries are archived in SQLite FTS5. Uses partial commit: valid ranges commit even if another range is skipped; oversized summaries spill safely to cold files.',
       parameters: {
         type: 'object',
         properties: {

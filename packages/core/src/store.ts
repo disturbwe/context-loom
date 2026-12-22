@@ -159,6 +159,24 @@ class SqliteLoomStore implements LoomStore {
   private savepointSeq = 0;
   private readonly readOnly: boolean;
   private readonly existingTables = new Set<string>();
+  private metadata?: {
+    sessionId: string;
+    version: number;
+    blocks?: FoldedBlock[];
+    observations?: ObservationMeta[];
+  };
+
+  // Even a projection can traverse SQLite overflow pages for columns after a large payload.
+  // Keep just the last session. Other connections bump data_version, local writes invalidate
+  // the affected list directly. Never cache a snapshot that could be rolled back.
+  private sessionMetadata(sessionId: string) {
+    if (this.txDepth) return undefined;
+    const version = Number(this.db.prepare('PRAGMA data_version').get()?.data_version);
+    if (this.metadata?.sessionId !== sessionId || this.metadata.version !== version) {
+      this.metadata = { sessionId, version };
+    }
+    return this.metadata;
+  }
 
   constructor(dataDir: string, DatabaseSyncCtorImpl: DatabaseSyncCtor, readOnly = false) {
     this.dataDir = dataDir;
@@ -473,6 +491,7 @@ class SqliteLoomStore implements LoomStore {
   }
 
   saveObservation(obs: ArchivedObservation): void {
+    if (this.metadata?.sessionId === obs.sessionId) this.metadata.observations = undefined;
     this.ensureSession(obs.sessionId);
     const existing = this.db.prepare('SELECT 1 FROM observations WHERE session_id = ? AND obs_id = ?')
       .get(obs.sessionId, obs.obsId);
@@ -515,6 +534,8 @@ class SqliteLoomStore implements LoomStore {
   }
 
   listObservationMetas(sessionId: string): ObservationMeta[] {
+    const cache = this.sessionMetadata(sessionId);
+    if (cache?.observations) return cache.observations.map(obs => ({ ...obs }));
     const obsCols = this.getTableColumns('observations');
     const stubSelect = obsCols.has('stub_text') ? 'stub_text' : 'NULL AS stub_text';
     const rows = this.db
@@ -523,7 +544,7 @@ class SqliteLoomStore implements LoomStore {
          FROM observations WHERE session_id = ? ORDER BY msg_seq ASC`,
       )
       .all(sessionId);
-    return rows.map((r) => ({
+    const observations = rows.map((r) => ({
       obsId: String(r.obs_id),
       sessionId: String(r.session_id),
       msgSeq: Number(r.msg_seq),
@@ -536,9 +557,12 @@ class SqliteLoomStore implements LoomStore {
       stubText: r.stub_text ? String(r.stub_text) : undefined,
       createdAt: Number(r.created_at),
     }));
+    if (cache) cache.observations = observations.map(obs => ({ ...obs }));
+    return observations;
   }
 
   saveBlock(block: FoldedBlock): void {
+    if (this.metadata?.sessionId === block.sessionId) this.metadata.blocks = undefined;
     this.ensureSession(block.sessionId);
     const activeInt = block.active === false ? 0 : 1;
     this.db
@@ -583,6 +607,8 @@ class SqliteLoomStore implements LoomStore {
   }
 
   listBlocks(sessionId: string, options?: { includeInactive?: boolean; metadataOnly?: boolean }): FoldedBlock[] {
+    const cache = options?.metadataOnly && !options.includeInactive ? this.sessionMetadata(sessionId) : undefined;
+    if (cache?.blocks) return cache.blocks.map(block => ({ ...block }));
     // SHA-256 already covers the complete span (including message count). Only legacy rows need the payload.
     const columns = options?.metadataOnly
       ? `block_id, session_id, start_seq, end_seq, topic, summary_markdown, original_tokens, summary_tokens,
@@ -593,10 +619,13 @@ class SqliteLoomStore implements LoomStore {
       ? `SELECT ${columns} FROM blocks WHERE session_id = ? ORDER BY start_seq ASC`
       : `SELECT ${columns} FROM blocks WHERE session_id = ? AND active = 1 ORDER BY start_seq ASC`;
     const rows = this.db.prepare(sql).all(sessionId);
-    return rows.map(mapBlockRow);
+    const blocks = rows.map(mapBlockRow);
+    if (cache && blocks.every(block => block.spanHash)) cache.blocks = blocks.map(block => ({ ...block }));
+    return blocks;
   }
 
   deactivateBlocks(sessionId: string): number {
+    if (this.metadata?.sessionId === sessionId) this.metadata.blocks = undefined;
     const res = this.db
       .prepare(`UPDATE blocks SET active = 0 WHERE session_id = ? AND active = 1`)
       .run(sessionId);
@@ -604,6 +633,7 @@ class SqliteLoomStore implements LoomStore {
   }
 
   deleteBlock(sessionId: string, blockId: string): boolean {
+    if (this.metadata?.sessionId === sessionId) this.metadata.blocks = undefined;
     const res = this.db
       .prepare(`DELETE FROM blocks WHERE session_id = ? AND block_id = ?`)
       .run(sessionId, blockId);

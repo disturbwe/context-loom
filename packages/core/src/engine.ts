@@ -293,6 +293,31 @@ export function findFoldableSpans(
   return spans;
 }
 
+function formatFoldBatch(spans: readonly FoldableSpan[]): string[] {
+  const groups: FoldableSpan[] = [];
+  let total = 0;
+  for (const span of spans) {
+    total += span.tokens;
+    const prev = groups.at(-1);
+    if (prev && prev.endSeq + 1 === span.startSeq) {
+      prev.endSeq = span.endSeq;
+      prev.tokens += span.tokens;
+      prev.toolObsCount += span.toolObsCount;
+    } else {
+      groups.push({ ...span });
+    }
+  }
+
+  const ranges = groups.map(g => `${g.startSeq}-${g.endSeq}`);
+  const example = ranges.map(range => `${range} <topic>\\n<summary with exact paths, symbols, decisions>`).join('\\n');
+  return [
+    `  Eligible seq ${ranges.join(', ')} (~${formatTokenCount(total)} across ${spans.length} ${spans.length === 1 ? 'span' : 'spans'}).`,
+    ...groups.map(g => `  - seq ${g.startSeq}-${g.endSeq} (~${formatTokenCount(g.tokens)}, ${g.toolObsCount} tool obs): ${g.preview}`),
+    '  Batch ALL thoroughly finished old tasks in ONE ctx_fold call. Merge adjacent finished spans and pass separate ranges for gaps. Exclude active work. Never fold piecemeal: each call rebuilds the cached prefix.',
+    `  Example if all are finished: ctx_fold({ content: "${example}" })`,
+  ];
+}
+
 function buildStructuredAdvisory(params: {
   tier: 'mass' | 'soft' | 'hard';
   watermarkRatio: number;
@@ -317,7 +342,7 @@ function buildStructuredAdvisory(params: {
   } = params;
   const pct = (watermarkRatio * 100).toFixed(0);
   const header = preferFold
-    ? `Context is at ${pct}%. Prefer ctx_fold on a whole completed span to free space in one pass. Keep active work intact.`
+    ? `Context is at ${pct}%. Prefer ctx_fold for all finished old tasks in one call. Keep active work intact.`
     : tier === 'hard'
       ? `URGENT Cleanup Required — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Offload consumed outputs with ctx_prune first (or fold thoroughly finished spans with ctx_fold) NOW before hitting >=88% emergency archival / host compaction.`
       : `Cleanup Recommended — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Prefer ctx_prune first (extract a 1-line note or discard stale/noisy outputs) to keep your reasoning intact; reserve ctx_fold for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Everything archived stays verbatim in SQLite (ctx_search / ctx_restore).`;
@@ -359,16 +384,7 @@ function buildStructuredAdvisory(params: {
     lines.push(
       preferFold ? '\nCompleted spans to consider:' : '\n2) Optional — Foldable completed spans (ctx_fold ONLY for thoroughly finished old sub-tasks or near high watermark / tier cliff; keep reasoning intact for active work):',
     );
-    const shown = foldableSpans.slice(0, 6);
-    for (const s of shown) {
-      lines.push(
-        `  - seq ${s.startSeq}-${s.endSeq} (~${formatTokenCount(s.tokens)}, ${s.toolObsCount} tool obs): ${s.preview}`,
-      );
-    }
-    const first = shown[0]!;
-    lines.push(
-      `  Example: ctx_fold({ content: "${first.startSeq}-${first.endSeq} <topic>\\n<self-contained summary with exact paths, symbols, decisions>" })`,
-    );
+    lines.push(...formatFoldBatch(foldableSpans));
   }
 
   if (preferFold) return lines.join('\n');
@@ -1125,7 +1141,7 @@ export class ContextLoomEngine {
 
     // 5. Tier-1 Cache-Aware Epoch Observation Masking (calibrated with real upstream system/tools overhead)
     const overheadTokens = this.sessionOverheadTokens.get(sessionId) ?? 0;
-    const currentBeforeMask = estimateConversationTokens(afterOffload);
+    const currentBeforeMask = afterOffload === sanitized ? currentBeforeOffload : estimateConversationTokens(afterOffload);
     const offloadedAt = performance.now();
     let flushed = 0;
     const { messages: maskedOutputs, result: masking } = applyEpochObservationMasking(
@@ -1238,8 +1254,7 @@ export class ContextLoomEngine {
     const maskedAt = performance.now();
     // 6. Dual-track structured cleanup nudge (mass-driven like billion-context + watermark-driven)
     const topPrunableAll = listTopPrunableOutputs(sessionId, masked, this.store, effectiveConfig, Infinity, 800, tracker?.pendingPrunes);
-    const foldableSpans = findFoldableSpans(masked, { minTokens: 800 }).filter(span =>
-      !tracker?.pendingPrunes.some(p => p.seq >= span.startSeq && p.seq <= span.endSeq));
+    const foldableSpans = findFoldableSpans(masked, { minTokens: 800 });
     const prunableTokens = topPrunableAll.reduce((sum, item) => sum + item.tokens, 0);
     const foldableTokens = foldableSpans.reduce((sum, span) => sum + span.tokens, 0);
     const compressibleTokens = Math.max(foldableTokens, prunableTokens);
@@ -1440,6 +1455,9 @@ export class ContextLoomEngine {
         }
       }
       this.registerArchivedCalls(sessionId, classified, archivedBySeq, origAtArchive);
+      // The block already archives these outputs, including any snapped tool pairs.
+      const tracker = this.getOrCreateMemoryTracker(sessionId);
+      tracker.pendingPrunes = tracker.pendingPrunes.filter(p => !archivedBySeq.has(p.seq));
       this.flushPrunes(sessionId, classified);
       this.cache.markPrefixMutated(sessionId, 'fold_repay');
       const postTokens =
@@ -1673,8 +1691,8 @@ export class ContextLoomEngine {
    * requires a checkpoint with links to archived content.
    */
   buildAnchoredCompactionSummary(sessionId: string, messages: readonly CanonicalMessage[]): string {
-    const blocks = this.store.listBlocks(sessionId);
-    const observations = this.store.listObservations(sessionId);
+    const blocks = this.store.listBlocks(sessionId, { metadataOnly: true });
+    const observations = this.store.listObservationMetas(sessionId);
 
     const lines: string[] = [
       '# ContextLoom Anchored Session Checkpoint',
@@ -1701,7 +1719,7 @@ export class ContextLoomEngine {
     const effectiveWindow = this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
     const mat = this.materialize(sessionId, messages, { contextWindowOverride: effectiveWindow, dryRun: true });
     const classified = this.classifyAndProtectMessages(sessionId, messages);
-    const allBlocks = this.store.listBlocks(sessionId, { includeInactive: true });
+    const allBlocks = this.store.listBlocks(sessionId, { includeInactive: true, metadataOnly: true });
     const matchingBlocks = allBlocks.filter((b) => b.active !== false && doesBlockMatchTimeline(classified, b));
     const historicalArchiveCount = allBlocks.length - matchingBlocks.length;
     const obs = this.store.listObservationMetas(sessionId);
@@ -1762,11 +1780,7 @@ export class ContextLoomEngine {
     const foldable = findFoldableSpans(mat.messages, { minTokens: verbose ? 0 : 800 });
     if (foldable.length > 0) {
       lines.push('\nFoldable Spans (ctx_fold — use only for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure):');
-      for (const s of foldable.slice(0, verbose ? 30 : 12)) {
-        lines.push(
-          `  seq ${s.startSeq}-${s.endSeq} (~${formatTokenCount(s.tokens)} tok, ${s.toolObsCount} tool obs): ${s.preview}`,
-        );
-      }
+      lines.push(...formatFoldBatch(foldable));
     }
 
     if (matchingBlocks.length > 0) {
