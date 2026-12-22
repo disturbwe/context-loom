@@ -1,0 +1,33 @@
+packages/pi-extension/src/index.ts
+  s_b91862168e48cf::t_b559e52690d22b 112
+packages/core/src/engine.ts
+  s_b91862168e48cf::t_5d4fcc297d9f54 377
+packages/core/test/metrics.test.ts
+  s_b91862168e48cf::t_cf1101cd6fb320 1420-1535
+packages/core/src/masker.ts
+  s_b91862168e48cf::t_5d06ad09b56da3 54,748-763,897,905-906,919-922,1055-1063,1109-1117,1535-1546,1589,1592-1593,1598,1610-1611,1618-1621,1633
+packages/codecs/src/anthropic.ts
+  s_b91862168e48cf::t_bf5c92c3dccff4 15
+packages/proxy/src/gemini_sse_loop.ts
+  s_b91862168e48cf::t_6b82eaef473575 39
+packages/core/src/types.ts
+  s_b91862168e48cf::t_98944dc1706c7d 174,316,318-321,412-413,416-417
+packages/core/test/engine.test.ts
+  s_b91862168e48cf::t_e6efe72417ae6a 1333
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e2307741f18241694badc8defc19484c3fcce20a",
+  "prompts": {},
+  "sessions": {
+    "s_b91862168e48cf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a296bd-7d7a-7511-8d7b-d323ba369bec",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "disturbwe <disturbwe@users.noreply.github.com>"
+    }
+  }
+}
