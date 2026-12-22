@@ -30,7 +30,6 @@ export interface ReplayStats {
   totalMaskedObservations: number;
   orphanToolCallsRepaired: number;
   orphanToolResultsDropped: number;
-  openObjectivesTracked: number;
   evidenceBudgetErrors: number;
   backend: 'sqlite' | 'memory';
 }
@@ -129,7 +128,6 @@ export async function replaySessionFile(
 
     const finalMat = engine.materialize(sessionId, canonical, { agent: 'pi' });
     const observations = store.listObservationMetas(sessionId);
-    const openObjectives = engine.ledger.list(sessionId, { kind: 'objective', status: 'open' });
 
     return {
       file: filePath,
@@ -149,7 +147,6 @@ export async function replaySessionFile(
       totalMaskedObservations: observations.length,
       orphanToolCallsRepaired,
       orphanToolResultsDropped,
-      openObjectivesTracked: openObjectives.length,
       evidenceBudgetErrors: 0,
       backend: store.backend,
     };
@@ -176,6 +173,5 @@ export function formatReplayReport(s: ReplayStats): string {
     `Cumulative tok: ${formatTokenCount(s.cumulativeRawTokens)} -> ${formatTokenCount(s.cumulativeMaterializedTokens)} (-${cumSavePct}%)`,
     `Cache epochs:   ${s.epochMaskTriggers} batch masking epoch(s), ${s.totalMaskedObservations} observations archived`,
     `Safety:         orphan_calls_repaired=${s.orphanToolCallsRepaired}, orphan_results_dropped=${s.orphanToolResultsDropped}, evidence_budget_errors=${s.evidenceBudgetErrors}`,
-    `Ledger:         ${s.openObjectivesTracked} deduplicated open objectives tracked`,
   ].join('\n');
 }

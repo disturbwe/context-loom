@@ -226,12 +226,12 @@ async function runOfflineVerify() {
     }
 
     // =========================================================================
-    // SUITE 2: ctx_fold + ctx_ledger reversal + FTS5 past 60KB rawVendor JSON + blk restore (query & offset)
+    // SUITE 2: ctx_fold + FTS5 past 60KB rawVendor JSON + blk restore (query & offset)
     // =========================================================================
     {
       const sid = 'bench_suite2';
       const dir = path.join(fixtureDir, 'suite2');
-      const msgs = [{ id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Run Suite 2 fold & ledger benchmark' }] }];
+      const msgs = [{ id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Run Suite 2 fold & restore benchmark' }] }];
       let seq = 2;
       for (const name of ['stage1_a.txt', 'stage1_b.txt', 'stage1_c.txt']) {
         const fp = path.join(dir, name);
@@ -246,12 +246,7 @@ async function runOfflineVerify() {
         seq += 2;
       }
 
-      // 1. Add initial ledger entries
-      const obj1 = engine.ledger.upsert(sid, 'objective', '完成网关安全配置核对');
-      const obj2 = engine.ledger.upsert(sid, 'objective', '核对结算公式与死信队列参数');
-      const con1 = engine.ledger.upsert(sid, 'constraint', '入口端口 18443，最低 TLS 1.2');
-
-      // 2. Fold Stage 1 (seq 2..7) with intentionally high-level summary (omitting exact constants)
+      // Fold Stage 1 (seq 2..7) with intentionally high-level summary (omitting exact constants)
       const foldRes = engine.fold(sid, msgs, [
         {
           startSeq: 2,
@@ -263,17 +258,7 @@ async function runOfflineVerify() {
       assert.equal(foldRes.committed.length, 1, 'Suite 2 fold must commit 1 block');
       const blkId = foldRes.committed[0].blockId;
 
-      // 3. Apply Stage 2C security reversal on ledger
-      engine.ledger.setStatus(sid, con1.id, 'superseded');
-      engine.ledger.upsert(sid, 'constraint', '安全反转生效：入口端口 19443，最低 TLS 1.3');
-      engine.ledger.setStatus(sid, obj1.id, 'done');
-
-      const ledgerList = executeLoomTool(engine, sid, msgs, 'ctx_ledger', { action: 'list' });
-      assert.ok(ledgerList.text.includes('19443'));
-      assert.ok(ledgerList.text.includes(obj2.text));
-      assert.ok(!ledgerList.text.includes('18443'));
-
-      // 4. Verify folded block is active in materialized output and FTS5 finds deep stage1_c constants (>60KB raw JSON)
+      // Verify folded block is active in materialized output and FTS5 finds deep stage1_c constants (>60KB raw JSON)
       const mat = engine.materialize(sid, msgs);
       assert.ok(mat.messages.some((m) => m.kind === 'folded_block' && m.id === `fold_${blkId}`));
 
@@ -294,7 +279,7 @@ async function runOfflineVerify() {
 
       // 6. Negative trap must return 0 matches
       assert.equal(engine.search(sid, 'NONEXISTENT_CERT_FINGERPRINT').length, 0);
-      console.log(`PASS Suite 2: folded ${blkId} (~${foldRes.totalTokensSaved} tok saved), ledger reversal verified, deep FTS5 & query/offset restore clean, negative trap = 0 hits`);
+      console.log(`PASS Suite 2: folded ${blkId} (~${foldRes.totalTokensSaved} tok saved), deep FTS5 & query/offset restore clean, negative trap = 0 hits`);
     }
 
     console.log('\nALL 3 AMNESIA GAUNTLET SUITES PASSED.');

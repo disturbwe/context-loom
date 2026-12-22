@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from 'node:crypto';
-import type { AnchoredLedger } from './ledger.js';
 import { snapRangeToAtomicBounds } from './sanitizer.js';
 import type { LoomStore } from './store.js';
 import { estimateConversationTokens, estimateTextTokens } from './tokens.js';
@@ -77,11 +76,9 @@ export function parseFoldInput(input: string | FoldRangeInput[]): FoldRangeInput
  *
  * CRITICAL FIXES vs billion-context:
  * 1. Partial commit: each range is validated & committed independently — one invalid range NEVER fails the batch.
- * 2. No 8,000-char evidence budget deadlock: active objectives live in the bounded AnchoredLedger instead of
- *    snowballing verbatim quotes inside every compressed block.
- * 3. Overflow spill-to-file: if a summary exceeds `config.maxSummaryChars`, the full text is persisted in blobs/
+ * 2. Overflow spill-to-file: if a summary exceeds `config.maxSummaryChars`, the full text is persisted in blobs/
  *    and a bounded summary + file pointer is committed instead of rejecting the fold.
- * 4. Atomic boundary snapping: ranges automatically expand to keep tool_call ↔ tool_result pairs intact.
+ * 3. Atomic boundary snapping: ranges automatically expand to keep tool_call ↔ tool_result pairs intact.
  */
 function updateLenStr(h: ReturnType<typeof createHash>, value: string): void {
   h.update(`${value.length}:`);
@@ -246,7 +243,6 @@ export function commitFoldBatch(
   messages: readonly CanonicalMessage[],
   ranges: readonly FoldRangeInput[],
   store: LoomStore,
-  ledger: AnchoredLedger,
   config: ContextLoomConfig,
 ): FoldBatchResult {
   const committed: FoldRangeOutcome[] = [];
@@ -385,23 +381,6 @@ export function commitFoldBatch(
       };
 
       store.saveBlock(block);
-
-      // Update ledger atomically inside the same transaction
-      if (range.filesChanged?.length) {
-        for (const f of range.filesChanged) {
-          ledger.upsert(sessionId, 'artifact', f, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
-        }
-      }
-      if (range.decisions?.length) {
-        for (const d of range.decisions) {
-          ledger.upsert(sessionId, 'decision', d, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
-        }
-      }
-      if (range.openObjectives?.length) {
-        for (const o of range.openObjectives) {
-          ledger.upsert(sessionId, 'objective', o, { sourceRef: `seq:${snapped.startSeq}-${snapped.endSeq}` });
-        }
-      }
 
       const saved = Math.max(0, originalTokens - summaryTokens);
       return {

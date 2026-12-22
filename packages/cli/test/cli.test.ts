@@ -233,12 +233,12 @@ describe('MCP Server Hardening', () => {
         jsonrpc: '2.0',
         id: 44,
         method: 'tools/call',
-        params: { name: 'ctx_cache', arguments: {} },
+        params: { name: 'ctx_status', arguments: {} },
       });
       expect(okResp.id).toBe(44);
       const okResult = okResp.result as { isError: boolean; content: Array<{ text: string }> };
       expect(okResult.isError).toBe(false);
-      expect(okResult.content[0]!.text).toContain('Prompt Cache Ledger');
+      expect(okResult.content[0]!.text).toContain('Prompt cache:');
     } finally {
       await harness.close();
     }
@@ -256,7 +256,7 @@ describe('MCP Server Hardening', () => {
         jsonrpc: '2.0',
         id: 99,
         method: 'tools/call',
-        params: { name: 'ctx_cache', arguments: {} },
+        params: { name: 'ctx_status', arguments: {} },
       });
       expect(busyResp.id).toBe(99);
       const busyResult = busyResp.result as { isError: boolean; content: Array<{ text: string }> };
@@ -309,7 +309,7 @@ describe('MCP Server Hardening', () => {
         jsonrpc: '2.0',
         id: 10,
         method: 'tools/call',
-        params: { name: 'ctx_ledger', arguments: { action: 'list' } },
+        params: { name: 'ctx_search', arguments: { query: 'exclusive' } },
       });
       expect(unboundResp.id).toBe(10);
       const unboundResult = unboundResp.result as { isError: boolean; content: Array<{ text: string }> };
@@ -323,11 +323,11 @@ describe('MCP Server Hardening', () => {
         jsonrpc: '2.0',
         id: 11,
         method: 'tools/call',
-        params: { name: 'ctx_ledger', arguments: { action: 'list', sessionId: 'window-A' } },
+        params: { name: 'ctx_search', arguments: { query: 'exclusive', sessionId: 'window-A' } },
       });
       const winAResult = winAResp.result as { isError: boolean; content: Array<{ text: string }> };
       expect(winAResult.isError).toBe(false);
-      expect(winAResult.content[0]!.text).toContain('Objective exclusive to window A');
+      expect(winAResult.content[0]!.text).toContain('led_win_a');
       expect(winAResult.content[0]!.text).not.toContain('window B');
 
       // Standalone MCP ctx_fold returns a clear isError explanation about live message history
@@ -379,11 +379,11 @@ describe('MCP Server Hardening', () => {
         jsonrpc: '2.0',
         id: 20,
         method: 'tools/call',
-        params: { name: 'ctx_ledger', arguments: { action: 'list' } },
+        params: { name: 'ctx_search', arguments: { query: 'configured' } },
       });
       const result = resp.result as { isError: boolean; content: Array<{ text: string }> };
       expect(result.isError).toBe(false);
-      expect(result.content[0]!.text).toContain('Stored inside configured custom dataDir');
+      expect(result.content[0]!.text).toContain('led_cfg_1');
     } finally {
       await harness.close();
       if (prevLoomDir === undefined) delete process.env.CONTEXT_LOOM_DIR;

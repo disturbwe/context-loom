@@ -16,9 +16,7 @@ export type LoomActivityKind =
   | 'fold'
   | 'restore'
   | 'search'
-  | 'ledger'
-  | 'status'
-  | 'cache';
+  | 'status';
 
 export interface LoomActivityEvent {
   kind: LoomActivityKind;
@@ -29,7 +27,7 @@ export interface LoomActivityEvent {
   estimatedSaved?: number;
   /** Compact seq ranges, e.g. ["seq 2–18"] or ["m2–m18"] */
   ranges?: string[];
-  /** Target identifier, e.g. obs_xxx, blk_xxx, search query, or ledger action */
+  /** Target identifier, e.g. obs_xxx, blk_xxx, or search query */
   target?: string;
   /** Optional short summary override */
   summary?: string;
@@ -280,34 +278,6 @@ export function buildToolActivityEvent(
       };
     }
 
-    case 'ctx_ledger': {
-      const action = typeof args.action === 'string' ? args.action.trim() : 'list';
-      const kind = typeof args.kind === 'string' ? args.kind.trim() : '';
-      const kindLabel: Record<string, string> = {
-        objective: '目标',
-        decision: '决定',
-        constraint: '约束',
-        artifact: '产出',
-      };
-      const label = kindLabel[kind] || kind;
-      const text = typeof args.text === 'string' ? args.text.trim().slice(0, 40) : '';
-      const id = typeof args.id === 'string' ? args.id.trim() : '';
-      const target =
-        action === 'add'
-          ? `新增${label ? ` ${label}` : ''}${text ? ` · ${text}` : ''}`
-          : action === 'complete'
-            ? `完成 ${id}`.trim()
-            : action === 'supersede'
-              ? `替换 ${id}`.trim()
-              : '查看';
-      return {
-        kind: 'ledger',
-        failed: isError,
-        target,
-        detail: resultText.slice(0, 1000),
-      };
-    }
-
     case 'ctx_status': {
       const pctMatch = /\((\d+(?:\.\d+)?)%\)/.exec(resultText);
       const tokMatch = /Active context:\s*([^\n]+)/i.exec(resultText);
@@ -316,16 +286,6 @@ export function buildToolActivityEvent(
         failed: isError,
         target: pctMatch ? `${pctMatch[1]}%` : tokMatch?.[1]?.trim().slice(0, 40),
         detail: resultText.slice(0, 1200),
-      };
-    }
-
-    case 'ctx_cache': {
-      const hitMatch = /hit rate:\s*([\d.]+%)/i.exec(resultText);
-      return {
-        kind: 'cache',
-        failed: isError,
-        target: hitMatch?.[1],
-        detail: resultText.slice(0, 800),
       };
     }
 

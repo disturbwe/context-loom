@@ -297,10 +297,6 @@ export interface ContextLoomConfig {
   epochMinSavingsTokens: number;
   /** Max characters for a single fold summary before spilling excess to cold file (never fails batch). */
   maxSummaryChars: number;
-  /** Max active open/recent ledger entries injected into system/context preamble. */
-  maxActiveLedgerEntries: number;
-  /** Whether to auto-extract human intent objectives into the anchored ledger. */
-  autoTrackObjectives: boolean;
   /** Whether to offload inline base64 images older than keepRecentTurns into blob store. */
   offloadStaleImages: boolean;
   coldAfterSec?: number | Record<string, number>;
@@ -405,8 +401,6 @@ export const DEFAULT_CONFIG: ContextLoomConfig = {
     'ctx_fold',
     'ctx_search',
     'ctx_restore',
-    'ctx_ledger',
-    'ctx_cache',
   ],
   exemptMaskPathPatterns: [
     '(^|[/\\\\])(AGENTS|CLAUDE|SOUL|MEMORY|GEMINI|README|CONTRIBUTING)\\.md$',
@@ -416,8 +410,6 @@ export const DEFAULT_CONFIG: ContextLoomConfig = {
   skillPathPatterns: ['(^|[/\\\\])SKILL\\.md$', '(^|[/\\\\])skills[/\\\\].+\\.md$'],
   skillHotWindowMessages: 18,
   maxSummaryChars: 6_000,
-  maxActiveLedgerEntries: 24,
-  autoTrackObjectives: true,
   offloadStaleImages: true,
 };
 
@@ -427,7 +419,7 @@ export interface MaterializeOptions {
   workspace?: string;
   forceMask?: boolean;
   contextWindowOverride?: number;
-  /** When true, performs a strictly read-only projection without mutating store, ledger, blobs, or cache tracker. */
+  /** When true, performs a strictly read-only projection without mutating store, blobs, or cache tracker. */
   dryRun?: boolean;
   /** Per-call config overrides merged onto the engine's base config. */
   configOverride?: Partial<ContextLoomConfig>;
@@ -474,8 +466,6 @@ export type LoomEventKind =
   | 'tool_ctx_fold'
   | 'tool_ctx_search'
   | 'tool_ctx_restore'
-  | 'tool_ctx_ledger'
-  | 'tool_ctx_cache'
   | 'slow_materialize'
   | 'cold_cache_sweep'
   | 'pending_prune_flush'
@@ -921,8 +911,6 @@ export interface LoomObservabilitySummary {
   statusCalls: number;
   searchCalls: number;
   restoreCalls: number;
-  ledgerCalls: number;
-  cacheCalls: number;
   emergencyMasks: number;
   totalTokensSavedByPrune: number;
   totalTokensSavedByFold: number;

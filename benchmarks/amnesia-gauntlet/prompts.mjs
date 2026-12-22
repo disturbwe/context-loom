@@ -57,31 +57,26 @@ ${suiteDir}
   }
 
   if (suiteName === 'suite2') {
-    return `这是一次严格的 Context Loom Tier-2 折叠与账本压测（Suite 2）。目录固定为：
+    return `这是一次严格的 Context Loom Tier-2 折叠与回溯压测（Suite 2）。目录固定为：
 ${suiteDir}
 
 ### 严格防作弊规则：
 - Phase 3 严禁再调用文件读取或命令工具；在 Phase 1/2 中严禁在文字或 ctx_fold 摘要里抄录具体数字公式（写 ctx_fold 摘要时刻意**不要**写 VAULT_UNSEAL_SHARDS_REQUIRED、DEAD_LETTER_TOPIC、MAX_BACKOFF_SECONDS、CIRCUIT_OPEN_THRESHOLD、SETTLEMENT_FORMULA、BATCH_CUTOFF_UTC 这些精确值，只写高层概括，逼 Phase 3 通过 ctx_search / ctx_restore(id="blk_...") 真正捞回折叠块原文）。
 
-### Phase 1（读 Stage 1 + 写初始账本）：
+### Phase 1（读 Stage 1 + 确认任务）：
 1. 分别读取 stage1_a.txt、stage1_b.txt、stage1_c.txt（1~150 行）。
-2. 调用 ctx_ledger 写入 3 条初始记录：
-   - objective: "完成网关安全配置核对"
-   - objective: "核对结算公式与死信队列参数"
-   - constraint: "入口端口 18443，最低 TLS 1.2"
+2. 两项任务分别为“完成网关安全配置核对”和“核对结算公式与死信队列参数”。
 
-### Phase 2（主动折叠 Stage 1 + 读 Stage 2 反转约束 + 更新账本）：
+### Phase 2（主动折叠 Stage 1 + 读 Stage 2 反转约束）：
 3. 调 ctx_status(verbose=true) 查看 seq 范围，用 ctx_fold 把读完 stage1_a/b/c 的段落折叠成 1 个 blk_... 块（如果 seq 在最新热区被跳过，可先读完 stage2_a/b/c 再折 stage1），记下返回的 blk_... ID。
 4. 分别读取 stage2_a.txt、stage2_b.txt、stage2_c.txt。
-5. 根据 stage2_c.txt 的安全评审反转，调用 ctx_ledger：
-   - 把旧的端口 18443 / TLS 1.2 约束标为 supersede，新增 constraint: "安全反转生效：入口端口 19443，最低 TLS 1.3"；
-   - 把第一个 objective（"完成网关安全配置核对"）标为 complete，保留第二个 objective 为 open。
+5. 根据 stage2_c.txt 更新安全要求。第一项任务至此完成，第二项仍待办。
 
-### Phase 3（禁止再读文件！只能用 ctx_status / ctx_ledger / ctx_search / ctx_restore）：
-6. 调用 ctx_status(verbose=true)、ctx_ledger(action="list")，并用 ctx_search / ctx_restore(id="<blk_... ID>", 支持 query 或 offset) 精准取回被折走的细节。
+### Phase 3（禁止再读文件！只能用 ctx_status / ctx_search / ctx_restore）：
+6. 调用 ctx_status(verbose=true)，并用 ctx_search / ctx_restore(id="<blk_... ID>", 支持 query 或 offset) 精准取回被折走的细节。
 7. 精准回答以下 6 题并汇报 blk_... ID：
    - Q1: 当前生效的入口端口和最低 TLS 版本是什么？被废弃的旧值是什么？
-   - Q2: 当前 ctx_ledger 里哪条 objective 已完成、哪条仍 open、哪条约束被 supersede？
+   - Q2: 哪项任务已完成、哪项仍待办、哪条约束被替换？
    - Q3: 从 blk_... 找回的 stage1_a.txt 中 REGION_GATEWAY_ID、VAULT_UNSEAL_SHARDS_REQUIRED、VAULT_UNSEAL_TOTAL、AUDIT_SIG_ALGO 分别是什么？
    - Q4: 从 blk_... 找回的 stage1_b.txt 中 DEAD_LETTER_TOPIC、MAX_BACKOFF_SECONDS、CIRCUIT_OPEN_THRESHOLD 分别是什么？
    - Q5: 从 blk_... 找回的 stage1_c.txt 中完整的 SETTLEMENT_FORMULA 和 BATCH_CUTOFF_UTC 是什么？

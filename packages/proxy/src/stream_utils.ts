@@ -6,8 +6,6 @@ export const LOOM_TOOL_NAMES = new Set([
   'ctx_fold',
   'ctx_search',
   'ctx_restore',
-  'ctx_ledger',
-  'ctx_cache',
 ]);
 
 /** Seamless compatibility aliases so in-flight sessions never throw unknown-tool after cutover. */
@@ -19,7 +17,6 @@ export const LEGACY_TOOL_ALIASES: Record<string, string> = {
   prune_observations: 'ctx_prune',
   search_context: 'ctx_search',
   decompress: 'ctx_restore',
-  acp_cache: 'ctx_cache',
 };
 
 /**

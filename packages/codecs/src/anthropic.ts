@@ -145,7 +145,7 @@ export function decodeAnthropicMessages(payload: AnthropicPayload): CanonicalMes
         (p.type === 'text' && (p.text.trim().length > 0 || (p.rawVendor && p.rawVendor.type !== 'text'))) ||
         p.type === 'image',
     );
-    // Mixed [tool_result, text/image] messages stay role='user' so human_intent, protection, and ledger remain intact
+    // Mixed [tool_result, text/image] messages stay role='user' so human_intent and protection remain intact
     const canonicalRole: CanonicalMessage['role'] =
       role === 'assistant' ? 'assistant' : hasToolResult && !hasUserContent ? 'tool' : role;
     out.push({

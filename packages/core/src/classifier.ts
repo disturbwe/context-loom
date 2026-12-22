@@ -7,7 +7,6 @@ import type { CanonicalMessage, MessageKind } from './types.js';
  * CRITICAL FIX vs billion-context:
  * These envelopes routinely exceed 2,000-6,000 chars each and previously exploded bili's 8,000-char
  * "Source requirements evidence budget" (causing 72/81 observed compression failures).
- * Classifying them explicitly ensures ONLY real human intent enters the objective ledger.
  */
 const PLATFORM_ENVELOPE_PATTERNS: readonly RegExp[] = [
   /^────\s*From:/m,

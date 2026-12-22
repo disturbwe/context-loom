@@ -11,7 +11,6 @@ import {
   renderFoldedMessagesReadable,
   substituteBlocks,
 } from './folder.js';
-import { AnchoredLedger } from './ledger.js';
 import {
   applyEpochObservationMasking,
   applyFirstTimeCommandOffload,
@@ -388,7 +387,6 @@ function buildStructuredAdvisory(params: {
 
 export class ContextLoomEngine {
   readonly config: ContextLoomConfig;
-  readonly ledger: AnchoredLedger;
   readonly cache: CacheTracker;
   // Keep only large, immutable strings and derived values, never whole messages or vendor payloads.
   private readonly messageAnalysis = new Map<string, {
@@ -417,7 +415,6 @@ export class ContextLoomEngine {
       dataDir: store.dataDir,
       ...partialConfig,
     };
-    this.ledger = new AnchoredLedger(store);
     this.cache = new CacheTracker(
       store,
       (sid, totalPromptTokens) => {
@@ -998,7 +995,7 @@ export class ContextLoomEngine {
   /**
    * Run the full deterministic context pipeline before sending a turn to an LLM:
    * 1. Classify messages (human_intent vs platform_envelope vs host_summary vs tool_observation)
-   * 2. Ingest genuine human intents into the bounded Anchored Ledger
+   * 2. Detect memory signals
    * 3. Apply already-committed Tier-2 folded blocks
    * 4. Run Protocol Integrity Sanitizer (guarantees 0 orphan tool_calls / 0 400 errors)
    * 5. Run Tier-1 Cache-Aware Epoch Observation Masking
@@ -1093,11 +1090,6 @@ export class ContextLoomEngine {
       ? { hostSummaryDelta: 0, redundantRereadDelta: 0 }
       : this.detectMemorySignals(sessionId, classified);
 
-    // 2. Track real human intents into the bounded Anchored Ledger (ignoring envelopes & host summaries)
-    if (!dryRun && effectiveConfig.autoTrackObjectives) {
-      this.ledger.ingestMessages(sessionId, classified);
-    }
-
     const classifiedAt = performance.now();
     // 3. Substitute previously folded active blocks matching the current timeline
     const blocks = this.store.listBlocks(sessionId, { metadataOnly: true });
@@ -1187,7 +1179,7 @@ export class ContextLoomEngine {
       }
       if (ranges.length) {
         const batch = this.store.runInTransaction(() =>
-          commitFoldBatch(sessionId, classified, ranges, this.store, this.ledger, effectiveConfig));
+          commitFoldBatch(sessionId, classified, ranges, this.store, effectiveConfig));
         if (batch.committed.length) {
           const committed = new Set(batch.committed.map(r => r.blockId));
           const blocks = this.store.listBlocks(sessionId, { metadataOnly: true }).filter(b => committed.has(b.blockId));
@@ -1356,7 +1348,7 @@ export class ContextLoomEngine {
         detail: JSON.stringify({
           totalMs: materializeMs, processCpuMs: Math.round((cpu.user + cpu.system) / 1000),
           sessionWriteMs: Math.round(sessionReady - startMs), historyMs: Math.round(historyReady - sessionReady),
-          classifyAndLedgerMs: Math.round(classifiedAt - historyReady), readBlocksMs: Math.round(blocksRead - classifiedAt),
+          classifyMs: Math.round(classifiedAt - historyReady), readBlocksMs: Math.round(blocksRead - classifiedAt),
           applyBlocksMs: Math.round(foldedAt - blocksRead), sanitizeAndOffloadMs: Math.round(offloadedAt - foldedAt),
           maskingMs: Math.round(maskedAt - offloadedAt), advisoryAndHashMs: Math.round(performance.now() - maskedAt),
         }),
@@ -1418,7 +1410,7 @@ export class ContextLoomEngine {
       this.lastOriginalTokens.get(sessionId) ?? 0,
       estimateConversationTokens(classified),
     );
-    const res = commitFoldBatch(sessionId, classified, ranges, this.store, this.ledger, this.config);
+    const res = commitFoldBatch(sessionId, classified, ranges, this.store, this.config);
     if (res.committed.length > 0) {
       const archivedBySeq = new Map<number, string>();
       for (const c of res.committed) {
@@ -1660,10 +1652,9 @@ export class ContextLoomEngine {
 
   /**
    * Build an emergency local compaction summary when a host (e.g. Pi `session_before_compact`)
-   * requires an anchored summary without losing objectives, files, or decisions.
+   * requires a checkpoint with links to archived content.
    */
   buildAnchoredCompactionSummary(sessionId: string, messages: readonly CanonicalMessage[]): string {
-    const ledgerView = this.ledger.renderActiveSummary(sessionId, this.config.maxActiveLedgerEntries);
     const blocks = this.store.listBlocks(sessionId);
     const observations = this.store.listObservations(sessionId);
 
@@ -1672,10 +1663,6 @@ export class ContextLoomEngine {
       `Messages archived: ${messages.length} | Folded blocks: ${blocks.length} | Masked observations: ${observations.length}`,
       '',
     ];
-
-    if (ledgerView) {
-      lines.push(ledgerView, '');
-    }
 
     if (blocks.length > 0) {
       lines.push('## Completed Folded Spans');
@@ -1700,7 +1687,6 @@ export class ContextLoomEngine {
     const matchingBlocks = allBlocks.filter((b) => b.active !== false && doesBlockMatchTimeline(classified, b));
     const historicalArchiveCount = allBlocks.length - matchingBlocks.length;
     const obs = this.store.listObservationMetas(sessionId);
-    const openObjs = this.ledger.list(sessionId, { kind: 'objective', status: 'open' });
     const cacheSum = this.cache.getSummary(sessionId);
     const obsSum = this.getObservabilitySummary({ sessionId });
     const overhead = this.getCalibratedOverhead(sessionId);
@@ -1715,10 +1701,17 @@ export class ContextLoomEngine {
       `ContextLoom Status (session=${sessionId}, backend=${this.store.backend}, mode=${this.config.autoMaskMode ?? 'emergency'})`,
       `- Active tokens: ${formatTokenCount(mat.calibratedTokens)} / ${formatTokenCount(effectiveWindow)} (${(mat.watermarkRatio * 100).toFixed(1)}%)${overheadNote}`,
       `- Raw msg tokens: ${formatTokenCount(mat.originalTokens)} | Compressible: ~${formatTokenCount(mat.compressibleTokens)} | Saved: ${formatTokenCount(mat.tokensSaved)}`,
-      `- Archived observations: ${obs.length} | Folded blocks: ${blockSummaryCount} | Open objectives: ${openObjs.length}`,
+      `- Archived observations: ${obs.length} | Folded blocks: ${blockSummaryCount}`,
       this.formatCacheLifetime(sessionId),
       `- Prompt cache: ${(cacheSum.hitRate * 100).toFixed(1)}% hit (${cacheSum.totalRequests} reqs)`,
     ];
+
+    if (verbose) {
+      lines.push(
+        `- Cache tokens: cached=${formatTokenCount(cacheSum.totalCachedTokens)}, uncached_in=${formatTokenCount(cacheSum.totalInputTokens)}, out=${formatTokenCount(cacheSum.totalOutputTokens)}`,
+        `- Cache repay: epoch masking=${formatTokenCount(cacheSum.epochMaskRepayTokens)} tok, folding=${formatTokenCount(cacheSum.foldRepayTokens)} tok | Upstream TTL/rewrite misses: ${cacheSum.upstreamMissCount}`,
+      );
+    }
 
     if (obsSum.nudgesInjected > 0 || obsSum.pruneCalls > 0 || obsSum.foldCalls > 0 || obsSum.emergencyMasks > 0) {
       lines.push(

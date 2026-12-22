@@ -587,15 +587,4 @@ rl.on('line', (line) => {
     expect(pruneEv!.count).toBe(1);
     expect(pruneEv!.failed).toBe(false);
   });
-
-  it('formats ctx_ledger activity events as concise 任务备忘 labels', () => {
-    const listEv = buildToolActivityEvent('ctx_ledger', { action: 'list' }, '[ContextLoom Active Ledger]\nOpen Objectives:\n- demo', false);
-    expect(listEv).toMatchObject({ kind: 'ledger', target: '查看', failed: false });
-
-    const addEv = buildToolActivityEvent('ctx_ledger', { action: 'add', kind: 'decision', text: '保持纯主动模式' }, 'Added', false);
-    expect(addEv).toMatchObject({ kind: 'ledger', target: '新增 决定 · 保持纯主动模式', failed: false });
-
-    const doneEv = buildToolActivityEvent('ctx_ledger', { action: 'complete', id: 'obj_1234' }, 'Completed', false);
-    expect(doneEv).toMatchObject({ kind: 'ledger', target: '完成 obj_1234', failed: false });
-  });
 });

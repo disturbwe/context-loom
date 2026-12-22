@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Multi-agent context management engine (Pi, Antigravity, Claude Code, Codex, OpenCode) with cache-aware epoch observation masking, anchored ledgers, partial-commit folding, and SQLite FTS5 cold archive.",
+  "description": "Multi-agent context management engine (Pi, Antigravity, Claude Code, Codex, OpenCode) with cache-aware epoch observation masking, partial-commit folding, and SQLite FTS5 cold archive.",
   "engines": {
     "node": ">=22.5.0"
   },

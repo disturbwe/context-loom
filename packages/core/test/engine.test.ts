@@ -157,7 +157,6 @@ describe('Message Classifier & Envelope Isolation', () => {
     expect(classifyMessage(memPlusItemMail)).toBe('platform_envelope');
     expect(extractCleanHumanIntent(memPlusItemMail.parts[0]!.type === 'text' ? memPlusItemMail.parts[0]!.text : '')).toBe('');
 
-    // Background Tidy-up and continuation summary instructions must NOT pollute the objective ledger
     const tidyUpMsg: CanonicalMessage = {
       id: 'mt1',
       seq: 5,
@@ -408,7 +407,7 @@ describe('Tier-1 Cache-Aware Epoch Observation Masking + SQLite FTS5', () => {
   });
 });
 
-describe('Tier-2 Partial-Commit Folding + Oversized Spill + Bounded Ledger', () => {
+describe('Tier-2 Partial-Commit Folding + Oversized Spill', () => {
   it('commits valid ranges while skipping invalid ones and spills oversized summaries to disk', async () => {
     const { engine } = await makeTempEngine({ maxSummaryChars: 600 });
     const msgs: CanonicalMessage[] = [
@@ -426,6 +425,7 @@ describe('Tier-2 Partial-Commit Folding + Oversized Spill + Bounded Ledger', () 
         summary: hugeSummary,
         filesChanged: ['render/pages/dinin/utils/cartOperations.ts:232'],
         decisions: ['Disable merge for WEIGHT and WEIGHT_ADDON'],
+        openObjectives: ['Verify totals'],
       },
       {
         startSeq: 3,
@@ -454,10 +454,10 @@ describe('Tier-2 Partial-Commit Folding + Oversized Spill + Bounded Ledger', () 
     expect(foldedText).toContain('[ContextLoom Block');
     expect(foldedText).not.toContain('<acp');
 
-    // Ledger tracks artifacts & decisions and allows marking objectives complete
-    const ledgerTool = executeLoomTool(engine, 's_fold', msgs, 'ctx_ledger', { action: 'list' });
-    expect(ledgerTool.text).toContain('cartOperations.ts:232');
-    expect(ledgerTool.text).toContain('Disable merge for WEIGHT and WEIGHT_ADDON');
+    const fullSummary = fs.readFileSync(res.committed[0]!.spillFilePath!, 'utf8');
+    expect(fullSummary).toContain('Decisions:\n- Disable merge for WEIGHT and WEIGHT_ADDON');
+    expect(fullSummary).toContain('Open Objectives:\n- Verify totals');
+    expect(engine.store.listLedger('s_fold')).toHaveLength(0);
 
     const parsedCompact = parseFoldInput('seq 1-2 Auth\nFixed token refresh\n10-15 Deploy\nRolled out');
     expect(parsedCompact.length).toBe(2);
@@ -1037,49 +1037,6 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     expect(kept.messages.length).toBe(1);
   });
 
-  it('reopens objective when user repeats a completed request at a newer seq while ignoring earlier replays (P2-07)', async () => {
-    const { engine } = await makeTempEngine();
-
-    const turn1: CanonicalMessage[] = [
-      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'need second run of integration tests' }] },
-    ];
-    engine.materialize('s_reopen', turn1);
-    const open1 = engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' });
-    expect(open1.length).toBe(1);
-    const objId = open1[0]!.id;
-
-    // Mark objective done
-    expect(engine.ledger.setStatus('s_reopen', objId, 'done')?.status).toBe('done');
-    expect(engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' }).length).toBe(0);
-
-    // Replaying seq 1 MUST keep it done
-    engine.materialize('s_reopen', [
-      ...turn1,
-      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Completed first run.' }] },
-    ]);
-    expect(engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' }).length).toBe(0);
-
-    // Fresh user turn at seq 3 repeating the exact same request MUST reopen it!
-    const turn2: CanonicalMessage[] = [
-      ...turn1,
-      { id: 'a1', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Completed first run.' }] },
-      { id: 'u2', seq: 3, role: 'user', parts: [{ type: 'text', text: 'need second run of integration tests' }] },
-    ];
-    engine.materialize('s_reopen', turn2);
-    const open2 = engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' });
-    expect(open2.length).toBe(1);
-    expect(open2[0]!.id).toBe(objId);
-    expect(open2[0]!.sourceRef).toBe('seq:3');
-
-    // Marking done again at seq 3: subsequent replay of seq 1 AND seq 3 must stay done!
-    expect(engine.ledger.setStatus('s_reopen', objId, 'done')?.status).toBe('done');
-    engine.materialize('s_reopen', [
-      ...turn2,
-      { id: 'a2', seq: 4, role: 'assistant', parts: [{ type: 'text', text: 'Second run done.' }] },
-    ]);
-    expect(engine.ledger.list('s_reopen', { kind: 'objective', status: 'open' }).length).toBe(0);
-  });
-
   it('migrates legacy SQLite blocks table missing active/span_hash columns idempotently', async () => {
     const { DatabaseSync } = await import('node:sqlite');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-legacy-db-'));
@@ -1641,7 +1598,7 @@ describe('Cache-aware pruning', () => {
     expect(edited.messages[0]?.kind).toBe('host_summary');
     expect(edited.originalTokens).toBeGreaterThan(initial.originalTokens * 4);
     expect(edited.messages).toEqual(engine.materialize('fresh', h).messages);
-    expect(engine.ledger.list('edit')).toHaveLength(2);
+    expect(engine.store.listLedger('edit')).toHaveLength(0);
   });
 
   it('pauses routine advice for four requests after a miss, except above 82%', async () => {

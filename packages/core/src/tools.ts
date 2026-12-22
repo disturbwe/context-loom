@@ -1,7 +1,7 @@
 import type { ContextLoomEngine } from './engine.js';
 import { parseFoldInput } from './folder.js';
 import { estimateTextTokens, formatTokenCount } from './tokens.js';
-import type { CanonicalMessage, FoldRangeInput, LedgerKind, LedgerStatus, PruneItemInput } from './types.js';
+import type { CanonicalMessage, FoldRangeInput, PruneItemInput } from './types.js';
 
 export interface ToolSchemaDefinition {
   name: string;
@@ -19,8 +19,6 @@ export const LOOM_TOOL_NAMES = new Set([
   'ctx_fold',
   'ctx_search',
   'ctx_restore',
-  'ctx_ledger',
-  'ctx_cache',
 ]);
 
 export function getLoomToolSchemas(): ToolSchemaDefinition[] {
@@ -28,11 +26,11 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
     {
       name: 'ctx_status',
       description:
-        'Show current Context Loom token usage, watermark ratio, heaviest prunable tool outputs (for ctx_prune), foldable spans (for ctx_fold), and active ledger count.',
+        'Show current Context Loom token usage, watermark ratio, heaviest prunable tool outputs (for ctx_prune), foldable spans (for ctx_fold), and prompt cache health.',
       parameters: {
         type: 'object',
         properties: {
-          verbose: { type: 'boolean', description: 'Include per-span sequence breakdown and more prunable outputs.' },
+          verbose: { type: 'boolean', description: 'Include cache repayment, per-span sequence breakdown and more prunable outputs.' },
         },
       },
     },
@@ -134,7 +132,7 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
     {
       name: 'ctx_search',
       description:
-        'Full-text search across archived observations, folded blocks, and ledger items in the current session.',
+        'Full-text search across archived observations and folded blocks in the current session.',
       parameters: {
         type: 'object',
         properties: {
@@ -161,29 +159,6 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
           },
         },
         required: ['id'],
-      },
-    },
-    {
-      name: 'ctx_ledger',
-      description:
-        'Inspect or update the session Anchored Ledger (objectives, decisions, constraints, artifacts). Mark completed objectives done so they never bloat future context.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', enum: ['list', 'add', 'complete', 'supersede'] },
-          kind: { type: 'string', enum: ['objective', 'decision', 'artifact', 'constraint'] },
-          id: { type: 'string', description: 'Existing ledger entry ID for complete/supersede.' },
-          text: { type: 'string', description: 'Concise item text for add.' },
-        },
-        required: ['action'],
-      },
-    },
-    {
-      name: 'ctx_cache',
-      description: 'Inspect prompt-cache hit rate and prefix-repay economics for this session.',
-      parameters: {
-        type: 'object',
-        properties: {},
       },
     },
   ];
@@ -424,47 +399,6 @@ export function executeLoomTool(
         detail: restoreDetail,
       });
       return out;
-    }
-
-    case 'ctx_ledger': {
-      const action = String(args.action || 'list');
-      engine.recordEvent(sessionId, { kind: 'tool_ctx_ledger', detail: action });
-      if (action === 'list') {
-        const rendered = engine.ledger.renderActiveSummary(sessionId, 40);
-        return { text: rendered || 'Active ledger is empty.' };
-      }
-      if (action === 'add') {
-        const kind = (args.kind as LedgerKind) || 'objective';
-        const text = typeof args.text === 'string' ? args.text : '';
-        if (!text.trim()) return { text: '`text` is required for action="add".', isError: true };
-        const entry = engine.ledger.upsert(sessionId, kind, text);
-        return { text: `Added ${entry.kind} ${entry.id}: ${entry.text}` };
-      }
-      if (action === 'complete' || action === 'supersede') {
-        const id = typeof args.id === 'string' ? args.id : '';
-        const status: LedgerStatus = action === 'complete' ? 'done' : 'superseded';
-        const updated = engine.ledger.setStatus(sessionId, id, status);
-        if (!updated) return { text: `Ledger item "${id}" not found.`, isError: true };
-        return { text: `Marked ${updated.id} as ${updated.status}: ${updated.text}` };
-      }
-      return { text: `Unknown ledger action "${action}".`, isError: true };
-    }
-
-    case 'ctx_cache': {
-      const summary = engine.cache.getSummary(sessionId);
-      const obs = engine.getObservabilitySummary({ sessionId });
-      engine.recordEvent(sessionId, { kind: 'tool_ctx_cache' });
-      return {
-        text: [
-          `Prompt Cache Ledger (${summary.totalRequests} requests):`,
-          engine.formatCacheLifetime(sessionId),
-          `- Hit rate: ${(summary.hitRate * 100).toFixed(1)}% (cached=${formatTokenCount(summary.totalCachedTokens)}, uncached_in=${formatTokenCount(summary.totalInputTokens)}, out=${formatTokenCount(summary.totalOutputTokens)})`,
-          `- Repay from epoch masking: ${formatTokenCount(summary.epochMaskRepayTokens)} tok`,
-          `- Repay from manual folding: ${formatTokenCount(summary.foldRepayTokens)} tok`,
-          `- Unattributed upstream TTL/rewrite misses: ${summary.upstreamMissCount}`,
-          `- Cleanup actions: nudges=${obs.nudgesInjected} (harvest ${(obs.harvestRate * 100).toFixed(0)}%), ctx_prune=${obs.pruneCalls} (-${formatTokenCount(obs.totalTokensSavedByPrune)}), ctx_fold=${obs.foldCalls} (-${formatTokenCount(obs.totalTokensSavedByFold)}), emergency=${obs.emergencyMasks}`,
-        ].join('\n'),
-      };
     }
 
     default:

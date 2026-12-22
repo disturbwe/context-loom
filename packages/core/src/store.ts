@@ -1406,8 +1406,6 @@ function summarizeLoomEventRows(
   let statusCalls = 0;
   let searchCalls = 0;
   let restoreCalls = 0;
-  let ledgerCalls = 0;
-  let cacheCalls = 0;
   let emergencyMasks = 0;
   let totalTokensSavedByPrune = 0;
   let totalTokensSavedByFold = 0;
@@ -1455,12 +1453,6 @@ function summarizeLoomEventRows(
       case 'tool_ctx_restore':
         restoreCalls++;
         break;
-      case 'tool_ctx_ledger':
-        ledgerCalls++;
-        break;
-      case 'tool_ctx_cache':
-        cacheCalls++;
-        break;
       case 'emergency_mask':
         emergencyMasks++;
         totalTokensSavedByEmergency += saved;
@@ -1478,8 +1470,6 @@ function summarizeLoomEventRows(
     statusCalls,
     searchCalls,
     restoreCalls,
-    ledgerCalls,
-    cacheCalls,
     emergencyMasks,
     totalTokensSavedByPrune,
     totalTokensSavedByFold,

@@ -49,9 +49,7 @@ describe('Native Pi Extension (In-Process, Zero HTTP Proxy)', () => {
     const { engine } = await ext(mockPi);
 
     expect([...tools.keys()].sort()).toEqual([
-      'ctx_cache',
       'ctx_fold',
-      'ctx_ledger',
       'ctx_prune',
       'ctx_restore',
       'ctx_search',

@@ -9,14 +9,15 @@
 1. **Tier 1 分期观察遮罩（Cache-Aware Epoch Masking）**：
    - 自动将热窗口外的过期大体积工具输出（`read` / `bash` / 日志 / 截图）归档到本地 SQLite FTS5 + Blob 文件，替换为确定性 1 行还原指针；
    - 仅在累计可省 Token 达到 Epoch 阈值或触及软水位时**一次性批量遮罩**，Epoch 之间严格 Append-only，保住 >90% Prompt Cache 命中率。
-2. **Tier 2 部分提交折叠 + 锚定账本（Anchored Ledger）**：
+2. **Tier 2 部分提交折叠**：
    - `ctx_fold` 按区间独立提交，局部跳过绝不导致整批失败；超长摘要自动溢出到冷存文件；
-   - 消息分类器自动隔离多 Agent 编排信封（如 Orca 邮件、`SOUL.md` 更新、宿主 `<CONTEXT_SUMMARY>`）与真实人类意图，独立维护可勾销的目标/决策/产物账本，彻底消除 `evidence budget` 死锁。
+   - 折叠摘要可保留决策（`decisions`）和待办（`openObjectives`）。用户消息不会自动生成待办。
+   - 网关和 Pi 提供五个工具。`ctx_status` 查看用量、缓存命中率与动态 TTL，传入 `verbose=true` 可查看重付明细。`ctx_prune` 卸载工具输出，`ctx_fold` 折叠对话，`ctx_search` 检索归档，`ctx_restore` 取回原文。独立 MCP 缺少实时消息，无法执行卸载或折叠。
 3. **协议完整性硬校验（Protocol Sanitizer）**：
    - 折叠与遮罩严格对齐原子 `tool_call ↔ tool_result` 边界，发往上游前自动修复上游断流遗留的孤立调用，杜绝 `400 No tool output found for function call`。
 4. **双模式接入（同一内核，零原生 C++ 依赖）**：
    - **Pi (`1.10.0+`)**：原生进程内扩展（`context` + `session_before_compact` + `registerTool`），不走本地 HTTP 代理、不劫持 `fetch`、不锁死二进制哈希、支持全部模型；
-   - **Claude Code / AGY / Codex / OpenCode / ZCode**：统一多协议本地网关（支持 Anthropic Messages `/v1/messages`、Gemini/CloudCode `v1internal`、OpenAI Responses、OpenAI Chat），内置首字节前 `502/EOF` 安全重试与缓存账本统计；
+   - **Claude Code / AGY / Codex / OpenCode / ZCode**：统一多协议本地网关（支持 Anthropic Messages `/v1/messages`、Gemini/CloudCode `v1internal`、OpenAI Responses、OpenAI Chat），内置首字节前 `502/EOF` 安全重试与缓存统计；
    - **Claude Code 原生级适配**：无损保留 `cache_control` 断点（覆盖未遮罩/已遮罩 `tool_result`、`text`、`tool_use`、`image`、`thinking`、`redacted_thinking`、`document` 等）、自动回填真实 `tool_use` 名称使 `Edit`/`Write`/`MultiEdit`/`NotebookEdit`/`TodoWrite` 免遮罩、支持服务端 SSE/JSON `ctx_*` 工具闭环与混合调用剥离、`/v1/messages/count_tokens` 等辅助端点零改写透传、识别 `metadata.user_id` 会话 ID 与 `anthropic-beta: context-1m` 1M 窗口，并兼容可选 MCP 模式（自动去重 `mcp__context-loom__ctx_*`）。
 
 ## 快速开始（Node >= 22.5）
@@ -107,7 +108,7 @@ npm run cli -- report --since all --pricing ./pricing.json --fx-rate 7.0 --nativ
 ## 目录结构
 
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — 业界方案调研对比与六大机制设计
-- [`packages/core`](./packages/core) — 核心引擎（分类器、协议校验器、分期观察遮罩、部分提交折叠、锚定账本、SQLite FTS5 冷存、缓存账本）
+- [`packages/core`](./packages/core) — 核心引擎（分类器、协议校验器、分期观察遮罩、部分提交折叠、SQLite FTS5 冷存、缓存统计）
 - [`packages/codecs`](./packages/codecs) — 5 套协议编解码（OpenAI Responses / OpenAI Chat / Anthropic / Gemini & CloudCode v1internal / Pi AgentMessage）
 - [`packages/pi-extension`](./packages/pi-extension) — Pi 1.10+ 原生进程内扩展
 - [`packages/proxy`](./packages/proxy) — 通用多协议本地 HTTP 网关

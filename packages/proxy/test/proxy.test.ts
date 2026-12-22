@@ -208,9 +208,9 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
         return;
       }
 
-      // Turn 3: mixed parallel call (ctx_cache + host read_file) -> proxy must strip ctx_cache and forward ONLY read_file
+      // Turn 3: mixed parallel call (ctx_status + host read_file) -> proxy must strip ctx_status and forward ONLY read_file
       res.write(
-        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_m1', name: 'ctx_cache', args: {} } }, { functionCall: { id: 'fc_host', name: 'read_file', args: { Path: '/tmp/x' } } }] }, finishReason: 'STOP' }] } })}\n\n`,
+        `data: ${JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'fc_m1', name: 'ctx_status', args: {} } }, { functionCall: { id: 'fc_host', name: 'read_file', args: { Path: '/tmp/x' } } }] }, finishReason: 'STOP' }] } })}\n\n`,
       );
       res.end();
     });
@@ -264,7 +264,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     expect(cacheSum.totalRequests).toBe(1);
     expect(cacheSum.totalOutputTokens).toBe(20);
 
-    // 2. Mixed turn: ctx_cache stripped, read_file preserved for AGY
+    // 2. Mixed turn: ctx_status stripped, read_file preserved for AGY
     const r2 = await fetch(`${proxy.url}/t3-bili/12d9e5f6dacb45bba299d243113f8ddb/bili/${target}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -278,7 +278,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     });
     const text2 = await r2.text();
     expect(text2).toContain('read_file');
-    expect(text2).not.toContain('ctx_cache');
+    expect(text2).not.toContain('ctx_status');
   });
 
   it('passes through Anthropic auxiliary endpoints (/count_tokens, /batches, /models, /event_logging) without rewriting', async () => {
@@ -603,7 +603,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
         return;
       }
 
-      // Turn 3: long text (>280 chars -> already streaming passthrough) + late ctx_cache -> suppress ctx_cache & normalize stop_reason to end_turn
+      // Turn 3: long text (>280 chars -> already streaming passthrough) + late ctx_status -> suppress ctx_status & normalize stop_reason to end_turn
       turn3Body = parsed;
       const longAnswer = 'Detailed explanation of the module architecture. '.repeat(8); // > 280 chars
       sendSse(res, [
@@ -616,7 +616,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
         { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
         {
           event: 'content_block_start',
-          data: { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_late_ctx', name: 'ctx_cache', input: {} } },
+          data: { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_late_ctx', name: 'ctx_status', input: {} } },
         },
         { event: 'content_block_stop', data: { type: 'content_block_stop', index: 1 } },
         { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 60 } } },
@@ -700,7 +700,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     expect(sse2).toContain('"index":0,"content_block":{"type":"tool_use","id":"toolu_mix_bash"');
     expect(sse2).toContain('"stop_reason":"tool_use"');
 
-    // Request 3: receives queued pendingNotes from Turn 2 AND tests late ctx_cache suppression after >280 char passthrough
+    // Request 3: receives queued pendingNotes from Turn 2 AND tests late ctx_status suppression after >280 char passthrough
     const r3 = await fetch(`${proxy.url}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -715,9 +715,9 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     expect(r3.status).toBe(200);
     // Verify queued ctx_status note from Request 2 was attached to Request 3's tail user message
     expect(JSON.stringify(turn3Body!.messages)).toContain('[ContextLoom ctx_status result]');
-    // Verify late ctx_cache was stripped and stop_reason normalized to end_turn
+    // Verify late ctx_status was stripped and stop_reason normalized to end_turn
     expect(sse3).toContain('Detailed explanation of the module architecture.');
-    expect(sse3).not.toContain('ctx_cache');
+    expect(sse3).not.toContain('ctx_status');
     expect(sse3).toContain('"stop_reason":"end_turn"');
   });
 
@@ -1200,7 +1200,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
 
       if (callCount === 2) {
         // Turn 2 (functionResponse-only tail!): receives queued pendingNotes from Turn 1,
-        // and emits mixed turn where ctx_cache carries thoughtSignature BEFORE host read_file!
+        // and emits mixed turn where ctx_status carries thoughtSignature BEFORE host read_file!
         turn2Body = parsed;
         res.write(
           `data: ${JSON.stringify({
@@ -1210,7 +1210,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
                   content: {
                     role: 'model',
                     parts: [
-                      { functionCall: { id: 'fc_mix_loom', name: 'ctx_cache', args: {} }, thoughtSignature: 'SIG_CARRY_ME' },
+                      { functionCall: { id: 'fc_mix_loom', name: 'ctx_status', args: {} }, thoughtSignature: 'SIG_CARRY_ME' },
                       { functionCall: { id: 'fc_mix_host', name: 'read_file', args: { Path: '/tmp/a.ts' } } },
                     ],
                   },
@@ -1283,12 +1283,12 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     // Verify Turn 2 upstream received the queued ctx_status note attached onto the functionResponse tail!
     expect(JSON.stringify(turn2Body!.request)).toContain('[ContextLoom parallel tool results]');
     expect(JSON.stringify(turn2Body!.request)).toContain('ContextLoom Status');
-    // Verify Turn 2 stripped ctx_cache AND carried thoughtSignature onto read_file!
-    expect(text2).not.toContain('ctx_cache');
+    // Verify Turn 2 stripped ctx_status AND carried thoughtSignature onto read_file!
+    expect(text2).not.toContain('ctx_status');
     expect(text2).toContain('read_file');
     expect(text2).toContain('SIG_CARRY_ME');
 
-    // Turn 3: functionResponse-only tail receives queued ctx_cache note from Turn 2
+    // Turn 3: functionResponse-only tail receives queued ctx_status note from Turn 2
     const r3 = await fetch(`${proxy.url}/v1internal:streamGenerateContent?alt=sse`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-loom-session': 'gem_late_sess' },
@@ -1305,10 +1305,10 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     });
     expect(r3.status).toBe(200);
     await r3.text();
-    expect(JSON.stringify(turn3Body!.request)).toContain('ctx_cache');
+    expect(JSON.stringify(turn3Body!.request)).toContain('ctx_status');
   });
 
-  it('P1-11: does NOT execute or persist ctx_ledger mutations when Anthropic SSE emits an error event', async () => {
+  it('P1-11: does NOT execute or record ctx_search calls when Anthropic SSE emits an error event', async () => {
     let calls = 0;
     const upstream = await startMockUpstream((_req, _body, res) => {
       calls++;
@@ -1317,10 +1317,10 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
         `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_err', usage: { input_tokens: 100, output_tokens: 1 } } })}\n\n`,
       );
       res.write(
-        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_led', name: 'ctx_ledger', input: {} } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_led', name: 'ctx_search', input: {} } })}\n\n`,
       );
       res.write(
-        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"action":"add","kind":"objective","text":"SHOULD_NOT_PERSIST"}' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"SHOULD_NOT_PERSIST"}' } })}\n\n`,
       );
       res.write(
         `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
@@ -1357,8 +1357,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     const text = await resp.text();
     expect(calls).toBe(1); // Must NOT loop upstream again after stream error!
     expect(text).toContain('overloaded_error');
-    const ledgerItems = proxy.engine.store.listLedger('sess_err_guard');
-    expect(ledgerItems.some((item) => item.text.includes('SHOULD_NOT_PERSIST'))).toBe(false);
+    expect(proxy.engine.getObservabilitySummary({ sessionId: 'sess_err_guard' }).searchCalls).toBe(0);
   });
 
   it('P1-12: Anthropic non-streaming upstream POST error mid-response is NOT replayed a second time', async () => {
@@ -1665,7 +1664,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     expect(statsJson.sessions).toContain('lru_sess_39');
   });
 
-  it('re-audit regressions: Gemini/Anthropic abnormal finish never executes ctx_ledger (P1-11), OpenAI conversation continuity (P1-13) & upstream session isolation (P1-17)', async () => {
+  it('re-audit regressions: Gemini/Anthropic abnormal finish never executes ctx_search (P1-11), OpenAI conversation continuity (P1-13) & upstream session isolation (P1-17)', async () => {
     let gemCalls = 0;
     let anthCalls = 0;
     const receivedOpenAIInputs: unknown[] = [];
@@ -1674,7 +1673,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
       if (req.url?.includes('streamGenerateContent')) {
         gemCalls++;
         res.writeHead(200, { 'content-type': 'text/event-stream' });
-        // Emit ctx_ledger call with abnormal finishReason: MALFORMED_FUNCTION_CALL (must NOT execute or loop!)
+        // Emit ctx_search call with abnormal finishReason: MALFORMED_FUNCTION_CALL (must NOT execute or loop!)
         res.write(
           `data: ${JSON.stringify({
             response: {
@@ -1682,7 +1681,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
                 {
                   content: {
                     role: 'model',
-                    parts: [{ functionCall: { id: 'fc_bad', name: 'ctx_ledger', args: { action: 'add', kind: 'decision', text: 'SHOULD_NOT_PERSIST_GEM' } } }],
+                    parts: [{ functionCall: { id: 'fc_bad', name: 'ctx_search', args: { query: 'SHOULD_NOT_PERSIST_GEM' } } }],
                   },
                   finishReason: 'MALFORMED_FUNCTION_CALL',
                 },
@@ -1697,11 +1696,11 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
       if (req.url?.endsWith('/v1/messages')) {
         anthCalls++;
         res.writeHead(200, { 'content-type': 'text/event-stream' });
-        // Emit ctx_ledger call with stop_reason: max_tokens (must NOT execute or loop!)
+        // Emit ctx_search call with stop_reason: max_tokens (must NOT execute or loop!)
         const events = [
           { event: 'message_start', data: { type: 'message_start', message: { id: 'm_trunc', type: 'message', role: 'assistant', usage: { input_tokens: 50, output_tokens: 1 } } } },
-          { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_bad', name: 'ctx_ledger', input: {} } } },
-          { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ action: 'add', kind: 'decision', text: 'SHOULD_NOT_PERSIST_ANTH' }) } } },
+          { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_bad', name: 'ctx_search', input: {} } } },
+          { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ query: 'SHOULD_NOT_PERSIST_ANTH' }) } } },
           { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
           { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 20 } } },
           { event: 'message_stop', data: { type: 'message_stop' } },
@@ -1752,7 +1751,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     });
     await rGem.text();
     expect(gemCalls).toBe(1);
-    expect(proxy.engine.ledger.list('sess_gem_abn').some((e) => e.text.includes('SHOULD_NOT_PERSIST_GEM'))).toBe(false);
+    expect(proxy.engine.getObservabilitySummary({ sessionId: 'sess_gem_abn' }).searchCalls).toBe(0);
 
     // 2. P1-11 Anthropic max_tokens stop_reason
     const rAnth = await fetch(`${proxy.url}/v1/messages`, {
@@ -1762,7 +1761,7 @@ describe('Multi-Protocol Local HTTP Gateway (AGY / Codex / Claude)', () => {
     });
     await rAnth.text();
     expect(anthCalls).toBe(1);
-    expect(proxy.engine.ledger.list('sess_anth_abn').some((e) => e.text.includes('SHOULD_NOT_PERSIST_ANTH'))).toBe(false);
+    expect(proxy.engine.getObservabilitySummary({ sessionId: 'sess_anth_abn' }).searchCalls).toBe(0);
 
     // 3. P1-13 OpenAI Responses with string `conversation` AND object `conversation: { id }` keeps orphan function_call_output
     for (const conv of ['conv_str_1', { id: 'conv_obj_2' }]) {

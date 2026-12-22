@@ -97,13 +97,11 @@ export interface PiExtensionOptions {
 }
 
 const TOOL_SNIPPETS: Record<string, string> = {
-  ctx_status: 'Inspect context token budget, noise-ranked prunable tool outputs (ctx_prune), foldable seq ranges (ctx_fold), and ledger status.',
+  ctx_status: 'Inspect context token budget, noise-ranked prunable tool outputs (ctx_prune), foldable seq ranges (ctx_fold), and prompt cache health.',
   ctx_prune: 'Preferred routine cleanup: offload finished/noisy tool outputs by ref ("7#2"), callId, or seq (discard or keep a 1-line distilled note inline; verbatim archived in SQLite).',
   ctx_fold: 'Fold thoroughly finished old sub-task seq ranges into structured SQLite-backed summaries (use sparingly; prefer ctx_prune for routine cleanup).',
-  ctx_search: 'Full-text search archived tool outputs, folded blocks, and ledger entries.',
+  ctx_search: 'Full-text search archived tool outputs and folded blocks.',
   ctx_restore: 'Restore verbatim archived observation (obs_...) or folded block (blk_...) inline or to a file.',
-  ctx_ledger: 'Inspect or update active objectives/decisions/artifacts/constraints; mark completed objectives done.',
-  ctx_cache: 'Inspect prompt-cache hit rate and prefix-repay economics.',
 };
 
 const FOLD_GUIDELINES = [
@@ -131,7 +129,7 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
       return ctx?.sessionManager?.getSessionId?.() || 'pi-default-session';
     };
 
-    // 1. Register all 6 Context Loom tools natively in Pi with promptSnippet + promptGuidelines
+    // 1. Register all five Context Loom tools natively in Pi with promptSnippet + promptGuidelines
     for (const schema of getLoomToolSchemas()) {
       pi.registerTool({
         name: schema.name,
@@ -419,16 +417,14 @@ export function createPiExtension(options: PiExtensionOptions = {}) {
     // 6. Interactive `/ctx` slash command
     if (pi.registerCommand) {
       pi.registerCommand('ctx', {
-        description: 'Inspect Context Loom status, cache hit rate, ledger, or force observation masking',
+        description: 'Inspect Context Loom status, cache hit rate, or force observation masking',
         handler(args, ctx) {
           const sid = resolveSessionId(ctx);
           const msgs = latestCanonicalBySession.get(sid) ?? [];
           const sub = (args || '').trim().toLowerCase();
           let out: string;
           if (sub === 'cache') {
-            out = executeLoomTool(engine, sid, msgs, 'ctx_cache', {}).text;
-          } else if (sub === 'ledger') {
-            out = executeLoomTool(engine, sid, msgs, 'ctx_ledger', { action: 'list' }).text;
+            out = executeLoomTool(engine, sid, msgs, 'ctx_status', { verbose: true }).text;
           } else if (sub === 'mask') {
             const mat = engine.materialize(sid, msgs, { forceMask: true });
             out = `Forced observation masking: ${mat.masking.maskedCount} observations masked, ${mat.masking.tokensSaved} tokens saved.`;

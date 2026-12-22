@@ -24,7 +24,7 @@ export interface McpServerOptions {
 }
 
 /**
- * Zero-dependency MCP (Model Context Protocol) stdio server exposing all 6 Context Loom tools
+ * Zero-dependency MCP (Model Context Protocol) stdio server exposing all five Context Loom tools
  * for Claude Code, Codex, Antigravity, Cursor, OpenCode, and ZCode.
  */
 export async function runMcpStdioServer(options?: McpServerOptions): Promise<void> {
@@ -151,7 +151,7 @@ export async function runMcpStdioServer(options?: McpServerOptions): Promise<voi
                 text:
                   `${name} is unavailable in standalone MCP mode because live conversation message history is not attached. ` +
                   `Use ${name} through an active Context Loom proxy (--inject-tools) or native Pi extension session with live messages; ` +
-                  'standalone MCP supports ctx_search, ctx_restore, ctx_ledger, and ctx_cache directly against SQLite.',
+                  'standalone MCP supports ctx_status, ctx_search, and ctx_restore directly against SQLite.',
               },
             ],
             isError: true,

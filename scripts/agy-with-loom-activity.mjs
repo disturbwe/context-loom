@@ -127,16 +127,8 @@ export function formatLoomActivity(event) {
       orcaSummary = ['检索归档', target ? `"${target}"` : undefined, hitLabel].filter(Boolean).join(' · ');
       break;
     }
-    case 'ledger': {
-      orcaSummary = ['任务备忘', target || '更新'].filter(Boolean).join(' · ');
-      break;
-    }
     case 'status': {
       orcaSummary = ['上下文状态', target].filter(Boolean).join(' · ');
-      break;
-    }
-    case 'cache': {
-      orcaSummary = ['缓存命中率', target].filter(Boolean).join(' · ');
       break;
     }
     default:

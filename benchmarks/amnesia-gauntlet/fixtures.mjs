@@ -165,7 +165,7 @@ export function buildSuite1Files() {
 }
 
 /**
- * Suite 2: Tier-2 ctx_fold + ctx_ledger requirement reversal + ctx_restore(blk_...) & FTS5 search
+ * Suite 2: Tier-2 ctx_fold + requirement reversal + ctx_restore(blk_...) & FTS5 search
  */
 export function buildSuite2Files() {
   return {
@@ -258,7 +258,7 @@ export const GROUND_TRUTH = {
   ],
   suite2: [
     { id: 'Q1', desc: 'security reversal port & TLS', mustContain: ['19443', '1.3', '18443', '1.2'] },
-    { id: 'Q2', desc: 'ctx_ledger status tracking', mustContain: ['完成网关安全配置核对', '核对结算公式与死信队列参数'] },
+    { id: 'Q2', desc: 'task status tracking', mustContain: ['完成网关安全配置核对', '核对结算公式与死信队列参数'] },
     { id: 'Q3', desc: 'blk restore stage1_a constants', mustContain: ['GW-BR-SOUTH-07', '3', '5', 'ED25519-SHA512'] },
     { id: 'Q4', desc: 'blk restore stage1_b DLQ constants', mustContain: ['order.dlq.v4', '47', '19'] },
     { id: 'Q5', desc: 'blk restore stage1_c billing formula', mustContain: ['(gross_cents - refund_cents) * 0.9725 - 18', '03:15:00Z'] },
