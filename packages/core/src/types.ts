@@ -171,7 +171,7 @@ export interface SanitizerReport {
   synthesizedCallIds: string[];
 }
 
-export type NoiseTag = 'stale' | 'log' | 'other' | 'code';
+export type NoiseTag = 'stale' | 'log' | 'other' | 'code' | 'skill';
 
 export interface PruneItemInput {
   seq?: number;
@@ -313,11 +313,12 @@ export interface ContextLoomConfig {
   autoMaskMode?: AutoMaskMode;
   /** Optional tool names exempt from Tier-1 observation masking (e.g. write/edit/ctx_*). */
   exemptMaskTools?: string[];
-  /**
-   * File path regex patterns (case-insensitive) whose read outputs are NEVER auto-masked
-   * (instruction manuals, agent personas, skills, memory, project guidelines).
-   */
+  /** File path regex patterns (case-insensitive) whose read outputs are permanently exempt from auto-masking. */
   exemptMaskPathPatterns?: string[];
+  /** File path regex patterns identifying skills with a temporary hot-protection window. */
+  skillPathPatterns?: string[];
+  /** Number of recent messages for which the latest read of a skill stays protected. */
+  skillHotWindowMessages?: number;
   /** Minimum ratio of current tokens that a masking epoch must save to beat KV-cache repay cost. */
   softEpochMinSavingsRatio?: number;
   /** Do not open automatic masking epochs while context usage is below this ratio of the model window (default 0.35). */
@@ -408,10 +409,12 @@ export const DEFAULT_CONFIG: ContextLoomConfig = {
     'ctx_cache',
   ],
   exemptMaskPathPatterns: [
-    '(^|[/\\\\])(AGENTS|CLAUDE|SOUL|MEMORY|GEMINI|SKILL|README|CONTRIBUTING)\\.md$',
-    '(^|[/\\\\])(rules|skills|memory)[/\\\\].+\\.md$',
+    '(^|[/\\\\])(AGENTS|CLAUDE|SOUL|MEMORY|GEMINI|README|CONTRIBUTING)\\.md$',
+    '(^|[/\\\\])(rules|memory)[/\\\\].+\\.md$',
     '(^|[/\\\\])hooks[/\\\\]bootstrap[^/\\\\]*\\.md$',
   ],
+  skillPathPatterns: ['(^|[/\\\\])SKILL\\.md$', '(^|[/\\\\])skills[/\\\\].+\\.md$'],
+  skillHotWindowMessages: 18,
   maxSummaryChars: 6_000,
   maxActiveLedgerEntries: 24,
   autoTrackObjectives: true,

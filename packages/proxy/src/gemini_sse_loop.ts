@@ -36,7 +36,7 @@ const GEMINI_SYSTEM_GUIDANCE = [
   'Context Loom batches small ctx_prune requests to preserve a hot prefix. Stale outputs can be archived when the cache expires or context pressure is high. Queued requests need no repetition.',
   '- Act promptly when you see a `[ContextLoom Note: Cleanup Recommended / URGENT ...]` at the end of a turn (or after finishing a large exploration/sub-task): prefer `ctx_prune` FIRST (1-line `note` extract or discard raw `[stale]`/`[log]` outputs using exact `ref` like `"7#2"` or `seq`) so your reasoning and decision trail stay intact. Reserve `ctx_fold` only for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Skip only items actively needed for the current step.',
   '- When folding with `ctx_fold`, keep exact file paths with line numbers, function/type signatures, key numbers/error codes, and decisions verbatim.',
-  '- Everything pruned or folded is archived verbatim in SQLite FTS5 (`ctx_search` / `ctx_restore` anytime); guidance/rules docs (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',
+  '- Everything pruned or folded is archived verbatim in SQLite FTS5 (`ctx_search` / `ctx_restore` anytime); AGENTS.md, SOUL.md, MEMORY.md, and rules/*.md are permanently exempt, active SKILL.md files are hot-protected, and stale or older skills may be unloaded as [stale] / [skill].',
 ].join('\n');
 
 export function appendGeminiSystemGuidance(inner: Record<string, unknown>): Record<string, unknown> {

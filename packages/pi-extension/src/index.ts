@@ -109,7 +109,7 @@ const TOOL_SNIPPETS: Record<string, string> = {
 const FOLD_GUIDELINES = [
   'Context Loom batches small ctx_prune requests to preserve a hot prefix. Stale outputs can be archived when the cache expires or context pressure is high. Queued requests need no repetition.',
   'Act promptly when you see a `[ContextLoom Note: Cleanup Recommended / URGENT ...]` at the end of a turn (or after finishing a large exploration/sub-task): prefer `ctx_prune` FIRST (1-line `note` extract or discard `[stale]`/`[log]` outputs via exact `ref` like `"7#2"` or `seq`) so your reasoning stays intact. Reserve `ctx_fold` only for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Skip only items actively needed for the current step.',
-  'Never prune active guidance/rules/memory files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) that you still rely on.',
+  'Never prune AGENTS.md, SOUL.md, MEMORY.md, or rules/*.md. Active SKILL.md files are hot-protected. Stale duplicate reads and older skills may be unloaded as [stale] / [skill] when they are no longer needed.',
   'When folding with `ctx_fold`, preserve exact file paths with line numbers, function/type signatures, key numbers/error codes, decisions, and open objectives verbatim.',
   'Everything pruned or folded is archived verbatim in SQLite FTS5; use `ctx_search` before `ctx_restore` whenever you need exact archived details.',
 ];

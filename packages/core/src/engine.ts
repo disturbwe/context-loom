@@ -374,7 +374,7 @@ function buildStructuredAdvisory(params: {
   if (preferFold) return lines.join('\n');
 
   lines.push(
-    '\nSkip anything actively needed for the current step; [stale] copies and [log] outputs are safest to prune first, and guidance/rules files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md) are automatically exempt from bulk prune.',
+    '\nSkip anything actively needed for the current step; [stale] copies and [log] outputs are safest to prune first. AGENTS.md, SOUL.md, MEMORY.md, and rules/*.md are permanently exempt. Active SKILL.md files are hot-protected, while stale duplicate reads and older skills may be unloaded as [stale] or [skill].',
   );
 
   if (prefixSensitive) {

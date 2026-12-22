@@ -1330,7 +1330,7 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     expect(rereadPart.maskedObsId).toBeUndefined();
     expect(rereadPart.content).toBe(billingSpec);
 
-    // 5. Even in autoMaskMode: 'auto' + forceMask, AGENTS.md / SOUL.md / MEMORY.md / SKILL.md are NEVER auto-masked!
+    // 5. Even in autoMaskMode: 'auto' + forceMask, permanently exempt global rule files are NEVER auto-masked.
     const { engine: autoEngine } = await makeTempEngine({
       autoMaskMode: 'auto',
       minMaskContextRatio: 0,

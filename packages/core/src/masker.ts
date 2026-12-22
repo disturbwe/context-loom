@@ -51,6 +51,7 @@ const NOISE_WEIGHTS: Record<NoiseTag, number> = {
   log: 1.6,
   other: 1.0,
   code: 0.7,
+  skill: 0.65,
 };
 
 const FIRST_TIME_OFFLOAD_TOOLS = new Set([
@@ -744,6 +745,22 @@ function isExemptPath(fullPath: string | undefined, regexes: readonly RegExp[]):
   return regexes.some((re) => re.test(fullPath.replace(/\\/g, '/').trim()));
 }
 
+type SkillPathState = 'active' | 'stale' | 'skill' | undefined;
+
+function getSkillPathState(
+  fullPath: string | undefined,
+  originMsgIdx: number,
+  messageCount: number,
+  skillPathRegexes: readonly RegExp[],
+  lastReadMsgIdxByPath: ReadonlyMap<string, number>,
+  hotWindowMessages: number,
+): SkillPathState {
+  if (!fullPath || !isExemptPath(fullPath, skillPathRegexes)) return undefined;
+  const pathKey = normalizePathKey(fullPath);
+  if ((lastReadMsgIdxByPath.get(pathKey) ?? -1) > originMsgIdx) return 'stale';
+  return messageCount - 1 - originMsgIdx < Math.max(0, hotWindowMessages) ? 'active' : 'skill';
+}
+
 function buildArchivePayloadForToolResult(
   part: ToolResultPart,
   store: LoomStore,
@@ -877,6 +894,7 @@ export function applyEpochObservationMasking(
 ): { messages: CanonicalMessage[]; result: MaskEpochResult } {
   const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
   const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
+  const skillPathRegexes = compileExemptPathRegexes(config.skillPathPatterns);
   const autoMode = config.autoMaskMode ?? 'emergency';
 
   // 1. Locate user turns (for stale inline-image offloading), tool_call targets/paths, and all tool_result coordinates
@@ -884,6 +902,8 @@ export function applyEpochObservationMasking(
   const toolResultCoords: Array<{ msgIdx: number; partIdx: number }> = [];
   const callTargets = new Map<string, string>();
   const callFullPaths = new Map<string, string>();
+  const callMsgIdx = new Map<string, number>();
+  const lastReadMsgIdxByPath = new Map<string, number>();
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
@@ -896,6 +916,10 @@ export function applyEpochObservationMasking(
         const info = extractCallTargetInfo(part.argsJson);
         if (info.concise) callTargets.set(part.callId, info.concise);
         if (info.fullPath) callFullPaths.set(part.callId, info.fullPath);
+        callMsgIdx.set(part.callId, i);
+        if (READ_TOOL_NAMES.has(part.name.trim().toLowerCase()) && info.fullPath) {
+          lastReadMsgIdxByPath.set(normalizePathKey(info.fullPath), i);
+        }
       } else if (part.type === 'tool_result') {
         toolResultCoords.push({ msgIdx: i, partIdx: j });
       }
@@ -1028,6 +1052,15 @@ export function applyEpochObservationMasking(
 
       const callFullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
       if (!exactPrunedMatch && isExemptPath(callFullPath, exemptPathRegexes)) continue;
+      const skillState = getSkillPathState(
+        callFullPath,
+        (part.callId ? callMsgIdx.get(part.callId) : undefined) ?? i,
+        messages.length,
+        skillPathRegexes,
+        lastReadMsgIdxByPath,
+        config.skillHotWindowMessages ?? 18,
+      );
+      if (!exactPrunedMatch && skillState === 'active') continue;
 
       const estSavings = Math.max(0, archived.originalTokens - archived.stubTokens);
       alreadyArchivedSavings += estSavings;
@@ -1066,14 +1099,22 @@ export function applyEpochObservationMasking(
         const part = msg.parts[j]!;
         if (part.type !== 'tool_result' || part.maskedObsId) continue;
 
-        // Skip protected hot-window tool results, exempt tools (write/edit/ctx_*),
-        // and exempt guidance/persona/skill/memory files (AGENTS.md, SOUL.md, MEMORY.md, SKILL.md, etc.)
+        // Skip protected hot-window tool results and exempt tools (write/edit/ctx_*).
         const recent = protectedToolSet.has(coord);
         if (recent && (!emergency || keepCritical.has(coord))) continue;
         const lowerName = part.name.toLowerCase();
         if (exemptTools.has(lowerName) || lowerName.startsWith('ctx_') || lowerName.includes('__ctx_')) continue;
         const callFullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
         if (isExemptPath(callFullPath, exemptPathRegexes)) continue;
+        const skillState = getSkillPathState(
+          callFullPath,
+          (part.callId ? callMsgIdx.get(part.callId) : undefined) ?? i,
+          messages.length,
+          skillPathRegexes,
+          lastReadMsgIdxByPath,
+          config.skillHotWindowMessages ?? 18,
+        );
+        if (skillState === 'active') continue;
 
         const inlineImageCount = (part.images ?? []).filter((img) => Boolean(img.dataBase64) || !img.blobRef).length;
         const imageTokens = inlineImageCount * 1_250;
@@ -1397,6 +1438,7 @@ export function listTopPrunableOutputs(
 ): PrunableOutputMeta[] {
   const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
   const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
+  const skillPathRegexes = compileExemptPathRegexes(config.skillPathPatterns);
   const callTargets = new Map<string, string>();
   const callFullPaths = new Map<string, string>();
   const callMsgIdx = new Map<string, number>();
@@ -1490,7 +1532,18 @@ export function listTopPrunableOutputs(
       if (tok < minTokens || tok <= 0) continue;
 
       const originMsgIdx = (part.callId ? callMsgIdx.get(part.callId) : undefined) ?? msgIdx;
-      const noiseTag = classifyNoiseTag(part.name, fullPath, originMsgIdx);
+      const skillState = getSkillPathState(
+        fullPath,
+        originMsgIdx,
+        messages.length,
+        skillPathRegexes,
+        lastReadMsgIdxByPath,
+        config.skillHotWindowMessages ?? 18,
+      );
+      if (skillState === 'active') continue;
+      const noiseTag = skillState === 'stale' || skillState === 'skill'
+        ? skillState
+        : classifyNoiseTag(part.name, fullPath, originMsgIdx);
       const ref = siblingCount > 1 ? `${msg.seq}#${slot}` : `${msg.seq}`;
 
       out.push({
@@ -1533,12 +1586,16 @@ export function pruneObservations(
 ): PruneResult {
   const exemptTools = new Set((config.exemptMaskTools ?? []).map((t) => t.toLowerCase()));
   const exemptPathRegexes = compileExemptPathRegexes(config.exemptMaskPathPatterns);
+  const skillPathRegexes = compileExemptPathRegexes(config.skillPathPatterns);
   const callTargets = new Map<string, string>();
   const callFullPaths = new Map<string, string>();
+  const callMsgIdx = new Map<string, number>();
+  const lastReadMsgIdxByPath = new Map<string, number>();
   const bySeq = new Map<number, CanonicalMessage>();
 
   interface IndexedToolResult {
     msg: CanonicalMessage;
+    msgIdx: number;
     part: ToolResultPart;
     slot: number;
     siblingCount: number;
@@ -1550,13 +1607,18 @@ export function pruneObservations(
   const indexedByRef = new Map<string, IndexedToolResult>();
   const indexedBySeq = new Map<number, IndexedToolResult[]>();
 
-  for (const msg of messages) {
+  for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
+    const msg = messages[msgIdx]!;
     bySeq.set(msg.seq, msg);
     for (const p of msg.parts) {
       if (p.type === 'tool_call' && p.callId) {
         const info = extractCallTargetInfo(p.argsJson);
         if (info.concise) callTargets.set(p.callId, info.concise);
         if (info.fullPath) callFullPaths.set(p.callId, info.fullPath);
+        callMsgIdx.set(p.callId, msgIdx);
+        if (READ_TOOL_NAMES.has(p.name.trim().toLowerCase()) && info.fullPath) {
+          lastReadMsgIdxByPath.set(normalizePathKey(info.fullPath), msgIdx);
+        }
       }
     }
     const toolParts = msg.parts.filter((p): p is ToolResultPart => p.type === 'tool_result');
@@ -1568,6 +1630,7 @@ export function pruneObservations(
       const ref = siblingCount > 1 ? `${msg.seq}#${slot}` : `${msg.seq}`;
       const entry: IndexedToolResult = {
         msg,
+        msgIdx,
         part,
         slot,
         siblingCount,
@@ -1834,8 +1897,19 @@ export function pruneObservations(
 
     const fullPath = part.callId ? callFullPaths.get(part.callId) : undefined;
     if (!isExplicit && isExemptPath(fullPath, exemptPathRegexes)) {
-      // Bulk throughSeq NEVER touches protected guidance/memory/skill files
+      // Bulk throughSeq never touches permanently exempt global rule files.
       continue;
+    }
+    if (!isExplicit) {
+      const skillState = getSkillPathState(
+        fullPath,
+        (part.callId ? callMsgIdx.get(part.callId) : undefined) ?? entry.msgIdx,
+        messages.length,
+        skillPathRegexes,
+        lastReadMsgIdxByPath,
+        config.skillHotWindowMessages ?? 18,
+      );
+      if (skillState === 'active') continue;
     }
 
     const callTarget = part.callId ? callTargets.get(part.callId) : undefined;

@@ -1417,6 +1417,122 @@ describe('Metrics & Evaluation System', () => {
     store.close();
   });
 
+  it('separates permanent global rules from skill hot protection and aging', async () => {
+    const body = 'skill and rule content line\n'.repeat(500);
+    const makeReadMessages = (paths: string[]): CanonicalMessage[] => {
+      const messages: CanonicalMessage[] = [
+        { id: 'u0', seq: 1, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Read files' }] },
+      ];
+      let seq = 2;
+      for (const [index, filePath] of paths.entries()) {
+        const callId = `read_${index}`;
+        const toolName = filePath.endsWith('.log') ? 'bash' : 'read_file';
+        const argsJson = toolName === 'bash'
+          ? JSON.stringify({ command: `cat ${filePath}` })
+          : JSON.stringify({ Path: filePath });
+        messages.push({
+          id: `a_${index}`,
+          seq: seq++,
+          role: 'assistant',
+          protected: false,
+          parts: [{ type: 'tool_call', callId, name: toolName, argsJson }],
+        });
+        messages.push({
+          id: `t_${index}`,
+          seq: seq++,
+          role: 'tool',
+          protected: false,
+          parts: [{ type: 'tool_result', callId, name: toolName, content: body }],
+        });
+      }
+      messages.push({ id: 'u_last', seq: seq, role: 'user', kind: 'human_intent', protected: true, parts: [{ type: 'text', text: 'Continue' }] });
+      return messages;
+    };
+
+    // 1. Global rule files remain permanently exempt in the list, bulk prune, and emergency masking paths.
+    const globalMessages = makeReadMessages(['/repo/AGENTS.md', '/repo/SOUL.md', '/repo/MEMORY.md', '/repo/rules/order.md']);
+    const globalStore = await createLoomStore(makeTempDir());
+    expect(listTopPrunableOutputs('s-global-rules', globalMessages, globalStore, DEFAULT_CONFIG, 20, 100)).toHaveLength(0);
+    expect(pruneObservations('s-global-rules', globalMessages, { throughSeq: 99 }, globalStore, DEFAULT_CONFIG).pruned).toHaveLength(0);
+    globalStore.close();
+    const globalAutoStore = await createLoomStore(makeTempDir());
+    const globalAuto = new ContextLoomEngine(globalAutoStore, {
+      autoMaskMode: 'auto',
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
+      keepRecentToolResults: 0,
+      minMaskObservationTokens: 100,
+      epochMinSavingsTokens: 100,
+    }).materialize('s-global-auto', globalMessages, { forceMask: true });
+    expect(globalAuto.masking.maskedCount).toBe(0);
+    globalAutoStore.close();
+
+    // 2. The latest skill read stays out of the list, bulk throughSeq, and automatic masking while hot.
+    const activeMessages = makeReadMessages(['/repo/skills/orders/SKILL.md']);
+    const activeStore = await createLoomStore(makeTempDir());
+    expect(listTopPrunableOutputs('s-active-skill', activeMessages, activeStore, DEFAULT_CONFIG, 20, 100)).toHaveLength(0);
+    expect(pruneObservations('s-active-skill', activeMessages, { throughSeq: 99 }, activeStore, DEFAULT_CONFIG).pruned).toHaveLength(0);
+    activeStore.close();
+    const activeAutoStore = await createLoomStore(makeTempDir());
+    const activeAuto = new ContextLoomEngine(activeAutoStore, {
+      autoMaskMode: 'auto',
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
+      keepRecentToolResults: 0,
+      minMaskObservationTokens: 100,
+      epochMinSavingsTokens: 100,
+    }).materialize('s-active-auto', activeMessages, { forceMask: true });
+    expect(activeAuto.masking.maskedCount).toBe(0);
+    activeAutoStore.close();
+
+    // 3. A reread immediately marks the earlier copy stale, even while both copies are inside the hot window.
+    const staleMessages = makeReadMessages(['/repo/skills/orders/SKILL.md', '/repo/skills/orders/SKILL.md']);
+    const staleStore = await createLoomStore(makeTempDir());
+    const staleRanked = listTopPrunableOutputs('s-stale-skill', staleMessages, staleStore, DEFAULT_CONFIG, 20, 100);
+    expect(staleRanked).toHaveLength(1);
+    expect(staleRanked[0]?.callId).toBe('read_0');
+    expect(staleRanked[0]?.noiseTag).toBe('stale');
+    const staleAuto = new ContextLoomEngine(staleStore, {
+      autoMaskMode: 'auto',
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
+      keepRecentToolResults: 0,
+      minMaskObservationTokens: 100,
+      epochMinSavingsTokens: 100,
+    }).materialize('s-stale-skill', staleMessages, { forceMask: true });
+    expect(staleAuto.masking.maskedCount).toBe(1);
+    expect((staleAuto.messages[2]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>).maskedObsId).toBeTruthy();
+    expect((staleAuto.messages[4]!.parts[0] as Extract<CanonicalMessage['parts'][number], { type: 'tool_result' }>).maskedObsId).toBeUndefined();
+    staleStore.close();
+
+    // 4. An older skill enters the list as [skill] after log/code and is eligible for bulk and emergency cleanup.
+    const agedMessages = makeReadMessages(['/repo/skills/orders/SKILL.md', '/repo/src/order.ts', '/repo/command.log']);
+    for (let i = 0; i < 18; i++) {
+      agedMessages.push({ id: `filler_${i}`, seq: 20 + i, role: 'assistant', protected: false, parts: [{ type: 'text', text: 'Later work' }] });
+    }
+    const agedStore = await createLoomStore(makeTempDir());
+    const agedRanked = listTopPrunableOutputs('s-aged-skill', agedMessages, agedStore, DEFAULT_CONFIG, 20, 100);
+    expect(agedRanked.map((item) => item.callId)).toEqual(['read_2', 'read_1', 'read_0']);
+    expect(agedRanked[2]?.noiseTag).toBe('skill');
+    expect(pruneObservations('s-aged-skill', agedMessages, { throughSeq: 99 }, agedStore, DEFAULT_CONFIG).pruned).toHaveLength(3);
+    agedStore.close();
+    const agedAutoStore = await createLoomStore(makeTempDir());
+    const agedAuto = new ContextLoomEngine(agedAutoStore, {
+      autoMaskMode: 'auto',
+      minMaskContextRatio: 0,
+      minMaskContextTokens: 0,
+      minToolsBetweenEpochs: 0,
+      keepRecentToolResults: 0,
+      minMaskObservationTokens: 100,
+      epochMinSavingsTokens: 100,
+    }).materialize('s-aged-auto', agedMessages, { forceMask: true });
+    expect(agedAuto.masking.maskedCount).toBe(3);
+    agedAutoStore.close();
+  });
+
   it('applies adaptive cooldown brake to non-urgent nudges after repeated recent in_window restores', async () => {
     const store = await createLoomStore(makeTempDir());
     const engine = new ContextLoomEngine(store, {
