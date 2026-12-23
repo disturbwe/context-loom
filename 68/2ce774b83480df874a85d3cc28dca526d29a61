@@ -1,0 +1,19 @@
+packages/core/src/folder.ts
+  s_389e8bace84880::t_2bc6edc9ca8efc 337-338
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "682ce774b83480df874a85d3cc28dca526d29a61",
+  "prompts": {},
+  "sessions": {
+    "s_389e8bace84880": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "b6631c00-5f94-448e-8419-83810db89f4a",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "disturbwe <disturbwe@users.noreply.github.com>"
+    }
+  }
+}
