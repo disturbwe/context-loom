@@ -243,6 +243,13 @@ export function doesBlockMatchTimeline(
   return computeSpanHash(slice) === sig.spanHash;
 }
 
+function hasTechnicalAnchor(text: string): boolean {
+  return /[\\/][\w.-]+|\w\.[a-zA-Z]\w+\b|\w\.[chrs]\b(?!\.)|\w:\d+|`[^`\s]+`/.test(text)
+    || /\b[0-9a-f]{7,64}\b/i.test(text)
+    || /#\d+|\b(?:[A-Z]+-?\d+|\d{2,})\b|\bE[A-Z]{3,}\b/.test(text)
+    || /[a-z][A-Z]|\w_\w/.test(text);
+}
+
 export function commitFoldBatch(
   sessionId: string,
   messages: readonly CanonicalMessage[],
@@ -319,8 +326,24 @@ export function commitFoldBatch(
       continue;
     }
 
-    const spanHash = computeSpanHash(slice);
     const originalTokens = estimateConversationTokens(slice);
+    if (
+      originalTokens >= 25_000 &&
+      (rawSummary.length < 220 || estimateTextTokens(rawSummary) < 60) &&
+      !range.filesChanged?.some(path => path.trim()) &&
+      !range.decisions?.some(decision => decision.trim()) &&
+      !hasTechnicalAnchor(rawSummary)
+    ) {
+      skipped.push({
+        status: 'skipped',
+        startSeq: snapped.startSeq,
+        endSeq: snapped.endSeq,
+        reason: 'Large range lacks a concrete handoff. Add verified findings, exact path:line and ruled-out hypotheses, or leave inconclusive research unfolded.',
+      });
+      continue;
+    }
+
+    const spanHash = computeSpanHash(slice);
     const originalMessagesJson = JSON.stringify(slice);
 
     const outcome: FoldRangeOutcome = store.runInTransaction(() => {

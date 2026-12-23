@@ -309,12 +309,12 @@ function formatFoldBatch(spans: readonly FoldableSpan[]): string[] {
   }
 
   const ranges = groups.map(g => `${g.startSeq}-${g.endSeq}`);
-  const example = ranges.map(range => `${range} <topic>\\n<summary with exact paths, symbols, decisions>`).join('\\n');
+  const example = ranges.map(range => `${range} Retry fix\\nFixed EPIPE in src/io.ts:42 sendBatch by retrying once. Ruled out DNS. Replay passed.`).join('\\n');
   return [
     `  Eligible seq ${ranges.join(', ')} (~${formatTokenCount(total)} across ${spans.length} ${spans.length === 1 ? 'span' : 'spans'}).`,
     ...groups.map(g => `  - seq ${g.startSeq}-${g.endSeq} (~${formatTokenCount(g.tokens)}, ${g.toolObsCount} tool obs): ${g.preview}`),
-    '  Batch ALL thoroughly finished old tasks in ONE ctx_fold call. Merge adjacent finished spans and pass separate ranges for gaps. Exclude active work. Never fold piecemeal: each call rebuilds the cached prefix.',
-    `  Example if all are finished: ctx_fold({ content: "${example}" })`,
+    '  Batch ALL thoroughly finished old tasks in ONE ctx_fold call. Merge adjacent finished spans and pass separate ranges for gaps. Leave inconclusive research unfolded. Each handoff needs verified findings, exact path:line or symbols, decisions, ruled-out causes and checks. Avoid piecemeal calls: each call rebuilds the cached prefix.',
+    `  Format only, replace with facts for each finished range: ctx_fold({ content: "${example}" })`,
   ];
 }
 
@@ -345,7 +345,7 @@ function buildStructuredAdvisory(params: {
     ? `Context is at ${pct}%. Prefer ctx_fold for all finished old tasks in one call. Keep active work intact.`
     : tier === 'hard'
       ? `URGENT Cleanup Required — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Offload consumed outputs with ctx_prune first (or fold thoroughly finished spans with ctx_fold) NOW before hitting >=88% emergency archival / host compaction.`
-      : `Cleanup Recommended — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Prefer ctx_prune first (extract a 1-line note or discard stale/noisy outputs) to keep your reasoning intact; reserve ctx_fold for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure. Everything archived stays verbatim in SQLite (ctx_search / ctx_restore).`;
+      : `Cleanup Recommended — Context is at ${pct}% (${formatTokenCount(calibratedTokens)} / ${formatTokenCount(contextWindowTokens)}; ~${formatTokenCount(compressibleTokens)} compressible). Prefer ctx_prune first (extract a 1-line note or discard stale/noisy outputs) to keep your reasoning intact; reserve ctx_fold for thoroughly finished old sub-tasks even under pressure. Everything archived stays verbatim in SQLite (ctx_search / ctx_restore).`;
 
   const lines: string[] = [header];
 
@@ -382,7 +382,7 @@ function buildStructuredAdvisory(params: {
 
   if (foldableSpans.length > 0) {
     lines.push(
-      preferFold ? '\nCompleted spans to consider:' : '\n2) Optional — Foldable completed spans (ctx_fold ONLY for thoroughly finished old sub-tasks or near high watermark / tier cliff; keep reasoning intact for active work):',
+      preferFold ? '\nCandidates only. Fold after reaching concrete conclusions:' : '\n2) Optional — Foldable completed spans (ctx_fold only after reaching concrete conclusions):',
     );
     lines.push(...formatFoldBatch(foldableSpans));
   }
@@ -1779,7 +1779,7 @@ export class ContextLoomEngine {
 
     const foldable = findFoldableSpans(mat.messages, { minTokens: verbose ? 0 : 800 });
     if (foldable.length > 0) {
-      lines.push('\nFoldable Spans (ctx_fold — use only for thoroughly finished old sub-tasks or high-watermark / tier-cliff pressure):');
+      lines.push('\nFoldable Spans (ctx_fold — use only for thoroughly finished old sub-tasks even under pressure):');
       lines.push(...formatFoldBatch(foldable));
     }
 

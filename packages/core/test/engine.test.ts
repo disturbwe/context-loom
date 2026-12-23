@@ -8,6 +8,7 @@ import {
   createLoomStore,
   executeLoomTool,
   extractCleanHumanIntent,
+  getLoomToolSchemas,
   parseFoldInput,
   sanitizeProtocol,
   snapRangeToAtomicBounds,
@@ -1531,6 +1532,21 @@ describe('Cache-aware pruning', () => {
     expect(engine.restore('queued', result.committed[0]!.blockId!).text).toContain('call0xxx');
   });
 
+  it('describes a self-contained handoff for both fold formats', () => {
+    const fold = getLoomToolSchemas().find(t => t.name === 'ctx_fold')!;
+    expect(fold.description).toContain('inconclusive research unfolded');
+    expect(fold.parameters.properties).toMatchObject({
+      ranges: { items: { properties: {
+        topic: { description: expect.any(String) },
+        summary: { description: expect.stringMatching(/Self-contained handoff.*path:line.*check results/) },
+        filesChanged: { description: expect.stringContaining('paths') },
+        decisions: { description: expect.stringContaining('ruled-out hypotheses') },
+        openObjectives: { description: expect.stringContaining('Omit if done') },
+      } } },
+      content: { description: expect.stringMatching(/paths.*decisions.*checks/) },
+    });
+  });
+
   it('shows every eligible chunk in one parseable batch without crossing a system message', async () => {
     const { engine } = await makeTempEngine({ autoMaskMode: 'manual' });
     const h = history(90, 4000);
@@ -1541,6 +1557,8 @@ describe('Cache-aware pruning', () => {
       expect(view).toContain('Eligible seq 1-40, 42-177');
       expect(view).toContain('across 9 spans');
       expect(view).toContain('ONE ctx_fold call');
+      expect(view).toContain('Leave inconclusive research unfolded');
+      expect(view).toMatch(/src\/io\.ts:42 sendBatch.*Ruled out DNS.*Replay passed/);
       expect(view).toContain('rebuilds the cached prefix');
       const example = /ctx_fold\(\{ content: "([^"]+)"/.exec(view)![1]!;
       expect(parseFoldInput(example.replaceAll('\\n', '\n')).map(r => [r.startSeq, r.endSeq]))

@@ -13,6 +13,9 @@ export interface ToolSchemaDefinition {
   };
 }
 
+export const FOLD_GUIDANCE =
+  'Batch all finished old tasks in one `ctx_fold` call. Merge adjacent spans, split at gaps. Each call rebuilds the cached prefix. Leave inconclusive research unfolded. Give a self-contained handoff with verified outcomes, exact path:line, symbols, IDs, key values, decisions, ruled-out causes, checks and remaining blockers.';
+
 export const LOOM_TOOL_NAMES = new Set([
   'ctx_status',
   'ctx_prune',
@@ -100,23 +103,22 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
     {
       name: 'ctx_fold',
       description:
-        'Fold all thoroughly finished old tasks in ONE call using seq numbers from ctx_status. Merge adjacent finished spans and batch separate ranges across gaps. Keep active work intact. Avoid small repeated calls: each rebuilds the cached prefix. Summaries are archived in SQLite FTS5. Uses partial commit: valid ranges commit even if another range is skipped; oversized summaries spill safely to cold files.',
+        'Batch finished tasks in ONE call (ctx_status seqs). Merge neighbors, split at gaps. Each call rebuilds the cached prefix. Leave active work and inconclusive research unfolded. Valid ranges commit independently.',
       parameters: {
         type: 'object',
         properties: {
           ranges: {
             type: 'array',
-            description: 'Ranges to fold.',
             items: {
               type: 'object',
               properties: {
                 startSeq: { type: 'integer' },
                 endSeq: { type: 'integer' },
-                topic: { type: 'string' },
-                summary: { type: 'string' },
-                filesChanged: { type: 'array', items: { type: 'string' } },
-                decisions: { type: 'array', items: { type: 'string' } },
-                openObjectives: { type: 'array', items: { type: 'string' } },
+                topic: { description: 'Short task label.', type: 'string' },
+                summary: { description: 'Self-contained handoff. Give verified outcome, exact path:line, function/API/config names, errors, IDs, commits, key values and check results. Never "inspected files, continue".', type: 'string' },
+                filesChanged: { description: 'Exact changed or relevant paths, optionally with lines and roles.', type: 'array', items: { type: 'string' } },
+                decisions: { description: 'Choices, constraints, ruled-out hypotheses and dead ends.', type: 'array', items: { type: 'string' } },
+                openObjectives: { description: 'Only pending work, blockers or next entry points. Omit if done.', type: 'array', items: { type: 'string' } },
               },
               required: ['startSeq', 'endSeq', 'summary'],
             },
@@ -124,7 +126,7 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
           content: {
             type: 'string',
             description:
-              'Alternative compact string format: each block starts with "12-45 Topic" followed by summary lines.',
+              'Compact alternative: "12-45 Topic" then newline and the same handoff with exact facts, paths, decisions, exclusions and checks. No progress-only notes.',
           },
         },
       },
