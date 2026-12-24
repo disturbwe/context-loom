@@ -33,6 +33,65 @@ afterEach(() => {
   while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
+describe('Recursive fold tools', () => {
+  function conversation(count: number): CanonicalMessage[] {
+    return Array.from({ length: count }, (_, i) => ({
+      id: String(i), seq: i + 1, role: 'assistant',
+      parts: [{ type: 'text', text: 'leafkeyword' + i + ' ' + 'x'.repeat(5000) }],
+    }));
+  }
+
+  it('drills down through inactive summaries to searchable SQLite originals', async () => {
+    const { engine, store } = await makeTempEngine();
+    const messages = conversation(4);
+    const fold = (startSeq: number, endSeq: number, summary: string) =>
+      engine.fold('tree', messages, [{ startSeq, endSeq, summary }]).committed[0]!.blockId!;
+    const leaf = fold(1, 1, 'First conclusion');
+    fold(2, 2, 'Second conclusion');
+    const parent = fold(1, 2, 'Combined outcomes');
+    const root = fold(1, 3, 'Final outcome');
+    const tool = (name: string, args: Record<string, unknown>) =>
+      executeLoomTool(engine, 'tree', messages, name, args).text;
+    expect(tool('ctx_restore', { id: root })).toContain(parent);
+    const restored = tool('ctx_restore', { id: parent });
+    expect(restored).toContain(leaf);
+    expect(restored).toContain('First conclusion');
+    expect(restored).not.toContain('leafkeyword0');
+    expect(tool('ctx_restore', { id: leaf })).toContain('leafkeyword0 ' + 'x'.repeat(5000));
+    expect(tool('ctx_search', { query: 'leafkeyword0' })).toContain(leaf);
+    const status = tool('ctx_status', {});
+    expect(status).toMatch(/Folded blocks: 1 \(T3: 1, ~\d+ summaries\)/);
+    expect(status).toContain('Historical Archived Blocks: 3');
+    const block = store.getBlock('tree', root)!;
+    expect(engine.materialize('tree', messages).tokensSaved).toBe(block.originalTokens - block.summaryTokens);
+  });
+
+  it.each([
+    [11, 20, false], [12, 20, true], [4, 2700, false], [4, 2800, true],
+  ] as const)('gates status and advisory by count or summary mass (%i, %i)', async (count, chars, show) => {
+    const { engine } = await makeTempEngine({ autoMaskMode: 'manual' });
+    const messages = conversation(count);
+    engine.fold('groups', messages, messages.map(m => ({
+      startSeq: m.seq, endSeq: m.seq, summary: '答'.repeat(chars),
+    })));
+    const status = engine.formatStatus('groups', messages);
+    const advisory = engine.materialize('groups', messages, { dryRun: true, contextWindowOverride: 500 }).advisory!;
+    expect(advisory).toBeTruthy();
+    for (const view of [status, advisory]) {
+      if (show) {
+        expect(view).toContain(`Refoldable Block Groups: ctx_fold seq 1-${count - 2} by topic into T2`);
+        expect(view).toContain('newest 2 blocks');
+      } else {
+        expect(view).not.toContain('Refoldable Block Groups');
+      }
+    }
+    if (count === 12) {
+      messages[0]!.parts = [{ type: 'text', text: 'changed timeline' }];
+      expect(engine.formatStatus('groups', messages)).not.toContain('Refoldable Block Groups');
+    }
+  });
+});
+
 describe('Message Classifier & Envelope Isolation', () => {
   it('isolates Orca envelopes and host summaries from genuine human intents', () => {
     const orcaMail: CanonicalMessage = {
@@ -629,7 +688,7 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     expect(store.getBlock('s_deact', newBlockId)?.topic).toBe('Payment timeout v2');
   });
 
-  it('prevents overlapping folds atomically inside transactions and supports nested savepoints (P0-04)', async () => {
+  it('replaces overlapping blocks atomically across handles and supports nested savepoints', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-tx-test-'));
     tempDirs.push(dir);
     const storeA = await createLoomStore(dir);
@@ -678,18 +737,22 @@ describe('Wave 1 Core Engine Hardening Regressions', () => {
     const ledgerItems = storeB.listLedger('s_tx');
     expect(ledgerItems.map((l) => l.id)).toEqual(['obj_keep_me']);
 
-    // Engine A commits seq 1-3; Engine B (separate DB handle) sees it inside transaction and skips overlapping 2-4
+    // Engine B must see A's block and absorb its entire original range.
     const resA = engineA.fold('s_tx_overlap', msgs, [
       { startSeq: 1, endSeq: 3, topic: 'Span A', summary: 'Committed by A' },
     ]);
     expect(resA.committed.length).toBe(1);
+    expect(storeA.listBlocks('s_tx_overlap', { metadataOnly: true })).toHaveLength(1);
 
     const resB = engineB.fold('s_tx_overlap', msgs, [
       { startSeq: 2, endSeq: 4, topic: 'Span B', summary: 'Overlaps A' },
     ]);
-    expect(resB.committed.length).toBe(0);
-    expect(resB.skipped.length).toBe(1);
-    expect(resB.skipped[0]!.reason).toContain('Overlaps existing block');
+    expect(resB.committed).toMatchObject([{ startSeq: 1, endSeq: 4 }]);
+    expect(storeA.listBlocks('s_tx_overlap', { metadataOnly: true })).toMatchObject([{ tier: 2 }]);
+    expect(storeA.getBlock('s_tx_overlap', resA.committed[0]!.blockId!)?.active).toBe(false);
+    expect(engineA.fold('s_tx_overlap', msgs, [
+      { startSeq: 2, endSeq: 4, summary: 'Retry' },
+    ]).skipped[0]?.reason).toContain('single existing block');
   });
 
   it('ctx_restore(toFile) refuses to overwrite existing files and handles directory/error paths cleanly (P0-05, P1-21)', async () => {
@@ -1535,6 +1598,8 @@ describe('Cache-aware pruning', () => {
   it('describes a self-contained handoff for both fold formats', () => {
     const fold = getLoomToolSchemas().find(t => t.name === 'ctx_fold')!;
     expect(fold.description).toContain('inconclusive research unfolded');
+    expect(fold.description).toContain('same-topic');
+    expect(fold.description).toMatch(/higher tiers.*stepwise ctx_restore/);
     expect(fold.parameters.properties).toMatchObject({
       ranges: { items: { properties: {
         topic: { description: expect.any(String) },
@@ -1543,11 +1608,11 @@ describe('Cache-aware pruning', () => {
         decisions: { description: expect.stringContaining('ruled-out hypotheses') },
         openObjectives: { description: expect.stringContaining('Omit if done') },
       } } },
-      content: { description: expect.stringMatching(/paths.*decisions.*checks/) },
+      content: { description: expect.stringMatching(/same handoff.*side questions.*Q&A/) },
     });
   });
 
-  it('shows every eligible chunk in one parseable batch without crossing a system message', async () => {
+  it('lists all eligible ranges with one topic-aware format example and respects system gaps', async () => {
     const { engine } = await makeTempEngine({ autoMaskMode: 'manual' });
     const h = history(90, 4000);
     h.splice(40, 0, { id: 'gap', seq: 41, role: 'system', parts: [{ type: 'text', text: 'rules' }] });
@@ -1557,12 +1622,14 @@ describe('Cache-aware pruning', () => {
       expect(view).toContain('Eligible seq 1-40, 42-177');
       expect(view).toContain('across 9 spans');
       expect(view).toContain('ONE ctx_fold call');
-      expect(view).toContain('Leave inconclusive research unfolded');
-      expect(view).toMatch(/src\/io\.ts:42 sendBatch.*Ruled out DNS.*Replay passed/);
+      expect(view).toContain('inconclusive research unfolded');
+      expect(view).toMatch(/same topic.*side questions.*question → answer.*preferences.*path:line/);
+      expect(view).not.toContain('Fixed EPIPE');
+      expect(view.match(/ctx_fold\(\{ content:/g)).toHaveLength(1);
       expect(view).toContain('rebuilds the cached prefix');
       const example = /ctx_fold\(\{ content: "([^"]+)"/.exec(view)![1]!;
       expect(parseFoldInput(example.replaceAll('\\n', '\n')).map(r => [r.startSeq, r.endSeq]))
-        .toEqual([[1, 40], [42, 177]]);
+        .toEqual([[1, 40]]);
     }
   });
 

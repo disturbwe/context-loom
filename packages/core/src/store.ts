@@ -88,6 +88,7 @@ export interface LoomStore {
   getBlock(sessionId: string, blockId: string): FoldedBlock | undefined;
   listBlocks(sessionId: string, options?: { includeInactive?: boolean; metadataOnly?: boolean }): FoldedBlock[];
   deactivateBlocks(sessionId: string): number;
+  deactivateBlocksByIds(sessionId: string, blockIds: readonly string[]): number;
   deleteBlock(sessionId: string, blockId: string): boolean;
   upsertLedger(entry: LedgerEntry): void;
   listLedger(sessionId: string, filter?: { status?: LedgerStatus; kind?: LedgerKind }): LedgerEntry[];
@@ -632,6 +633,16 @@ class SqliteLoomStore implements LoomStore {
     return Number(res.changes ?? 0);
   }
 
+  deactivateBlocksByIds(sessionId: string, blockIds: readonly string[]): number {
+    if (!blockIds.length) return 0;
+    if (this.metadata?.sessionId === sessionId) this.metadata.blocks = undefined;
+    const res = this.db.prepare(
+      `UPDATE blocks SET active = 0 WHERE session_id = ? AND active = 1
+       AND block_id IN (SELECT value FROM json_each(?))`,
+    ).run(sessionId, JSON.stringify(blockIds));
+    return Number(res.changes);
+  }
+
   deleteBlock(sessionId: string, blockId: string): boolean {
     if (this.metadata?.sessionId === sessionId) this.metadata.blocks = undefined;
     const res = this.db
@@ -1044,6 +1055,7 @@ class MemoryLoomStore implements LoomStore {
   private sessions = new Map<string, SessionRecord>();
   private observations = new Map<string, Map<string, ArchivedObservation>>();
   private blocks = new Map<string, Map<string, FoldedBlock>>();
+  private blockUndo?: Array<() => void>;
   private ledger = new Map<string, Map<string, LedgerEntry>>();
   private cacheEvents = new Map<string, CacheEvent[]>();
   private loomEvents: LoomEvent[] = [];
@@ -1054,7 +1066,25 @@ class MemoryLoomStore implements LoomStore {
   }
 
   runInTransaction<T>(fn: () => T): T {
-    return fn();
+    // Retain only changed entries, including nested folds until the outer transaction commits.
+    const outer = this.blockUndo;
+    const undo = this.blockUndo ??= [];
+    const start = undo.length;
+    try {
+      return fn();
+    } catch (error) {
+      while (undo.length > start) undo.pop()!();
+      throw error;
+    } finally {
+      this.blockUndo = outer;
+    }
+  }
+
+  private setBlock(blocks: Map<string, FoldedBlock>, id: string, block?: FoldedBlock): void {
+    const previous = blocks.get(id);
+    this.blockUndo?.push(() => previous ? blocks.set(id, previous) : blocks.delete(id));
+    if (block) blocks.set(id, block);
+    else blocks.delete(id);
   }
 
   ensureSession(sessionId: string, meta?: { agent?: string; model?: string; workspace?: string }): void {
@@ -1122,7 +1152,7 @@ class MemoryLoomStore implements LoomStore {
       m = new Map();
       this.blocks.set(block.sessionId, m);
     }
-    m.set(block.blockId, { ...block, active: block.active === false ? false : true });
+    this.setBlock(m, block.blockId, { ...block, active: block.active !== false });
   }
 
   getBlock(sessionId: string, blockId: string): FoldedBlock | undefined {
@@ -1136,12 +1166,17 @@ class MemoryLoomStore implements LoomStore {
   }
 
   deactivateBlocks(sessionId: string): number {
+    return this.deactivateBlocksByIds(sessionId, [...(this.blocks.get(sessionId)?.keys() ?? [])]);
+  }
+
+  deactivateBlocksByIds(sessionId: string, blockIds: readonly string[]): number {
     const m = this.blocks.get(sessionId);
     if (!m) return 0;
     let count = 0;
-    for (const [id, blk] of m.entries()) {
-      if (blk.active !== false) {
-        m.set(id, { ...blk, active: false });
+    for (const id of blockIds) {
+      const blk = m.get(id);
+      if (blk && blk.active !== false) {
+        this.setBlock(m, id, { ...blk, active: false });
         count++;
       }
     }
@@ -1149,7 +1184,10 @@ class MemoryLoomStore implements LoomStore {
   }
 
   deleteBlock(sessionId: string, blockId: string): boolean {
-    return this.blocks.get(sessionId)?.delete(blockId) ?? false;
+    const blocks = this.blocks.get(sessionId);
+    if (!blocks?.has(blockId)) return false;
+    this.setBlock(blocks, blockId);
+    return true;
   }
 
   upsertLedger(entry: LedgerEntry): void {

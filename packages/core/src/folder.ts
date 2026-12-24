@@ -243,11 +243,47 @@ export function doesBlockMatchTimeline(
   return computeSpanHash(slice) === sig.spanHash;
 }
 
-function hasTechnicalAnchor(text: string): boolean {
-  return /[\\/][\w.-]+|\w\.[a-zA-Z]\w+\b|\w\.[chrs]\b(?!\.)|\w:\d+|`[^`\s]+`/.test(text)
-    || /\b[0-9a-f]{7,64}\b/i.test(text)
-    || /#\d+|\b(?:[A-Z]+-?\d+|\d{2,})\b|\bE[A-Z]{3,}\b/.test(text)
-    || /[a-z][A-Z]|\w_\w/.test(text);
+function isProgressOnly(text: string): boolean {
+  // A bare word pair like "pricing/promotion" can describe a topic. Look for stronger path evidence.
+  const path = /(?:^|\s)(?:\.{0,2}[\\/]|src[\\/]|[\w.-]+[\\/][\w.-]+[\\/])[\w.-]+|\w\.[a-zA-Z]\w+\b|\w\.[chrs]\b(?!\.)/;
+  const identifier = /\d|`[^`\s]+`|\bE[A-Z]{3,}\b|[a-z][A-Z]|\w_\w|\b[a-fA-F]{7,64}\b/;
+  if (path.test(text) || identifier.test(text)) return false;
+
+  // Prefer keeping short answers. Reject only notes made entirely of activity or next steps.
+  const clauses = text.split(/[.,;!?，。；！？\n]+/).map(s => s.trim()).filter(Boolean);
+  return clauses.every(clause => {
+    if (/\b(?:because|decided|prefers?|chose|requires?|ruled out)\b|因为|原因|决定|偏好|结论|排除|必须|无需|不能|不再|仅限/i.test(clause)) return false;
+    return /^(?:done|finished|completed|in progress|work ongoing)$|\b(?:inspected|reviewed|checked|in progress)$/i.test(clause)
+      || /^(?:already )?(?:continue|next|inspected|reviewed|checked|read|examined|explored|started|working on)\b/i.test(clause)
+      || /^(?:已经?|正在|刚刚)?(?:查看|阅读|检查|浏览|查阅|看过|看完|了解|梳理|整理|分析|调研|处理|继续|下一步|稍后|待继续|完成|进行中)/.test(clause);
+  });
+}
+
+function alignFoldRange(
+  messages: readonly CanonicalMessage[],
+  blocks: readonly FoldedBlock[],
+  { startSeq, endSeq }: FoldRangeInput,
+) {
+  // A tool pair can bring another block into range, and vice versa.
+  const checked = new Set<string>();
+  const covered: FoldedBlock[] = [];
+  for (;;) {
+    for (const block of blocks) {
+      if (block.endSeq < startSeq || block.startSeq > endSeq || checked.has(block.blockId)) continue;
+      checked.add(block.blockId);
+      if (!doesBlockMatchTimeline(messages, block)) continue;
+      covered.push(block);
+      startSeq = Math.min(startSeq, block.startSeq);
+      endSeq = Math.max(endSeq, block.endSeq);
+    }
+    const snapped = snapRangeToAtomicBounds(messages, startSeq, endSeq);
+    if (!snapped) return null;
+    if (snapped.startSeq === startSeq && snapped.endSeq === endSeq) {
+      return { ...snapped, covered: covered.sort((a, b) => a.startSeq - b.startSeq) };
+    }
+    startSeq = snapped.startSeq;
+    endSeq = snapped.endSeq;
+  }
 }
 
 export function commitFoldBatch(
@@ -303,65 +339,39 @@ export function commitFoldBatch(
       continue;
     }
 
-    const snapped = snapRangeToAtomicBounds(messages, range.startSeq, range.endSeq);
-    if (!snapped) {
-      skipped.push({
-        status: 'skipped',
-        startSeq: range.startSeq,
-        endSeq: range.endSeq,
-        reason: `No messages found overlapping seq ${range.startSeq}-${range.endSeq}.`,
-      });
-      continue;
-    }
-
-    const slice = messages.slice(snapped.startIdx, snapped.endIdx + 1);
-    const hasProtected = slice.some((m) => m.protected);
-    if (hasProtected) {
-      skipped.push({
-        status: 'skipped',
-        startSeq: snapped.startSeq,
-        endSeq: snapped.endSeq,
-        reason: 'Range contains a protected active message; fold an earlier span instead.',
-      });
-      continue;
-    }
-
-    const originalTokens = estimateConversationTokens(slice);
-    if (
-      originalTokens >= 25_000 &&
-      (rawSummary.length < 220 || estimateTextTokens(rawSummary) < 60) &&
-      !range.filesChanged?.some(path => path.trim()) &&
-      !range.decisions?.some(decision => decision.trim()) &&
-      !hasTechnicalAnchor(rawSummary)
-    ) {
-      skipped.push({
-        status: 'skipped',
-        startSeq: snapped.startSeq,
-        endSeq: snapped.endSeq,
-        reason: 'Large range lacks a concrete handoff. Add verified findings, exact path:line and ruled-out hypotheses, or leave inconclusive research unfolded.',
-      });
-      continue;
-    }
-
-    const spanHash = computeSpanHash(slice);
-    const originalMessagesJson = JSON.stringify(slice);
-
-    const outcome: FoldRangeOutcome = store.runInTransaction(() => {
-      // Only treat active blocks still matching the current timeline as overlapping
-      const activeBlocks = store
-        .listBlocks(sessionId, { metadataOnly: true })
-        .filter((b) => b.endSeq >= snapped.startSeq && b.startSeq <= snapped.endSeq);
-
-      const overlapping = activeBlocks.find(
-        (b) => doesBlockMatchTimeline(messages, b),
-      );
-      if (overlapping) {
+    const outcome = store.runInTransaction<FoldRangeOutcome>(() => {
+      const active = store.listBlocks(sessionId, { metadataOnly: true });
+      const snapped = alignFoldRange(messages, active, range);
+      if (!snapped) {
         return {
           status: 'skipped',
-          startSeq: snapped.startSeq,
-          endSeq: snapped.endSeq,
-          reason: `Overlaps existing block ${overlapping.blockId} (seq ${overlapping.startSeq}-${overlapping.endSeq}).`,
+          startSeq: range.startSeq,
+          endSeq: range.endSeq,
+          reason: `No messages found overlapping seq ${range.startSeq}-${range.endSeq}.`,
         };
+      }
+
+      const { startSeq, endSeq, covered } = snapped;
+      const skip = (reason: string): FoldRangeOutcome => ({ status: 'skipped', startSeq, endSeq, reason });
+      const slice = messages.slice(snapped.startIdx, snapped.endIdx + 1);
+      if (slice.some(m => m.protected)) {
+        return skip('Range contains a protected active message; fold an earlier span instead.');
+      }
+      const only = covered[0];
+      if (covered.length === 1 && only && only.startSeq === startSeq && only.endSeq === endSeq) {
+        return skip(`Range matches single existing block ${only.blockId} with no additional blocks or messages to consolidate.`);
+      }
+
+      const effectiveView = covered.length ? substituteBlocks(slice, covered) : slice;
+      const effectiveBeforeTokens = estimateConversationTokens(effectiveView);
+      if (
+        effectiveBeforeTokens >= 25_000 &&
+        estimateTextTokens(rawSummary) < 60 &&
+        !range.filesChanged?.some(path => path.trim()) &&
+        !range.decisions?.some(decision => decision.trim()) &&
+        isProgressOnly(rawSummary)
+      ) {
+        return skip('Large range lacks a concrete handoff. Keep the question and answer, decision, or verified findings. Leave unfinished topics unfolded.');
       }
 
       // Build structured anchored summary (Factory.ai schema) and spill excess to cold file if oversized
@@ -385,37 +395,43 @@ export function commitFoldBatch(
         summaryMarkdown = `${summaryMarkdown.slice(0, headBudget).trim()}\n\n[Full summary spilled to ${spillFilePath}; use ctx_restore to read verbatim.]`;
       }
 
-      const summaryTokens = estimateTextTokens(summaryMarkdown) + 24;
-      let blockId = nextBlockId(snapped.startSeq, snapped.endSeq);
+      const childIds = covered.map(b => b.blockId);
+      if (childIds.length) summaryMarkdown += `\nChild blocks: ${childIds.join(', ')}`;
+      let blockId = nextBlockId(startSeq, endSeq);
       while (store.getBlock(sessionId, blockId)) {
-        blockId = nextBlockId(snapped.startSeq, snapped.endSeq);
+        blockId = nextBlockId(startSeq, endSeq);
       }
 
-      const block: FoldedBlock = {
-        blockId,
-        sessionId,
-        startSeq: snapped.startSeq,
-        endSeq: snapped.endSeq,
-        topic: range.topic || `Turns seq ${snapped.startSeq}-${snapped.endSeq}`,
+      const summary = {
+        blockId, startSeq, endSeq,
+        topic: range.topic || `Turns seq ${startSeq}-${endSeq}`,
         summaryMarkdown,
-        originalMessagesJson,
-        originalTokens,
+        tier: covered.reduce((max, b) => Math.max(max, b.tier), 0) + 1,
+      };
+      const summaryTokens = estimateTextTokens(renderBlock(summary)) + 8;
+      const block: FoldedBlock = {
+        ...summary,
+        sessionId,
+        originalMessagesJson: JSON.stringify(effectiveView),
+        originalTokens: covered.length ? estimateConversationTokens(slice) : effectiveBeforeTokens,
         summaryTokens,
         spillFilePath,
-        tier: 1,
         createdAt: Date.now(),
         active: true,
-        spanHash,
+        spanHash: computeSpanHash(slice),
       };
 
+      if (childIds.length && store.deactivateBlocksByIds(sessionId, childIds) !== childIds.length) {
+        throw new Error('Active blocks changed during fold.');
+      }
       store.saveBlock(block);
 
-      const saved = Math.max(0, originalTokens - summaryTokens);
+      const saved = Math.max(0, effectiveBeforeTokens - summaryTokens);
       return {
         status: 'committed',
         blockId,
-        startSeq: snapped.startSeq,
-        endSeq: snapped.endSeq,
+        startSeq,
+        endSeq,
         tokensSaved: saved,
         spillFilePath,
       };
@@ -451,6 +467,14 @@ export function applyFoldedBlocks(
   return substituteBlocks(messages, validBlocks);
 }
 
+function renderBlock(block: Pick<FoldedBlock, 'blockId' | 'tier' | 'startSeq' | 'endSeq' | 'topic' | 'summaryMarkdown'>): string {
+  const { blockId, tier, startSeq, endSeq, topic, summaryMarkdown } = block;
+  // Keep existing T1 prefixes byte-identical.
+  const level = tier > 1 ? `T${tier} | ` : '';
+  const header = `[ContextLoom Block ${blockId} | ${level}seq ${startSeq}-${endSeq} | ${topic}]`;
+  return `${header}\n${summaryMarkdown}\n(Archived original available via ctx_restore(id="${blockId}"))`;
+}
+
 export function substituteBlocks(
   messages: readonly CanonicalMessage[],
   validBlocks: readonly FoldedBlock[],
@@ -467,8 +491,7 @@ export function substituteBlocks(
 
     if (!emittedBlockIds.has(covering.blockId)) {
       emittedBlockIds.add(covering.blockId);
-      const header = `[ContextLoom Block ${covering.blockId} | seq ${covering.startSeq}-${covering.endSeq} | ${covering.topic}]`;
-      const body = `${header}\n${covering.summaryMarkdown}\n(Archived original available via ctx_restore(id="${covering.blockId}"))`;
+      const body = renderBlock(covering);
       out.push({
         id: `fold_${covering.blockId}`,
         seq: covering.startSeq,

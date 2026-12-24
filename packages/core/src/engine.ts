@@ -7,7 +7,6 @@ import { classifyMessage } from './classifier.js';
 import {
   applyFoldedBlocks,
   commitFoldBatch,
-  doesBlockMatchTimeline,
   renderFoldedMessagesReadable,
   substituteBlocks,
 } from './folder.js';
@@ -27,6 +26,7 @@ import {
 } from './metrics.js';
 import { computeAtomicGroups, sanitizeProtocol, snapRangeToAtomicBounds } from './sanitizer.js';
 import type { LoomStore } from './store.js';
+import { FOLD_GUIDANCE } from './tools.js';
 import {
   estimateConversationTokens,
   estimateMessageTokens,
@@ -40,6 +40,7 @@ import {
   type FoldBatchResult,
   type FoldRangeInput,
   type FoldableSpan,
+  type FoldedBlock,
   type LoomEvent,
   type LoomObservabilitySummary,
   type MaterializeOptions,
@@ -309,13 +310,39 @@ function formatFoldBatch(spans: readonly FoldableSpan[]): string[] {
   }
 
   const ranges = groups.map(g => `${g.startSeq}-${g.endSeq}`);
-  const example = ranges.map(range => `${range} Retry fix\\nFixed EPIPE in src/io.ts:42 sendBatch by retrying once. Ruled out DNS. Replay passed.`).join('\\n');
+  const example = `${ranges[0]} Topic\\nOutcome or answer with supporting facts.`;
   return [
     `  Eligible seq ${ranges.join(', ')} (~${formatTokenCount(total)} across ${spans.length} ${spans.length === 1 ? 'span' : 'spans'}).`,
     ...groups.map(g => `  - seq ${g.startSeq}-${g.endSeq} (~${formatTokenCount(g.tokens)}, ${g.toolObsCount} tool obs): ${g.preview}`),
-    '  Batch ALL thoroughly finished old tasks in ONE ctx_fold call. Merge adjacent finished spans and pass separate ranges for gaps. Leave inconclusive research unfolded. Each handoff needs verified findings, exact path:line or symbols, decisions, ruled-out causes and checks. Avoid piecemeal calls: each call rebuilds the cached prefix.',
-    `  Format only, replace with facts for each finished range: ctx_fold({ content: "${example}" })`,
+    `  ${FOLD_GUIDANCE}`,
+    `  Format only, repeat per finished topic: ctx_fold({ content: "${example}" })`,
   ];
+}
+
+function visibleBlocks(messages: readonly CanonicalMessage[], blocks: readonly FoldedBlock[]): FoldedBlock[] {
+  // Materialization has already checked the original spans. Avoid hashing them again for status.
+  const ids = new Set(messages.filter(m => m.kind === 'folded_block').map(m => m.id));
+  return blocks.filter(b => b.active !== false && ids.has(`fold_${b.blockId}`));
+}
+
+function findRefoldableGroup(blocks: readonly FoldedBlock[]) {
+  if (blocks.length < 4 || (blocks.length < 12 && blocks.reduce((sum, b) => sum + b.summaryTokens, 0) < 15_000)) {
+    return undefined;
+  }
+  const limit = blocks.length - 2;
+  for (let start = 0; start < limit; start++) {
+    let end = start;
+    while (end + 1 < limit && blocks[end]!.endSeq + 1 === blocks[end + 1]!.startSeq) end++;
+    if (end === start) continue;
+    const group = blocks.slice(start, end + 1);
+    const tokens = group.reduce((sum, b) => sum + b.summaryTokens, 0);
+    const tier = group.reduce((max, b) => Math.max(max, b.tier), 0) + 1;
+    const range = `${blocks[start]!.startSeq}-${blocks[end]!.endSeq}`;
+    return {
+      tokens,
+      hint: `Refoldable Block Groups: ctx_fold seq ${range} by topic into T${tier} (up to ~${formatTokenCount(tokens)} summary tokens before replacement). Keep the newest 2 blocks. Children remain available via ctx_restore.`,
+    };
+  }
 }
 
 function buildStructuredAdvisory(params: {
@@ -1109,7 +1136,7 @@ export class ContextLoomEngine {
 
     const classifiedAt = performance.now();
     // 3. Substitute previously folded active blocks matching the current timeline
-    const blocks = this.store.listBlocks(sessionId, { metadataOnly: true });
+    let blocks = this.store.listBlocks(sessionId, { metadataOnly: true });
     const blocksRead = performance.now();
     const afterFold = applyFoldedBlocks(classified, blocks);
     const foldedAt = performance.now();
@@ -1199,8 +1226,8 @@ export class ContextLoomEngine {
           commitFoldBatch(sessionId, classified, ranges, this.store, effectiveConfig));
         if (batch.committed.length) {
           const committed = new Set(batch.committed.map(r => r.blockId));
-          const blocks = this.store.listBlocks(sessionId, { metadataOnly: true }).filter(b => committed.has(b.blockId));
-          masked = substituteBlocks(maskedOutputs, blocks);
+          blocks = this.store.listBlocks(sessionId, { metadataOnly: true });
+          masked = substituteBlocks(maskedOutputs, blocks.filter(b => committed.has(b.blockId)));
           this.cache.markPrefixMutated(sessionId, cold ? 'cold_cache_sweep' : 'epoch_mask_repay');
           this.recordEvent(sessionId, {
             kind: 'emergency_mask', tokensBefore: remaining, itemsAffected: batch.committed.length,
@@ -1257,8 +1284,9 @@ export class ContextLoomEngine {
     const foldableSpans = findFoldableSpans(masked, { minTokens: 800 });
     const prunableTokens = topPrunableAll.reduce((sum, item) => sum + item.tokens, 0);
     const foldableTokens = foldableSpans.reduce((sum, span) => sum + span.tokens, 0);
-    const compressibleTokens = Math.max(foldableTokens, prunableTokens);
-    const hasTargets = topPrunableAll.length > 0 || foldableSpans.length > 0;
+    const refold = blocks.length >= 4 ? findRefoldableGroup(visibleBlocks(masked, blocks)) : undefined;
+    const compressibleTokens = Math.max(foldableTokens, prunableTokens) + (refold?.tokens ?? 0);
+    const hasTargets = topPrunableAll.length > 0 || foldableSpans.length > 0 || !!refold;
 
     const hasCustomNudgeMass =
       cleanedOverride.nudgeCompressibleTokens !== undefined ||
@@ -1287,7 +1315,8 @@ export class ContextLoomEngine {
         advisoryTier = 'mass';
       } else if (hasTargets && compressibleTokens >= nudgeMassThreshold && calibratedTokens >= nudgeMassThreshold) {
         advisoryTier = 'mass';
-      } else if (hasTargets && watermarkRatio >= effectiveConfig.softWatermarkRatio && compressibleTokens >= 12_000) {
+      } else if (hasTargets && watermarkRatio >= effectiveConfig.softWatermarkRatio &&
+                 (compressibleTokens >= 12_000 || (refold && watermarkRatio >= 0.72))) {
         advisoryTier = 'soft';
       }
     }
@@ -1362,6 +1391,7 @@ export class ContextLoomEngine {
           preferFold,
           prefixSensitive,
         });
+        if (refold) advisory += `\n${refold.hint}`;
         if (promoteFold) {
           const reason = coldFold ? 'Cold cache sweep complete. ' :
             tierFold ? `Above the ${formatTokenCount(cliff)} pricing tier threshold. ` : '';
@@ -1718,19 +1748,24 @@ export class ContextLoomEngine {
   formatStatus(sessionId: string, messages: readonly CanonicalMessage[], verbose = false): string {
     const effectiveWindow = this.sessionContextWindow.get(sessionId) ?? this.config.contextWindowTokens;
     const mat = this.materialize(sessionId, messages, { contextWindowOverride: effectiveWindow, dryRun: true });
-    const classified = this.classifyAndProtectMessages(sessionId, messages);
     const allBlocks = this.store.listBlocks(sessionId, { includeInactive: true, metadataOnly: true });
-    const matchingBlocks = allBlocks.filter((b) => b.active !== false && doesBlockMatchTimeline(classified, b));
+    const matchingBlocks = visibleBlocks(mat.messages, allBlocks);
     const historicalArchiveCount = allBlocks.length - matchingBlocks.length;
     const obs = this.store.listObservationMetas(sessionId);
     const cacheSum = this.cache.getSummary(sessionId);
     const obsSum = this.getObservabilitySummary({ sessionId });
     const overhead = this.getCalibratedOverhead(sessionId);
 
-    const blockSummaryCount =
-      historicalArchiveCount > 0
-        ? `${matchingBlocks.length} active (+${historicalArchiveCount} historical archive)`
-        : String(matchingBlocks.length);
+    const tiers = new Map<number, number>();
+    let summaryTokens = 0;
+    for (const b of matchingBlocks) {
+      tiers.set(b.tier, (tiers.get(b.tier) ?? 0) + 1);
+      summaryTokens += b.summaryTokens;
+    }
+    const distribution = [...tiers].sort(([a], [b]) => a - b).map(([tier, count]) => `T${tier}: ${count}`);
+    const blockSummaryCount = matchingBlocks.length
+      ? `${matchingBlocks.length} (${distribution.join(', ')}, ~${formatTokenCount(summaryTokens)} summaries)`
+      : historicalArchiveCount ? `0 active (+${historicalArchiveCount} historical archive)` : '0';
 
     const overheadNote = overhead > 0 ? ` (msgs ${formatTokenCount(mat.materializedTokens)} + sys/tools ~${formatTokenCount(overhead)})` : '';
     const lines: string[] = [
@@ -1783,6 +1818,8 @@ export class ContextLoomEngine {
       lines.push(...formatFoldBatch(foldable));
     }
 
+    const refold = findRefoldableGroup(matchingBlocks);
+    if (refold) lines.push(`\n${refold.hint}`);
     if (matchingBlocks.length > 0) {
       lines.push('\nCommitted Folded Blocks:');
       for (const b of matchingBlocks.slice(-10)) {

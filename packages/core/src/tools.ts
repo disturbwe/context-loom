@@ -14,7 +14,7 @@ export interface ToolSchemaDefinition {
 }
 
 export const FOLD_GUIDANCE =
-  'Batch all finished old tasks in one `ctx_fold` call. Merge adjacent spans, split at gaps. Each call rebuilds the cached prefix. Leave inconclusive research unfolded. Give a self-contained handoff with verified outcomes, exact path:line, symbols, IDs, key values, decisions, ruled-out causes, checks and remaining blockers.';
+  'Batch finished topics in ONE ctx_fold call. Each call rebuilds the cached prefix. Merge only adjacent spans on the same topic. Split at gaps and topic changes. Summarize answered side questions separately as question → answer. Leave active topics and inconclusive research unfolded. Keep available facts only. For discussion, preserve conclusions, evidence, preferences and decisions. For code, keep exact path:line, symbols, APIs, config, errors, IDs, commits and checks. Keep constraints and ruled-out causes. Avoid progress-only notes.';
 
 export const LOOM_TOOL_NAMES = new Set([
   'ctx_status',
@@ -103,7 +103,7 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
     {
       name: 'ctx_fold',
       description:
-        'Batch finished tasks in ONE call (ctx_status seqs). Merge neighbors, split at gaps. Each call rebuilds the cached prefix. Leave active work and inconclusive research unfolded. Valid ranges commit independently.',
+        'Batch finished topics in ONE call (ctx_status seqs). Merge only same-topic neighbors. Split at gaps and side questions. Leave active work and inconclusive research unfolded. Each call rebuilds the cached prefix. Ranges commit independently. Merge old blocks into higher tiers, keeping children for stepwise ctx_restore.',
       parameters: {
         type: 'object',
         properties: {
@@ -114,8 +114,8 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
               properties: {
                 startSeq: { type: 'integer' },
                 endSeq: { type: 'integer' },
-                topic: { description: 'Short task label.', type: 'string' },
-                summary: { description: 'Self-contained handoff. Give verified outcome, exact path:line, function/API/config names, errors, IDs, commits, key values and check results. Never "inspected files, continue".', type: 'string' },
+                topic: { description: 'Short topic.', type: 'string' },
+                summary: { description: 'Self-contained handoff. Keep available facts: question, answer, evidence, preferences or decisions. For code retain path:line, symbols, APIs, config, errors, IDs, commits and check results. No progress-only notes.', type: 'string' },
                 filesChanged: { description: 'Exact changed or relevant paths, optionally with lines and roles.', type: 'array', items: { type: 'string' } },
                 decisions: { description: 'Choices, constraints, ruled-out hypotheses and dead ends.', type: 'array', items: { type: 'string' } },
                 openObjectives: { description: 'Only pending work, blockers or next entry points. Omit if done.', type: 'array', items: { type: 'string' } },
@@ -126,7 +126,7 @@ export function getLoomToolSchemas(): ToolSchemaDefinition[] {
           content: {
             type: 'string',
             description:
-              'Compact alternative: "12-45 Topic" then newline and the same handoff with exact facts, paths, decisions, exclusions and checks. No progress-only notes.',
+              'One "12-45 Topic" line per range, then the same handoff. Keep answered side questions separate as Q&A.',
           },
         },
       },
