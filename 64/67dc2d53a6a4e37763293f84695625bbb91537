@@ -1,0 +1,31 @@
+packages/core/src/engine.ts
+  s_6af6d235bb88b6::t_886e5e16331d32 29,43,313,317-318,343,1139,1229-1230,1287-1289,1318-1319,1394,1752,1759-1768,1821-1822
+packages/core/src/folder.ts
+  s_6af6d235bb88b6::t_26994cb14a92f7 248-250,255-258,262-286,342-345,348-350,369,372,374,398-400,402,405-411,413,415-416,421,424-426,429,433-434,470-477,494
+packages/core/test/store.test.ts
+  s_6af6d235bb88b6::t_7e73d7a799ceef 1-51
+packages/core/src/tools.ts
+  s_6af6d235bb88b6::t_ba545a9e202132 17,106,117-118,129
+packages/core/src/store.ts
+  s_6af6d235bb88b6::t_9a3f17fbc7959e 91,636-645,1058,1069-1072,1076,1078-1079,1083-1087,1155,1169-1172,1179,1187-1190
+packages/core/test/folder.test.ts
+  s_6af6d235bb88b6::t_619b2d727d2c3a 6-7,35,43-155
+packages/core/test/engine.test.ts
+  s_6af6d235bb88b6::t_a7c1afae8bbfd8 36-94,691,740,745,750-755,1601-1602,1611,1615,1625-1628,1632
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "6467dc2d53a6a4e37763293f84695625bbb91537",
+  "prompts": {},
+  "sessions": {
+    "s_6af6d235bb88b6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a59e-0f0d-76a2-9d7a-c4f0391247ac",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "disturbwe <disturbwe@users.noreply.github.com>"
+    }
+  }
+}
