@@ -1846,4 +1846,80 @@ describe('Cache-aware pruning', () => {
     expect(engine.restore('large', store.listBlocks('large')[0]!.blockId).text).toContain('large script');
     expect(engine.materialize('large', h).prefixHash).toBe(r.prefixHash);
   });
+
+  it('keeps T1/T2 folded blocks intact across model switches without triggering panic emergency masking', async () => {
+    const { engine, store } = await makeTempEngine({ contextWindowTokens: 40_000 });
+    const footer =
+      '\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other relevant work or B) end your turn.';
+    const neon: CanonicalMessage[] = [
+      { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Run large batch checks' }], rawVendor: { model: 'neon' } },
+      {
+        id: 'a1', seq: 2, role: 'assistant', rawVendor: { model: 'neon' },
+        parts: [
+          { type: 'reasoning', text: 'Starting command 1', signature: 'sig_neon_1' },
+          { type: 'tool_call', callId: 'c1', name: 'run_command', argsJson: JSON.stringify({ payload: 'alpha '.repeat(2_500) }), rawVendor: { sig: 'n1' } },
+        ],
+      },
+      {
+        id: 't1', seq: 3, role: 'tool', rawVendor: { model: 'neon' },
+        parts: [{ type: 'tool_result', callId: 'c1', name: 'run_command', content: 'result one\n'.repeat(2_000), rawVendor: { v: 'neon' } }],
+      },
+      {
+        id: 'a2', seq: 4, role: 'assistant', rawVendor: { model: 'neon' },
+        parts: [
+          { type: 'reasoning', text: 'Starting command 2', signature: 'sig_neon_2' },
+          { type: 'tool_call', callId: 'c2', name: 'run_command', argsJson: JSON.stringify({ payload: 'beta '.repeat(2_500) }), rawVendor: { sig: 'n2' } },
+        ],
+      },
+      {
+        id: 't2', seq: 5, role: 'tool', rawVendor: { model: 'neon' },
+        parts: [{ type: 'tool_result', callId: 'c2', name: 'run_command', content: 'result two\n'.repeat(2_000), rawVendor: { v: 'neon' } }],
+      },
+      { id: 'u2', seq: 6, role: 'user', parts: [{ type: 'text', text: 'Continue with final step' }] },
+    ];
+
+    const sid = 's_model_switch';
+    expect(engine.fold(sid, neon, [{ startSeq: 1, endSeq: 3, topic: 'Phase 1', summary: 'Verified alpha checks in src/a.ts' }]).committed).toHaveLength(1);
+    expect(engine.fold(sid, neon, [{ startSeq: 4, endSeq: 5, topic: 'Phase 2', summary: 'Verified beta checks in src/b.ts' }]).committed).toHaveLength(1);
+    expect(engine.fold(sid, neon, [{ startSeq: 1, endSeq: 5, topic: 'All phases', summary: 'All checks passed (T2)' }]).committed).toHaveLength(1);
+
+    const carbon: CanonicalMessage[] = neon.map((m) => ({
+      ...structuredClone(m),
+      rawVendor: { model: 'carbon' },
+      parts: m.parts
+        .filter((p) => p.type !== 'reasoning')
+        .map((p) =>
+          p.type === 'tool_result'
+            ? { ...p, content: p.content + footer, rawVendor: { v: 'carbon' } }
+            : { ...p, rawVendor: { v: 'carbon' } },
+        ),
+    }));
+
+    const getBlockSpy = vi.spyOn(store, 'getBlock');
+    const first = engine.materialize(sid, carbon, { model: 'gemini-4-carbon-high' });
+    expect(first.messages).toHaveLength(2);
+    expect(first.messages[0]!.kind).toBe('folded_block');
+    expect(first.watermarkRatio).toBeLessThan(0.2);
+    expect(first.masking.triggered).toBe(false);
+    expect(store.listBlocks(sid)).toHaveLength(1);
+    expect(store.listLoomEvents({ sessionId: sid }).filter((e) => e.kind === 'emergency_mask')).toHaveLength(0);
+    expect(getBlockSpy).toHaveBeenCalled();
+
+    // Second turn on Carbon hits the in-memory structural match cache with zero getBlock DB reads
+    getBlockSpy.mockClear();
+    const second = engine.materialize(sid, carbon, { model: 'gemini-4-carbon-high' });
+    expect(second.messages[0]!.kind).toBe('folded_block');
+    expect(getBlockSpy).not.toHaveBeenCalled();
+
+    // A genuine mid-span edit on a tool_result still invalidates the block
+    const tampered = structuredClone(carbon);
+    tampered[2]!.parts = tampered[2]!.parts.map((p) =>
+      p.type === 'tool_result' ? { ...p, content: 'TAMPERED\n' + p.content } : p,
+    );
+    const afterTamper = engine.materialize(sid, tampered, {
+      model: 'gemini-4-carbon-high',
+      contextWindowOverride: 200_000,
+    });
+    expect(afterTamper.messages.some((m) => m.kind === 'folded_block')).toBe(false);
+  });
 });

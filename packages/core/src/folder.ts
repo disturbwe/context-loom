@@ -4,13 +4,24 @@ import type { LoomStore } from './store.js';
 import { estimateConversationTokens, estimateTextTokens } from './tokens.js';
 import type {
   CanonicalMessage,
+  CanonicalPart,
   ContextLoomConfig,
   FoldBatchResult,
   FoldRangeInput,
   FoldRangeOutcome,
   FoldedBlock,
   ImagePart,
+  TextPart,
 } from './types.js';
+
+export interface BlockMatchOptions {
+  /** Lazily loads full block payloads (including inactive child blocks for T2+ expansion). */
+  resolveBlock?: (blockId: string) => FoldedBlock | undefined;
+}
+
+const KNOWN_HOST_DYNAMIC_TAIL_RE = /\r?\n+YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS:[\s\S]*$/;
+const MAX_EXPAND_DEPTH = 16;
+const MAX_STRUCTURAL_CACHE_ENTRIES = 4_096;
 
 function nextBlockId(startSeq: number, endSeq: number): string {
   return `blk_${startSeq}_${endSeq}_${randomBytes(3).toString('hex')}`;
@@ -189,6 +200,17 @@ interface BlockSpanSignature {
 }
 
 const blockSpanCache = new Map<string, BlockSpanSignature | null>();
+const structuralMatchCache = new Map<string, boolean>();
+
+function setStructuralMatchCache(key: string, matched: boolean): void {
+  if (structuralMatchCache.has(key)) {
+    structuralMatchCache.delete(key);
+  } else if (structuralMatchCache.size >= MAX_STRUCTURAL_CACHE_ENTRIES) {
+    const oldest = structuralMatchCache.keys().next().value;
+    if (oldest !== undefined) structuralMatchCache.delete(oldest);
+  }
+  structuralMatchCache.set(key, matched);
+}
 
 function getBlockSpanSignature(block: FoldedBlock): BlockSpanSignature | null {
   const cacheKey = `${block.sessionId}:${block.blockId}:${block.createdAt}`;
@@ -213,14 +235,227 @@ function getBlockSpanSignature(block: FoldedBlock): BlockSpanSignature | null {
   }
 }
 
+function stripKnownHostDynamicTail(content: string): string {
+  return content.replace(KNOWN_HOST_DYNAMIC_TAIL_RE, '');
+}
+
+function toolResultContentMatches(saved: string, live: string, callId: string): boolean {
+  if (saved === live) return true;
+  if (stripKnownHostDynamicTail(saved) === stripKnownHostDynamicTail(live)) return true;
+
+  const shorter = saved.length <= live.length ? saved : live;
+  const longer = saved.length <= live.length ? live : saved;
+  if (shorter.length === 0) return false;
+  if (shorter.length < 16 && !callId) return false;
+  if (!longer.startsWith(shorter)) return false;
+
+  // Accept unknown trailing template footers only at a line boundary
+  // so intra-line edits like "count: 1" vs "count: 10" never pass.
+  const nextChar = longer[shorter.length];
+  return nextChar === '\n' || nextChar === '\r' || shorter.endsWith('\n') || shorter.endsWith('\r');
+}
+
+function imagesEqual(a: ImagePart, b: ImagePart): boolean {
+  if (
+    (a.mimeType || '') !== (b.mimeType || '') ||
+    (a.uri || '') !== (b.uri || '') ||
+    (a.blobRef || '') !== (b.blobRef || '')
+  ) {
+    return false;
+  }
+  if (!a.dataBase64 && !b.dataBase64) return true;
+  if (!a.dataBase64 || !b.dataBase64) return false;
+  if (a.dataBase64.length !== b.dataBase64.length) return false;
+  const ha = createHash('sha256').update(a.dataBase64).digest('hex');
+  const hb = createHash('sha256').update(b.dataBase64).digest('hex');
+  return ha === hb;
+}
+
+function imageListsEqual(a?: readonly ImagePart[], b?: readonly ImagePart[]): boolean {
+  const la = a ?? [];
+  const lb = b ?? [];
+  if (la.length !== lb.length) return false;
+  for (let i = 0; i < la.length; i++) {
+    if (!imagesEqual(la[i]!, lb[i]!)) return false;
+  }
+  return true;
+}
+
+const PLAIN_TEXT_RAW_TYPES = new Set(['text', 'input_text', 'output_text']);
+
+/**
+ * Codecs encode opaque native attachments (e.g. Anthropic document/server_tool_use blocks,
+ * Gemini fileData or non-image inlineData) as `{ type: 'text', text: '', rawVendor }`.
+ * Structural fallback must still compare their rawVendor payload strictly so editing an
+ * embedded document (e.g. invoice=10 -> invoice=100) still invalidates the folded block.
+ */
+function isOpaqueVendorTextPart(part: TextPart): boolean {
+  const rv = part.rawVendor;
+  if (!rv || typeof rv !== 'object') return false;
+  if (typeof rv.type === 'string' && !PLAIN_TEXT_RAW_TYPES.has(rv.type)) return true;
+  if (part.text === '' && typeof rv.text !== 'string') {
+    return Object.keys(rv).some(
+      (k) =>
+        k === 'fileData' ||
+        k === 'inlineData' ||
+        k === 'executableCode' ||
+        k === 'codeExecutionResult' ||
+        k === 'source' ||
+        k === 'data' ||
+        k === 'uri' ||
+        k === 'url' ||
+        k === 'file_id' ||
+        k === 'input_audio',
+    );
+  }
+  return false;
+}
+
+function isCorePart(p: CanonicalPart): boolean {
+  return p.type !== 'reasoning';
+}
+
+function corePartsEqual(live: CanonicalPart, saved: CanonicalPart): boolean {
+  if (live.type !== saved.type) return false;
+  switch (live.type) {
+    case 'text': {
+      if (saved.type !== 'text' || live.text !== saved.text) return false;
+      const liveOpaque = isOpaqueVendorTextPart(live);
+      const savedOpaque = isOpaqueVendorTextPart(saved);
+      if (liveOpaque || savedOpaque) {
+        return (
+          liveOpaque &&
+          savedOpaque &&
+          stableCanonicalJson(live.rawVendor) === stableCanonicalJson(saved.rawVendor)
+        );
+      }
+      return true;
+    }
+    case 'tool_call':
+      return (
+        saved.type === 'tool_call' &&
+        live.callId === saved.callId &&
+        live.name === saved.name &&
+        live.argsJson === saved.argsJson
+      );
+    case 'image':
+      return saved.type === 'image' && imagesEqual(live, saved);
+    case 'tool_result':
+      return (
+        saved.type === 'tool_result' &&
+        live.callId === saved.callId &&
+        live.name === saved.name &&
+        Boolean(live.isError) === Boolean(saved.isError) &&
+        toolResultContentMatches(saved.content, live.content, live.callId) &&
+        imageListsEqual(live.images, saved.images)
+      );
+    case 'reasoning':
+      return true;
+  }
+}
+
+function doSpansMatchStructurally(
+  slice: readonly CanonicalMessage[],
+  saved: readonly CanonicalMessage[],
+): boolean {
+  if (slice.length !== saved.length) return false;
+  for (let i = 0; i < slice.length; i++) {
+    const liveMsg = slice[i]!;
+    const savedMsg = saved[i]!;
+    if (liveMsg.seq !== savedMsg.seq || liveMsg.role !== savedMsg.role) return false;
+    if (!Array.isArray(liveMsg.parts) || !Array.isArray(savedMsg.parts)) return false;
+
+    const liveCore = liveMsg.parts.filter(isCorePart);
+    const savedCore = savedMsg.parts.filter(isCorePart);
+    if (liveCore.length !== savedCore.length) return false;
+
+    for (let j = 0; j < liveCore.length; j++) {
+      if (!corePartsEqual(liveCore[j]!, savedCore[j]!)) return false;
+    }
+  }
+  return true;
+}
+
+function expandBlockOriginalMessages(
+  block: FoldedBlock,
+  resolveBlock?: (blockId: string) => FoldedBlock | undefined,
+  depth = 0,
+  visited = new Set<string>([block.blockId]),
+): { messages: CanonicalMessage[] | null; missingResolver: boolean } {
+  if (depth > MAX_EXPAND_DEPTH || !block.originalMessagesJson) {
+    return { messages: null, missingResolver: !block.originalMessagesJson && Boolean(!resolveBlock) };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(block.originalMessagesJson);
+  } catch {
+    return { messages: null, missingResolver: false };
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return { messages: null, missingResolver: false };
+  }
+
+  const out: CanonicalMessage[] = [];
+  for (const rawEntry of parsed) {
+    if (!rawEntry || typeof rawEntry !== 'object') {
+      return { messages: null, missingResolver: false };
+    }
+    const entry = rawEntry as CanonicalMessage;
+    if (
+      block.tier > 1 &&
+      entry.kind === 'folded_block' &&
+      typeof entry.id === 'string' &&
+      entry.id.startsWith('fold_')
+    ) {
+      const childId = entry.id.slice('fold_'.length);
+      if (!childId || visited.has(childId)) {
+        return { messages: null, missingResolver: false };
+      }
+      if (!resolveBlock) {
+        return { messages: null, missingResolver: true };
+      }
+      const child = resolveBlock(childId);
+      if (
+        !child ||
+        child.startSeq !== entry.seq ||
+        child.startSeq < block.startSeq ||
+        child.endSeq > block.endSeq ||
+        child.tier >= block.tier
+      ) {
+        return { messages: null, missingResolver: false };
+      }
+      visited.add(childId);
+      let childResult: { messages: CanonicalMessage[] | null; missingResolver: boolean };
+      try {
+        childResult = expandBlockOriginalMessages(child, resolveBlock, depth + 1, visited);
+      } finally {
+        visited.delete(childId);
+      }
+      if (!childResult.messages || childResult.messages.length === 0) {
+        return childResult;
+      }
+      out.push(...childResult.messages);
+    } else {
+      out.push(entry);
+    }
+  }
+  return { messages: out.length > 0 ? out : null, missingResolver: false };
+}
+
 /**
  * Verifies that a persisted FoldedBlock is active and still corresponds to the EXACT messages at
  * `startSeq..endSeq` in the current timeline. Prevents pre-compaction, deactivated, or mid-span-edited
  * blocks from ever swallowing unrelated messages.
+ *
+ * Fast path keeps O(1) SHA-256 verification for same-model requests. On a hash mismatch (for example,
+ * after switching models when the host appends a model-specific footer to historical tool_result parts
+ * or strips vendor metadata/reasoning signatures), falls back to strict structural equivalence and
+ * caches the result per (sessionId, blockId, createdAt, currentHash, seqs).
  */
 export function doesBlockMatchTimeline(
   messages: readonly CanonicalMessage[],
   block: FoldedBlock,
+  options?: BlockMatchOptions,
 ): boolean {
   if (block.active === false) return false;
 
@@ -235,12 +470,35 @@ export function doesBlockMatchTimeline(
     return false;
   }
 
-  if (block.spanHash) return computeSpanHash(slice) === block.spanHash;
-  const sig = getBlockSpanSignature(block);
-  if (!sig) return false;
-  if (slice.length !== sig.length) return false;
+  const currentHash = computeSpanHash(slice);
+  if (block.spanHash) {
+    if (currentHash === block.spanHash) return true;
+  } else {
+    const sig = getBlockSpanSignature(block);
+    if (sig && slice.length === sig.length && currentHash === sig.spanHash) return true;
+  }
 
-  return computeSpanHash(slice) === sig.spanHash;
+  const structKey = `${block.sessionId}:${block.blockId}:${block.createdAt}:${currentHash}:${slice.map((m) => m.seq).join(',')}`;
+  const cached = structuralMatchCache.get(structKey);
+  if (cached !== undefined) return cached;
+
+  const resolveBlock = options?.resolveBlock;
+  const sourceBlock = block.originalMessagesJson ? block : resolveBlock?.(block.blockId);
+  if (!sourceBlock?.originalMessagesJson) {
+    return false;
+  }
+
+  const expanded = expandBlockOriginalMessages(sourceBlock, resolveBlock);
+  if (!expanded.messages) {
+    if (!expanded.missingResolver) {
+      setStructuralMatchCache(structKey, false);
+    }
+    return false;
+  }
+
+  const matched = doSpansMatchStructurally(slice, expanded.messages);
+  setStructuralMatchCache(structKey, matched);
+  return matched;
 }
 
 function isProgressOnly(text: string): boolean {
@@ -263,6 +521,7 @@ function alignFoldRange(
   messages: readonly CanonicalMessage[],
   blocks: readonly FoldedBlock[],
   { startSeq, endSeq }: FoldRangeInput,
+  resolveBlock?: (blockId: string) => FoldedBlock | undefined,
 ) {
   // A tool pair can bring another block into range, and vice versa.
   const checked = new Set<string>();
@@ -271,7 +530,7 @@ function alignFoldRange(
     for (const block of blocks) {
       if (block.endSeq < startSeq || block.startSeq > endSeq || checked.has(block.blockId)) continue;
       checked.add(block.blockId);
-      if (!doesBlockMatchTimeline(messages, block)) continue;
+      if (!doesBlockMatchTimeline(messages, block, { resolveBlock })) continue;
       covered.push(block);
       startSeq = Math.min(startSeq, block.startSeq);
       endSeq = Math.max(endSeq, block.endSeq);
@@ -341,7 +600,7 @@ export function commitFoldBatch(
 
     const outcome = store.runInTransaction<FoldRangeOutcome>(() => {
       const active = store.listBlocks(sessionId, { metadataOnly: true });
-      const snapped = alignFoldRange(messages, active, range);
+      const snapped = alignFoldRange(messages, active, range, (blockId) => store.getBlock(sessionId, blockId));
       if (!snapped) {
         return {
           status: 'skipped',
@@ -456,11 +715,12 @@ export function commitFoldBatch(
 export function applyFoldedBlocks(
   messages: readonly CanonicalMessage[],
   blocks: readonly FoldedBlock[],
+  options?: BlockMatchOptions,
 ): CanonicalMessage[] {
   if (blocks.length === 0) return [...messages];
 
   const validBlocks = blocks
-    .filter((b) => doesBlockMatchTimeline(messages, b))
+    .filter((b) => doesBlockMatchTimeline(messages, b, options))
     .sort((a, b) => a.startSeq - b.startSeq);
   if (validBlocks.length === 0) return [...messages];
 

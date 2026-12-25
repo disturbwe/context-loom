@@ -1138,7 +1138,9 @@ export class ContextLoomEngine {
     // 3. Substitute previously folded active blocks matching the current timeline
     let blocks = this.store.listBlocks(sessionId, { metadataOnly: true });
     const blocksRead = performance.now();
-    const afterFold = applyFoldedBlocks(classified, blocks);
+    const afterFold = applyFoldedBlocks(classified, blocks, {
+      resolveBlock: (blockId) => this.store.getBlock(sessionId, blockId),
+    });
     const foldedAt = performance.now();
 
     // 4. Sanitize protocol invariants (tool_call ↔ tool_result)

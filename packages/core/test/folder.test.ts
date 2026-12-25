@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   applyFoldedBlocks, commitFoldBatch, computeSpanHash, createLoomStore, createMemoryStore,
-  DEFAULT_CONFIG, estimateConversationTokens, type CanonicalMessage, type FoldRangeInput,
+  DEFAULT_CONFIG, doesBlockMatchTimeline, estimateConversationTokens, type CanonicalMessage,
+  type FoldedBlock, type FoldRangeInput,
 } from '@context-loom/core';
 
 it('skips only short unanchored handoffs at or above 25k tokens in a mixed batch', async () => {
@@ -152,4 +153,295 @@ it('keeps the 25K handoff guard for large effective views', ({ onTestFinished })
   messages[1]!.tokenEstimate = 25_000;
   expect(fold(1, 2, 'Done.').skipped[0]?.reason).toContain('concrete handoff');
   expect(store.listBlocks('s')).toMatchObject([{ tier: 1 }]);
+});
+
+const CARBON_FOOTER =
+  '\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: A) either proceed to other relevant work while the background task completes or B) end your turn.';
+
+function makeNeonConversation(): CanonicalMessage[] {
+  return [
+    { id: 'u1', seq: 1, role: 'user', parts: [{ type: 'text', text: 'Run integration checks' }], rawVendor: { model: 'neon' } },
+    {
+      id: 'a1', seq: 2, role: 'assistant',
+      rawVendor: { model: 'neon' },
+      parts: [
+        { type: 'reasoning', text: 'Let me run the suite.', signature: 'sig_neon_1', rawVendor: { sig: 'neon' } },
+        { type: 'tool_call', callId: 'call_bg_1', name: 'run_command', argsJson: '{"cmd":"npm test"}', rawVendor: { thoughtSignature: 'ts_neon_1' } },
+      ],
+    },
+    {
+      id: 't1', seq: 3, role: 'tool',
+      rawVendor: { model: 'neon' },
+      parts: [
+        {
+          type: 'tool_result',
+          callId: 'call_bg_1',
+          name: 'run_command',
+          content: 'Background task started.\nlog=/tmp/test.log\nstatus=running',
+          isError: false,
+          rawVendor: { functionResponse: { response: { output: 'neon' } } },
+        },
+      ],
+    },
+    {
+      id: 'a2', seq: 4, role: 'assistant',
+      rawVendor: { model: 'neon' },
+      parts: [
+        { type: 'reasoning', text: 'Reading screenshot.', signature: 'sig_neon_2' },
+        { type: 'image', mimeType: 'image/png', dataBase64: 'aW1hZ2UtYnl0ZXM=', rawVendor: { cache_control: { type: 'ephemeral' } } },
+        { type: 'text', text: 'Checked screenshot and logs.', rawVendor: { model: 'neon' } },
+      ],
+    },
+    { id: 'u2', seq: 5, role: 'user', parts: [{ type: 'text', text: 'Continue with phase 2' }] },
+    {
+      id: 'a3', seq: 6, role: 'assistant',
+      parts: [{ type: 'tool_call', callId: 'call_bg_2', name: 'run_command', argsJson: '{"cmd":"npm run build"}' }],
+    },
+    {
+      id: 't2', seq: 7, role: 'tool',
+      parts: [{ type: 'tool_result', callId: 'call_bg_2', name: 'run_command', content: 'Build finished cleanly with 0 errors.', isError: false }],
+    },
+    { id: 'u3', seq: 8, role: 'user', parts: [{ type: 'text', text: 'Current active request' }] },
+  ];
+}
+
+function toCarbonConversation(
+  neon: CanonicalMessage[],
+  opts?: { stripReasoning?: boolean; footer?: string },
+): CanonicalMessage[] {
+  const footer = opts?.footer ?? CARBON_FOOTER;
+  return neon.map((m) => ({
+    ...structuredClone(m),
+    rawVendor: { model: 'carbon', template: 'v2' },
+    parts: m.parts
+      .filter((p) => !(opts?.stripReasoning && p.type === 'reasoning'))
+      .map((p) => {
+        if (p.type === 'reasoning') {
+          return { ...p, signature: 'sig_carbon_changed', rawVendor: { sig: 'carbon' } };
+        }
+        if (p.type === 'tool_result') {
+          return { ...p, content: p.content + footer, rawVendor: { functionResponse: { response: { output: 'carbon' } } } };
+        }
+        return { ...p, rawVendor: { model: 'carbon' } };
+      }),
+  }));
+}
+
+it('matches T1/T2/T3 metadata-only blocks across model switches via resolveBlock and caches hits', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-xmodel-'));
+  const store = await createLoomStore(dir);
+  try {
+    const neon = makeNeonConversation();
+    // Fold two T1 leaves, leave seq 5 raw interleaved, then fold a T2 covering seq 1-4 and a T3 covering seq 1-7
+    const b1 = commitFoldBatch('xm', neon, [{ startSeq: 1, endSeq: 3, summary: 'Run tests phase' }], store, DEFAULT_CONFIG);
+    const b2 = commitFoldBatch('xm', neon, [{ startSeq: 4, endSeq: 4, summary: 'Inspect screenshot' }], store, DEFAULT_CONFIG);
+    const b3 = commitFoldBatch('xm', neon, [{ startSeq: 6, endSeq: 7, summary: 'Run build phase' }], store, DEFAULT_CONFIG);
+    expect(b1.committed).toHaveLength(1);
+    expect(b2.committed).toHaveLength(1);
+    expect(b3.committed).toHaveLength(1);
+    expect(commitFoldBatch('xm', neon, [{ startSeq: 1, endSeq: 4, summary: 'Combined test + screenshot (T2)' }], store, DEFAULT_CONFIG).committed).toHaveLength(1);
+    expect(commitFoldBatch('xm', neon, [{ startSeq: 1, endSeq: 7, summary: 'All setup done (T3)' }], store, DEFAULT_CONFIG).committed).toHaveLength(1);
+
+    const metaBlocks = store.listBlocks('xm', { metadataOnly: true });
+    expect(metaBlocks).toHaveLength(1);
+    expect(metaBlocks[0]!.tier).toBe(3);
+    expect(metaBlocks[0]!.originalMessagesJson).toBe('');
+
+    const carbon = toCarbonConversation(neon, { stripReasoning: true });
+    const resolveBlock = vi.fn((blockId: string) => store.getBlock('xm', blockId));
+
+    // Without resolveBlock, metadata-only T3 cannot load original messages and must fail closed
+    expect(applyFoldedBlocks(carbon, metaBlocks)).toHaveLength(carbon.length);
+
+    // First cross-model check resolves T3 -> T2 -> T1 lazily and matches
+    const view1 = applyFoldedBlocks(carbon, metaBlocks, { resolveBlock });
+    expect(view1).toHaveLength(2);
+    expect(view1[0]!.kind).toBe('folded_block');
+    expect(view1[1]!.seq).toBe(8);
+    expect(resolveBlock.mock.calls.length).toBeGreaterThanOrEqual(4);
+
+    // Second check with identical Carbon timeline hits structural cache with ZERO resolveBlock calls
+    const callsAfterFirst = resolveBlock.mock.calls.length;
+    const view2 = applyFoldedBlocks(carbon, metaBlocks, { resolveBlock });
+    expect(view2).toHaveLength(2);
+    expect(resolveBlock).toHaveBeenCalledTimes(callsAfterFirst);
+
+    // Reverse direction (block folded on Carbon, replayed on Neon without footer) also works
+    const bCarbon = commitFoldBatch('xm_rev', carbon, [{ startSeq: 1, endSeq: 7, summary: 'Carbon fold' }], store, DEFAULT_CONFIG);
+    expect(bCarbon.committed).toHaveLength(1);
+    const revMeta = store.listBlocks('xm_rev', { metadataOnly: true });
+    const revResolve = vi.fn((blockId: string) => store.getBlock('xm_rev', blockId));
+    const revView = applyFoldedBlocks(neon, revMeta, { resolveBlock: revResolve });
+    expect(revView).toHaveLength(2);
+    expect(revView[0]!.kind).toBe('folded_block');
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('rejects tampered content, images, args, errors, seq shifts, and invalid child graphs in structural fallback', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-xmodel-neg-'));
+  const store = await createLoomStore(dir);
+  try {
+    const neon = makeNeonConversation();
+    commitFoldBatch('neg', neon, [{ startSeq: 1, endSeq: 7, summary: 'Original span' }], store, DEFAULT_CONFIG);
+    const [meta] = store.listBlocks('neg', { metadataOnly: true });
+    const resolveBlock = (blockId: string) => store.getBlock('neg', blockId);
+
+    const check = (mutated: CanonicalMessage[]) => doesBlockMatchTimeline(mutated, meta!, { resolveBlock });
+
+    // Sanity: legitimate Carbon switch passes
+    expect(check(toCarbonConversation(neon))).toBe(true);
+    // Legitimate unknown newline-delimited template footer passes (len >= 16)
+    expect(check(toCarbonConversation(neon, { footer: '\n\n[Host reminder: continue executing]' }))).toBe(true);
+
+    // 1. Mid-span user text edit
+    const editUser = toCarbonConversation(neon);
+    editUser[4]!.parts = [{ type: 'text', text: 'ABORT! Do something else' }];
+    expect(check(editUser)).toBe(false);
+
+    // 2. Mid-span assistant text edit
+    const editAssistant = toCarbonConversation(neon);
+    editAssistant[3]!.parts = editAssistant[3]!.parts.map((p) =>
+      p.type === 'text' ? { ...p, text: 'Checked screenshot and found ERROR.' } : p,
+    );
+    expect(check(editAssistant)).toBe(false);
+
+    // 3. tool_call.argsJson edit
+    const editArgs = toCarbonConversation(neon);
+    editArgs[1]!.parts = editArgs[1]!.parts.map((p) =>
+      p.type === 'tool_call' ? { ...p, argsJson: '{"cmd":"rm -rf /"}' } : p,
+    );
+    expect(check(editArgs)).toBe(false);
+
+    // 4. tool_result.isError flip
+    const flipErr = toCarbonConversation(neon);
+    flipErr[2]!.parts = flipErr[2]!.parts.map((p) =>
+      p.type === 'tool_result' ? { ...p, isError: true } : p,
+    );
+    expect(check(flipErr)).toBe(false);
+
+    // 5. tool_result.content middle tamper (not a tail footer)
+    const midTamper = toCarbonConversation(neon);
+    midTamper[2]!.parts = midTamper[2]!.parts.map((p) =>
+      p.type === 'tool_result'
+        ? { ...p, content: 'Background task FAILED.\nlog=/tmp/test.log\nstatus=running' + CARBON_FOOTER }
+        : p,
+    );
+    expect(check(midTamper)).toBe(false);
+
+    // 6. tool_result.content intra-line suffix mutation ("status=running" -> "status=running_dirty")
+    const intraLine = toCarbonConversation(neon);
+    intraLine[2]!.parts = intraLine[2]!.parts.map((p) =>
+      p.type === 'tool_result' ? { ...p, content: p.content.replace(CARBON_FOOTER, '_dirty') } : p,
+    );
+    expect(check(intraLine)).toBe(false);
+
+    // 7. Image payload changed
+    const editImg = toCarbonConversation(neon);
+    editImg[3]!.parts = editImg[3]!.parts.map((p) =>
+      p.type === 'image' ? { ...p, dataBase64: 'ZGlmZmVyZW50LWJ5dGVz' } : p,
+    );
+    expect(check(editImg)).toBe(false);
+
+    // 8. Intermediate seq shift / gap
+    const seqShift = toCarbonConversation(neon);
+    seqShift[3]!.seq = 4;
+    seqShift.splice(3, 1); // missing seq 4
+    expect(check(seqShift)).toBe(false);
+
+    // 9. Empty callId + short content (<16) with unknown footer rejected; known host tail still accepted
+    const shortMsgs: CanonicalMessage[] = [
+      { id: 's1', seq: 1, role: 'tool', parts: [{ type: 'tool_result', callId: '', name: 'cmd', content: 'ok' }] },
+      { id: 's2', seq: 2, role: 'user', parts: [{ type: 'text', text: 'next' }] },
+    ];
+    commitFoldBatch('short', shortMsgs, [{ startSeq: 1, endSeq: 1, summary: 'Short ok' }], store, DEFAULT_CONFIG);
+    const [shortMeta] = store.listBlocks('short', { metadataOnly: true });
+    const shortResolve = (id: string) => store.getBlock('short', id);
+    const shortUnknownFooter: CanonicalMessage[] = [
+      { id: 's1', seq: 1, role: 'tool', parts: [{ type: 'tool_result', callId: '', name: 'cmd', content: 'ok\nextra unknown output' }] },
+      shortMsgs[1]!,
+    ];
+    const shortKnownFooter: CanonicalMessage[] = [
+      { id: 's1', seq: 1, role: 'tool', parts: [{ type: 'tool_result', callId: '', name: 'cmd', content: 'ok' + CARBON_FOOTER }] },
+      shortMsgs[1]!,
+    ];
+    expect(doesBlockMatchTimeline(shortUnknownFooter, shortMeta!, { resolveBlock: shortResolve })).toBe(false);
+    expect(doesBlockMatchTimeline(shortKnownFooter, shortMeta!, { resolveBlock: shortResolve })).toBe(true);
+
+    // 10. Empty saved content vs unknown non-empty content rejected; known host tail accepted
+    const emptyMsgs: CanonicalMessage[] = [
+      { id: 'e1', seq: 1, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_empty', name: 'cmd', content: '' }] },
+      { id: 'e2', seq: 2, role: 'user', parts: [{ type: 'text', text: 'next' }] },
+    ];
+    commitFoldBatch('empty', emptyMsgs, [{ startSeq: 1, endSeq: 1, summary: 'Empty ok' }], store, DEFAULT_CONFIG);
+    const [emptyMeta] = store.listBlocks('empty', { metadataOnly: true });
+    const emptyResolve = (id: string) => store.getBlock('empty', id);
+    expect(doesBlockMatchTimeline([
+      { id: 'e1', seq: 1, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_empty', name: 'cmd', content: 'totally new output' }] },
+      emptyMsgs[1]!,
+    ], emptyMeta!, { resolveBlock: emptyResolve })).toBe(false);
+    expect(doesBlockMatchTimeline([
+      { id: 'e1', seq: 1, role: 'tool', parts: [{ type: 'tool_result', callId: 'c_empty', name: 'cmd', content: CARBON_FOOTER }] },
+      emptyMsgs[1]!,
+    ], emptyMeta!, { resolveBlock: emptyResolve })).toBe(true);
+
+    // 11. Opaque vendor document/fileData mutation in text part is rejected
+    const docMsgs: CanonicalMessage[] = [
+      { id: 'd1', seq: 1, role: 'user', parts: [{ type: 'text', text: '', rawVendor: { fileData: { fileUri: 'gs://bucket/a.pdf' } } }] },
+      { id: 'd2', seq: 2, role: 'assistant', parts: [{ type: 'text', text: 'Reviewed PDF' }] },
+      { id: 'd3', seq: 3, role: 'user', parts: [{ type: 'text', text: 'next' }] },
+    ];
+    commitFoldBatch('doc', docMsgs, [{ startSeq: 1, endSeq: 2, summary: 'PDF review' }], store, DEFAULT_CONFIG);
+    const [docMeta] = store.listBlocks('doc', { metadataOnly: true });
+    const docChanged = structuredClone(docMsgs);
+    docChanged[0]!.parts[0]!.rawVendor = { fileData: { fileUri: 'gs://bucket/b.pdf' } };
+    expect(doesBlockMatchTimeline(docChanged, docMeta!, { resolveBlock: (id) => store.getBlock('doc', id) })).toBe(false);
+
+    // 12. Cyclic T2 -> T2 reference fails closed
+    const cycleBlock: FoldedBlock = {
+      blockId: 'blk_cycle',
+      sessionId: 'cyc',
+      startSeq: 1,
+      endSeq: 2,
+      topic: 'Cycle',
+      summaryMarkdown: 'Cycle',
+      originalMessagesJson: JSON.stringify([
+        { id: 'fold_blk_cycle', seq: 1, role: 'user', kind: 'folded_block', parts: [{ type: 'text', text: 'self' }] },
+      ]),
+      originalTokens: 100,
+      summaryTokens: 20,
+      tier: 2,
+      createdAt: 1,
+      active: true,
+      spanHash: 'stale_hash',
+    };
+    expect(doesBlockMatchTimeline(shortMsgs, cycleBlock, { resolveBlock: () => cycleBlock })).toBe(false);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('consolidates T1 blocks into T2 across a model switch without duplicating children', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-xmodel-refold-'));
+  const store = await createLoomStore(dir);
+  try {
+    const neon = makeNeonConversation();
+    commitFoldBatch('rf', neon, [{ startSeq: 1, endSeq: 3, summary: 'Part A' }], store, DEFAULT_CONFIG);
+    commitFoldBatch('rf', neon, [{ startSeq: 4, endSeq: 4, summary: 'Part B' }], store, DEFAULT_CONFIG);
+    const carbon = toCarbonConversation(neon, { stripReasoning: true });
+    const merged = commitFoldBatch('rf', carbon, [{ startSeq: 1, endSeq: 4, summary: 'Merged AB on Carbon' }], store, DEFAULT_CONFIG);
+    expect(merged.committed).toHaveLength(1);
+    const active = store.listBlocks('rf');
+    expect(active).toHaveLength(1);
+    expect(active[0]!.tier).toBe(2);
+    expect(active[0]!.startSeq).toBe(1);
+    expect(active[0]!.endSeq).toBe(4);
+    expect(store.listBlocks('rf', { includeInactive: true })).toHaveLength(3);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
